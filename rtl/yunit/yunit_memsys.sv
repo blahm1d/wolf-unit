@@ -42,6 +42,9 @@ module yunit_memsys
   input  logic  [7:0] src_data,
   input  logic        src_ack,
 
+  // Player inputs (Phase 4): packed {DSW, IN2, IN1, IN0}, active-low.
+  input  logic [63:0] inputs,
+
   // Observability
   output logic        blit_busy
 );
@@ -71,7 +74,8 @@ module yunit_memsys
     .mem_size(mem_size), .mem_wdata(mem_wdata),
     .mem_rdata(mem_rdata_m), .mem_ack(mem_ack_m),
     .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
-    .dma_palette(dma_palette)
+    .dma_palette(dma_palette),
+    .inputs(inputs)
   );
 
   yunit_dma u_dma (

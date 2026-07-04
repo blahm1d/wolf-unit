@@ -4,7 +4,7 @@
 `timescale 1ns/1ps
 module tb_yunit_frame;
   import tms34010_pkg::*;
-  int MAX_CYCLES = 2500000;
+  int MAX_CYCLES = 5500000;
   logic clk=0, rst=1; always #5 clk=~clk;
   logic mem_req, mem_we; logic [ADDR_WIDTH-1:0] mem_addr;
   logic [FIELD_SIZE_WIDTH-1:0] mem_size; logic [DATA_WIDTH-1:0] mem_wdata, mem_rdata; logic mem_ack;
@@ -24,17 +24,34 @@ module tb_yunit_frame;
   yunit_memsys #(.ROM_HEX("build/smashtv_maindata_ffwd.hex")) u_sys (.clk(clk), .rst(rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size), .mem_wdata(mem_wdata),
     .mem_rdata(mem_rdata), .mem_ack(mem_ack), .src_req(src_req), .src_addr(src_addr),
-    .src_data(src_data), .src_ack(src_ack), .blit_busy(blit_busy));
+    .src_data(src_data), .src_ack(src_ack), .inputs(64'hFFFF_FFFF_FFFF_FFFF), .blit_busy(blit_busy));
   int cyc=0;
+  // Sync to a completed frame: after a base cycle (many frames drawn by the
+  // interrupt-driven main loop), wait until the per-frame render has just
+  // returned (PC at the main loop's post-render flag-clear, ffe0a480) so VRAM
+  // holds a full frame, then dump.
+  localparam int BASE = 4500000;
+  logic dumped=0; core_state_t sp;
+  always @(posedge clk) if(!rst) begin
+    sp<=state_w;
+    if (!dumped && cyc>BASE && pc_w==32'hFFE0A480 && state_w==CORE_FETCH && sp!=CORE_FETCH) begin
+      dumped<=1;
+      $writememh("build/vram_dump.hex", u_sys.u_mem.vram);
+      $writememh("build/pal_dump.hex",  u_sys.u_mem.pal);
+      begin int nz; nz=0; for (int i=0;i<32'h40000;i++) if (u_sys.u_mem.vram[i]!==16'h0) nz++;
+        $display("FRAME DUMP: cyc=%0d pc=%08x VRAM_nonzero=%0d -> build/vram_dump.hex + pal_dump.hex", cyc, pc_w, nz); end
+      $finish;
+    end
+  end
   initial begin
     if ($value$plusargs("MAX_CYCLES=%d", MAX_CYCLES)) ;
     repeat (6) @(posedge clk); rst <= 1'b0;
-    while (cyc < MAX_CYCLES) @(posedge clk);
-    // dump the frame buffer (0x40000 pixel words) and palette (0x2000 words)
-    $writememh("build/vram_dump.hex", u_sys.u_mem.vram);
-    $writememh("build/pal_dump.hex",  u_sys.u_mem.pal);
-    begin int nz; nz=0; for (int i=0;i<32'h40000;i++) if (u_sys.u_mem.vram[i]!==16'h0) nz++;
-      $display("FRAME DUMP: cyc=%0d pc=%08x VRAM_nonzero=%0d -> build/vram_dump.hex + pal_dump.hex", cyc, pc_w, nz); end
+    while (cyc < MAX_CYCLES && !dumped) @(posedge clk);
+    if (!dumped) begin
+      $writememh("build/vram_dump.hex", u_sys.u_mem.vram);
+      $writememh("build/pal_dump.hex",  u_sys.u_mem.pal);
+      $display("FRAME DUMP (fallback, no frame-boundary): cyc=%0d pc=%08x", cyc, pc_w);
+    end
     $finish;
   end
   always @(posedge clk) if(!rst) cyc<=cyc+1;

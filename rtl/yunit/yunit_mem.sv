@@ -59,7 +59,11 @@ module yunit_mem
   input  logic [15:0]           fb_wdata,
   // Blitter DMA_PALETTE reg — the CPU vram_w byte-lane folds this into the
   // plane it is NOT writing (MAME midyunit_v.cpp:140-142). 0 until wired.
-  input  logic [15:0]           dma_palette
+  input  logic [15:0]           dma_palette,
+  // Player inputs (Phase 4). Packed {DSW, IN2, IN1, IN0}, all ACTIVE-LOW
+  // (idle = all-ones). Read at 0x01C00000 region (MAME input_r): offset 0=IN0
+  // (twin-stick), 1=IN1 (coins/start/service/tilt), 2=IN2, 3=DSW (coinage/dips).
+  input  logic [63:0]           inputs
 );
 
   // ---- Region encoding --------------------------------------------------
@@ -73,6 +77,7 @@ module yunit_mem
   localparam logic [27:0] WB_VRAM = 28'(YMAP_VRAM_BASE     >> 4); // 0x0000000
   localparam logic [27:0] WB_PAL  = 28'(YMAP_PAL_BASE      >> 4); // 0x0180000
   localparam logic [27:0] WB_CMOS = 28'(YMAP_CMOS_BASE     >> 4); // 0x0140000
+  localparam logic [27:0] WB_INPUT= 28'(YMAP_INPUT_BASE    >> 4); // 0x01C0000
   localparam logic [27:0] WB_GFX  = 28'(YMAP_GFX_BASE      >> 4); // 0x0200000
   localparam logic [27:0] ROM_PROG_OFF = 28'h60000;          // program sits at region word 0x60000
 
@@ -85,6 +90,8 @@ module yunit_mem
 
   // Y-unit VRAM planar access state (MAME midyunit_v.cpp control_w / vram_r/w).
   logic        videobank = 1'b0;         // CONTROL bit 5: 1 = pixel plane, 0 = palette-base plane
+  logic  [1:0] cmos_page = 2'd0;         // CONTROL bits 7:6: CMOS page (× 0x1000 words)
+  logic        autoerase = 1'b0;         // CONTROL ~bit 4: per-frame VRAM auto-erase enable
   logic [15:0] nvram [0:CMOS_WORDS-1];   // battery NVRAM ('cmos' is a Verilog gate-primitive keyword)
   initial begin
     // sim-only preload; ROM_HEX is generated from the user's ROM (see sim/).
@@ -123,7 +130,7 @@ module yunit_mem
       12'h014:                     region = R_CMOS;      // 0x01400000
       12'h018:                     region = R_PAL;       // 0x01800000
       12'h01a:                     region = R_DMA;       // 0x01A00000
-      12'h01c:                     region = (a_q[7:5] != 3'd0) ? R_PROT : R_INPUT; // 0x01C00060 = prot
+      12'h01c:                     region = (a_q[7:4] >= 4'd6) ? R_PROT : R_INPUT; // input 0..5, prot 0x60-0x7f
       12'h01e:                     region = R_SOUND;     // 0x01E00000
       12'h01f:                     region = R_CTRL;      // 0x01F00000
       12'h020,12'h021,12'h022,12'h023,12'h024,12'h025,12'h026,12'h027,
@@ -175,7 +182,21 @@ module yunit_mem
       end else if (rgn == R_PAL) begin
         rel = gw - WB_PAL;   if (rel < PALW)  read_word = pal[rel];
       end else if (rgn == R_CMOS) begin
-        rel = gw - WB_CMOS;  if (rel < CMOSW) read_word = nvram[rel];
+        // CMOS/NVRAM, paged: index = cmos_page*0x1000 + (offset within page).
+        rel = gw - WB_CMOS;  if (rel < CMOSW) read_word = nvram[{cmos_page, rel[11:0]}];
+      end else if (rgn == R_INPUT) begin
+        // MAME input_r: offset 0=IN0, 1=IN1, 2=IN2, 3=DSW (all active-low).
+        rel = gw - WB_INPUT;
+        case (rel[1:0])
+          2'd0: read_word = inputs[15:0];    // IN0 (twin-stick)
+          2'd1: read_word = inputs[31:16];   // IN1 (coins/start/service/tilt)
+          2'd2: read_word = inputs[47:32];   // IN2
+          2'd3: read_word = inputs[63:48];   // DSW (coinage/dips)
+          default: read_word = 16'hFFFF;
+        endcase
+        if (rel > 28'd3) read_word = 16'hFFFF; // UNK0/UNK1: idle (active-low)
+      // R_PROT: protection is inert for Smash T.V. (init_smashtv m_prot_data=nullptr),
+      // so protection_r returns 0 — the default read_word value. No case needed.
       end else if (rgn == R_GFX) begin
         // MAME gfxrom_r (midyunit_v.cpp:116): offset*=2 (word->byte-pair);
         // return gfx[2*rel] | gfx[2*rel+1]<<8. Unpacked 1 byte/pixel.
@@ -293,16 +314,24 @@ module yunit_mem
                 if (lastb >= 6'd32 && (wrel+2) < PALW)  pal[wrel + 2] <= merged_s[47:32];
               end
               R_CMOS: begin
+                // Paged: index = cmos_page*0x1000 + (offset within page). MAME's
+                // cmos_w is ungated (it does not check the cmos_w_enable latch).
                 wrel = widx - WB_CMOS;
-                if (wrel < CMOSW)                       nvram[wrel]     <= merged_s[15:0];
-                if (lastb >= 6'd16 && (wrel+1) < CMOSW) nvram[wrel + 1] <= merged_s[31:16];
-                if (lastb >= 6'd32 && (wrel+2) < CMOSW) nvram[wrel + 2] <= merged_s[47:32];
+                if (wrel < CMOSW)                       nvram[{cmos_page, wrel[11:0]}]         <= merged_s[15:0];
+                if (lastb >= 6'd16 && (wrel+1) < CMOSW) nvram[{cmos_page, wrel[11:0]} + 14'd1] <= merged_s[31:16];
+                if (lastb >= 6'd32 && (wrel+2) < CMOSW) nvram[{cmos_page, wrel[11:0]} + 14'd2] <= merged_s[47:32];
               end
               default: ; // ROM / register regions: drop
             endcase
-            // CONTROL register write (0x01F00000): capture videobank (bit 5),
-            // which selects the VRAM byte-lane plane (MAME control_w).
-            if (region == R_CTRL) videobank <= wd_q[5];
+            // CONTROL register write (0x01F00000, MAME control_w): videobank
+            // (bit 5, VRAM byte-lane plane), CMOS page (bits 7:6 × 0x1000), and
+            // autoerase enable (~bit 4). The field write lands wd_q at boff, but
+            // the CPU writes CONTROL as an aligned word, so bits 4-7 are in wd_q.
+            if (region == R_CTRL) begin
+              videobank <= wd_q[5];
+              cmos_page <= wd_q[7:6];
+              autoerase <= ~wd_q[4];
+            end
             mem_rdata <= 32'h0;
           end else begin
             mem_rdata <= 32'((win_s >> boff) & rmask);

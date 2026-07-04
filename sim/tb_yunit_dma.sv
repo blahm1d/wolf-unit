@@ -32,6 +32,7 @@ module tb_yunit_dma;
   logic [FB_ADDR_W-1:0] fb_addr;
   logic [15:0] fb_wdata;
   logic        busy, blit_irq;
+  logic [15:0] dma_palette;   // yunit_dma output (unused here); .* needs a match
 
   yunit_dma dut(.*);
 

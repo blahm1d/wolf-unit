@@ -26,7 +26,7 @@ module tb_yunit_fwd;
   yunit_memsys #(.ROM_HEX("build/smashtv_maindata_ffwd.hex")) u_sys (.clk(clk), .rst(rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size), .mem_wdata(mem_wdata),
     .mem_rdata(mem_rdata), .mem_ack(mem_ack), .src_req(src_req), .src_addr(src_addr),
-    .src_data(src_data), .src_ack(src_ack), .blit_busy(blit_busy));
+    .src_data(src_data), .src_ack(src_ack), .inputs(64'hFFFF_FFFF_FFFF_FFFF), .blit_busy(blit_busy));
 
   int cyc=0; logic done=0;
   logic [31:0] pc_prev, max_pc=0; int same_pc_cyc=0; int n_blit=0;

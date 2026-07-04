@@ -40,7 +40,7 @@ module tb_yunit_memsys;
     .mem_size(mem_size), .mem_wdata(mem_wdata),
     .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
-    .blit_busy(blit_busy)
+    .inputs(64'hFFFF_FFFF_FFFF_FFFF), .blit_busy(blit_busy)
   );
 
   int errors = 0;
