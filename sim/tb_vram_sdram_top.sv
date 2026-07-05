@@ -12,12 +12,14 @@ module tb_vram_sdram_top;
   logic req=0, we=0, videobank=0; logic [27:0] widx=0; logic [3:0] boff=0; logic [5:0] sz=0;
   logic [31:0] wd=0; logic [15:0] dma_palette=0; logic [31:0] rdata; logic done;
   logic fb_we=0; logic [17:0] fb_addr=0; logic [15:0] fb_wdata=0; logic fb_ack;
+  logic erase_start=0; logic [8:0] erase_row0=0; logic [9:0] erase_lines=0; logic erase_busy;
   logic [AW-1:0] sd_addr; logic [15:0] sd_din, sd_dout; logic [1:0] sd_be; logic sd_rd, sd_wr, sd_ack;
 
   vram_sdram_top #(.VRAMW(VRAMW), .SD_AW(AW), .VRAM_BASE('0)) dut (
     .clk(clk), .rst(rst), .req(req), .we(we), .widx(widx), .boff(boff), .sz(sz), .wd(wd),
     .videobank(videobank), .dma_palette(dma_palette), .rdata(rdata), .done(done),
     .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(fb_ack),
+    .erase_start(erase_start), .erase_row0(erase_row0), .erase_lines(erase_lines), .erase_busy(erase_busy),
     .sd_addr(sd_addr), .sd_din(sd_din), .sd_be(sd_be), .sd_rd(sd_rd), .sd_wr(sd_wr),
     .sd_dout(sd_dout), .sd_ack(sd_ack));
   sdram_model #(.AW(AW), .LATENCY(LAT)) mem (
@@ -83,6 +85,24 @@ module tb_vram_sdram_top;
 
     // 4) CPU write then fb overwrite then CPU read (coherence)
     vwrite(302,4'd0,6'd16,32'h0F0F); fb_write(2*302+0,16'h9999); vread_chk(302,4'd0,6'd16,"cpu_then_fb");
+
+    // 5) autoerase: preload src rows 510(even)/511(odd), sweep rows 100..102, verify copy
+    for (int x=0; x<4; x++) begin
+      fb_write((510<<9)|x, 16'hE000 | x[15:0]);   // even-target erase pattern
+      fb_write((511<<9)|x, 16'hF000 | x[15:0]);   // odd-target erase pattern
+    end
+    @(posedge clk); erase_row0<=9'd101; erase_lines<=10'd2; erase_start<=1'b1;   // sweeps rows 100,101,102
+    @(posedge clk); erase_start<=1'b0;
+    repeat(2) @(posedge clk);
+    while (erase_busy) @(posedge clk);
+    repeat(2) @(posedge clk);
+    for (int x=0; x<4; x++) begin
+      nchk++;
+      if (mem.mem[(100<<9)|x] !== (16'hE000|x[15:0])) begin $display("FAIL ae_row100 x%0d = %04x", x, mem.mem[(100<<9)|x]); errs++; end
+      if (mem.mem[(101<<9)|x] !== (16'hF000|x[15:0])) begin $display("FAIL ae_row101 x%0d = %04x", x, mem.mem[(101<<9)|x]); errs++; end
+      if (mem.mem[(102<<9)|x] !== (16'hE000|x[15:0])) begin $display("FAIL ae_row102 x%0d = %04x", x, mem.mem[(102<<9)|x]); errs++; end
+    end
+    $display("CHECK autoerase rows 100/101/102 copied from src 510/511");
 
     if (errs==0) $display("== tb_vram_sdram_top PASS (LATENCY=%0d, %0d reads)", LAT, nchk);
     else         $display("== tb_vram_sdram_top FAIL (LATENCY=%0d, %0d/%0d)", LAT, errs, nchk);

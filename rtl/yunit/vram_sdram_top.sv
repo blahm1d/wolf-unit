@@ -29,6 +29,11 @@ module vram_sdram_top #(
   input  logic [17:0]  fb_addr,
   input  logic [15:0]  fb_wdata,
   output logic         fb_ack,
+  // autoerase sweep trigger (frame-paced); caller gates on the CONTROL /autoerase enable
+  input  logic         erase_start,
+  input  logic [8:0]   erase_row0,
+  input  logic [9:0]   erase_lines,
+  output logic         erase_busy,
   // shared single-word SDRAM channel
   output logic [SD_AW-1:0] sd_addr,
   output logic [15:0]  sd_din,
@@ -61,22 +66,61 @@ module vram_sdram_top #(
     end
   end
 
-  // ---- grant-held transaction arbiter (CPU field > fb) ----
+  // ---- autoerase: row-copy sweep (src row 510|parity -> dst row; skip rows 510/511) ----
+  // Per entry: read src -> write dst, over SDRAM (2 transactions). Frame-paced background;
+  // lowest arbiter priority (yields to CPU field + fb write).
+  localparam logic [1:0] AE_IDLE=2'd0, AE_RD=2'd1, AE_WR=2'd2, AE_ADV=2'd3;
+  logic [1:0] ae; logic er_run; logic [8:0] er_row, er_x; logic [9:0] er_left; logic [15:0] er_data;
+  wire [17:0] ae_src = {8'hFF, er_row[0], er_x};
+  wire [17:0] ae_dst = {er_row, er_x};
+  wire ae_skip = (er_row == 9'd510) || (er_row == 9'd511);
+  wire ae_rd_req = (ae == AE_RD) & ~ae_skip;
+  wire ae_wr_req = (ae == AE_WR);
+  logic ae_ack_i;
+  assign erase_busy = er_run;
+  always_ff @(posedge clk) begin
+    if (rst) begin ae <= AE_IDLE; er_run <= 1'b0; end
+    else case (ae)
+      AE_IDLE: if (erase_start && erase_lines != 10'd0) begin
+                 er_run <= 1'b1; er_row <= erase_row0 - 9'd1; er_x <= 9'd0;
+                 er_left <= erase_lines + 10'd1; ae <= AE_RD;
+               end
+      AE_RD:   if (ae_skip)        ae <= AE_ADV;              // never erase the pattern rows
+               else if (ae_ack_i) begin er_data <= sd_dout; ae <= AE_WR; end
+      AE_WR:   if (ae_ack_i)       ae <= AE_ADV;              // dst written
+      AE_ADV:  begin
+                 if (er_x == 9'd511) begin
+                   er_x <= 9'd0; er_row <= er_row + 9'd1; er_left <= er_left - 10'd1;
+                   if (er_left <= 10'd1) begin er_run <= 1'b0; ae <= AE_IDLE; end
+                   else ae <= AE_RD;
+                 end else begin er_x <= er_x + 9'd1; ae <= AE_RD; end
+               end
+      default: ae <= AE_IDLE;
+    endcase
+  end
+
+  // ---- grant-held transaction arbiter (CPU field > fb > autoerase) ----
   wire cpu_req = c_rd | c_wr;
   wire fb_req  = f_pending;
-  logic [1:0] gnt; logic gnt_held; logic [1:0] gnt_r;
+  wire ae_req  = ae_rd_req | ae_wr_req;
+  logic [1:0] gnt; logic gnt_held; logic [1:0] gnt_r; logic bubble;
   always_comb begin
     if (gnt_held)      gnt = gnt_r;
-    else if (cpu_req)  gnt = 2'd1;
-    else if (fb_req)   gnt = 2'd2;
+    else if (bubble)   gnt = 2'd0;     // 1-cycle gap: drops sd_rd/sd_wr so the next
+    else if (cpu_req)  gnt = 2'd1;     //   transaction gets a clean rising edge (the
+    else if (fb_req)   gnt = 2'd2;     //   model edge-accepts; back-to-back rd->wr would
+    else if (ae_req)   gnt = 2'd3;     //   otherwise keep (rd|wr) high and stall)
     else               gnt = 2'd0;
   end
   always_ff @(posedge clk) begin
-    if (rst) begin gnt_held <= 1'b0; gnt_r <= 2'd0; end
-    else if (!gnt_held) begin
-      if (gnt != 2'd0) begin gnt_held <= 1'b1; gnt_r <= gnt; end
-    end else if (sd_ack) begin
-      gnt_held <= 1'b0;                 // transaction complete -> re-arbitrate
+    if (rst) begin gnt_held <= 1'b0; gnt_r <= 2'd0; bubble <= 1'b0; end
+    else begin
+      bubble <= 1'b0;
+      if (!gnt_held) begin
+        if (!bubble && gnt != 2'd0) begin gnt_held <= 1'b1; gnt_r <= gnt; end
+      end else if (sd_ack) begin
+        gnt_held <= 1'b0; bubble <= 1'b1;   // transaction done -> gap -> re-arbitrate
+      end
     end
   end
 
@@ -84,7 +128,7 @@ module vram_sdram_top #(
   logic c_ack_i, f_ack_i;
   always_comb begin
     sd_addr = '0; sd_din = 16'h0; sd_be = 2'b00; sd_rd = 1'b0; sd_wr = 1'b0;
-    c_ack_i = 1'b0; f_ack_i = 1'b0;
+    c_ack_i = 1'b0; f_ack_i = 1'b0; ae_ack_i = 1'b0;
     case (gnt)
       2'd1: begin                        // CPU field
         sd_addr = c_addr; sd_din = c_din; sd_be = c_be; sd_rd = c_rd; sd_wr = c_wr;
@@ -93,6 +137,11 @@ module vram_sdram_top #(
       2'd2: begin                        // fb write (full-word)
         sd_addr = VRAM_BASE + {{(SD_AW-18){1'b0}}, f_a}; sd_din = f_d; sd_be = 2'b11; sd_wr = f_pending;
         f_ack_i = sd_ack;
+      end
+      2'd3: begin                        // autoerase: read src / write dst (full-word)
+        if (ae_rd_req) begin sd_addr = VRAM_BASE + {{(SD_AW-18){1'b0}}, ae_src}; sd_be = 2'b00; sd_rd = 1'b1; end
+        else           begin sd_addr = VRAM_BASE + {{(SD_AW-18){1'b0}}, ae_dst}; sd_din = er_data; sd_be = 2'b11; sd_wr = 1'b1; end
+        ae_ack_i = sd_ack;
       end
       default: ;
     endcase
