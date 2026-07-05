@@ -8,13 +8,16 @@
 `timescale 1ns/1ps
 `default_nettype none
 module yunit_scanline #(
-  parameter int FB_ADDR_W = 18
+  parameter int FB_ADDR_W = 18,
+  parameter int NCOL      = 512,     // entries to prefetch per row (>= visible cols)
+  parameter int FIRST_ROW = 0        // VRAM row displayed at frame top (= DISP_ROW0)
 )(
   input  logic         clk,
   input  logic         rst,
+  input  logic         ce_pix,                 // pixel-clock enable (gates the readout only)
   input  logic         vblank,                 // frame boundary: reprime for the top row
   input  logic [FB_ADDR_W-1:0] vram_raddr,     // (row<<9)|col  (from yunit_video)
-  output logic [15:0]  vram_rdata,             // registered, 1-clk
+  output logic [15:0]  vram_rdata,             // registered, 1 ce_pix latency (matches BRAM model)
   output logic         scan_req,
   output logic [17:0]  scan_addr,
   input  logic [15:0]  scan_data,
@@ -31,7 +34,10 @@ module yunit_scanline #(
   // (the registered swap lands next edge), read the prefetched (next-row) buffer NOW -- else
   // the first pixel of each row would read the stale buffer (1-clk swap latency artifact).
   wire sel_now = (req_row == disp_row) ? disp_sel : ~disp_sel;
-  always_ff @(posedge clk) vram_rdata <= sel_now ? lb1[req_col] : lb0[req_col];
+  // ce_pix-gated read: advance the readout once per pixel, exactly like the BRAM model that
+  // yunit_video's 3-stage (vram_rdata -> pal_rdata -> vid) pipeline was validated against.
+  // An every-clk read collapses the pipeline and shifts color vs de by ~2 pixels.
+  always_ff @(posedge clk) if (ce_pix) vram_rdata <= sel_now ? lb1[req_col] : lb0[req_col];
 
   // which row each buffer currently holds (+ valid)
   logic [ROWW-1:0] buf_row [0:1]; logic buf_valid [0:1];
@@ -52,9 +58,13 @@ module yunit_scanline #(
       buf_valid[0]<=1'b0; buf_valid[1]<=1'b0;
     end else begin
       vbl_q <= vblank;
-      // frame start (vblank falling): reprime to the top row; invalidate both buffers.
-      if (vbl_q && !vblank) begin
-        disp_sel<=1'b0; disp_row<=req_row; buf_valid[0]<=1'b0; buf_valid[1]<=1'b0; loading<=1'b0;
+      // vblank START (rising): prime rows FIRST_ROW / FIRST_ROW+1 during the blank so they
+      // are valid BEFORE the active region — which is at the top (vc=0), with no vertical
+      // back porch, so row 0 displays immediately at frame top. Priming at vblank FALL would
+      // race the load against the first pixels of row 0.
+      if (!vbl_q && vblank) begin
+        disp_sel<=1'b0; disp_row<=ROWW'(FIRST_ROW); buf_valid[0]<=1'b0; buf_valid[1]<=1'b0;
+        loading<=1'b0; scan_req<=1'b0;   // drop req so the first new request re-edges (model edge-accepts)
       end else if (!vblank && (req_row != disp_row)) begin
         // row advanced -> the prefetched next-row buffer becomes the display
         disp_sel<=~disp_sel; disp_row<=req_row;
@@ -68,7 +78,7 @@ module yunit_scanline #(
         if (scan_req && scan_ack) begin
           if (tgt_sel) lb1[li] <= scan_data; else lb0[li] <= scan_data;
           scan_req <= 1'b0;
-          if (li == 9'd511) begin loading<=1'b0; buf_row[tgt_sel]<=tgt_row; buf_valid[tgt_sel]<=1'b1; end
+          if (li == NCOL-1) begin loading<=1'b0; buf_row[tgt_sel]<=tgt_row; buf_valid[tgt_sel]<=1'b1; end
           else li <= li + 9'd1;
         end else if (!scan_req) scan_req <= 1'b1;
       end

@@ -12,7 +12,7 @@ module tb_yunit_scanline;
   logic scan_req; logic [17:0] scan_addr; logic [15:0] scan_data; logic scan_ack;
 
   yunit_scanline #(.FB_ADDR_W(FB)) dut (
-    .clk(clk), .rst(rst), .vblank(vblank), .vram_raddr(vram_raddr), .vram_rdata(vram_rdata),
+    .clk(clk), .rst(rst), .ce_pix(1'b1), .vblank(vblank), .vram_raddr(vram_raddr), .vram_rdata(vram_rdata),
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack));
   // read-only scan channel -> sdram_model (wr tied off)
   sdram_model #(.AW(AW), .LATENCY(LAT)) mem (
