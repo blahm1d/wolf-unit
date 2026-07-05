@@ -48,7 +48,8 @@ module yunit_dma
 
   // Status
   output logic        busy,          // COMMAND bit15 as seen by the CPU
-  output logic        blit_irq       // -> 34010 LINT1; set on completion, cleared on COMMAND write
+  output logic        blit_irq,      // -> 34010 LINT1; set on completion, cleared on COMMAND write
+  output logic [15:0] dma_palette    // DMA_PALETTE reg -> yunit_mem CPU vram_w byte-lane
 );
 
   // ---- Register file ----------------------------------------------------
@@ -63,7 +64,8 @@ module yunit_dma
   wire [7:0]  col_lo     = regf[DMA_COLOR][7:0];
   wire        wdata_trig = reg_wdata[DMA_CMD_TRIG_BIT];
 
-  assign busy      = busy_r;
+  assign busy        = busy_r;
+  assign dma_palette = regf[DMA_PALETTE];
   // CPU poll of COMMAND sees live busy in bit15; other regs read back directly.
   assign reg_rdata = (reg_addr == DMA_COMMAND) ? {busy_r, cmd_reg[14:0]} : regf[reg_addr];
 

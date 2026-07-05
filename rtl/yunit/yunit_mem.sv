@@ -47,7 +47,17 @@ module yunit_mem
   input  logic  [5:0] mem_size,          // field width 1..32
   input  logic [31:0] mem_wdata,
   output logic [31:0] mem_rdata,
-  output logic        mem_ack
+  output logic        mem_ack,
+
+  // Blitter VRAM write port (yunit_dma fb_*): writes a full 16-bit
+  // {palette,pixel} local_videoram word at a PIXEL index, bypassing the
+  // videobank byte-lane (matches MAME dma_draw's direct local_videoram store).
+  input  logic                  fb_we,
+  input  logic [FB_ADDR_W-1:0]  fb_addr,
+  input  logic [15:0]           fb_wdata,
+  // Blitter DMA_PALETTE reg — the CPU vram_w byte-lane folds this into the
+  // plane it is NOT writing (MAME midyunit_v.cpp:140-142). 0 until wired.
+  input  logic [15:0]           dma_palette
 );
 
   // ---- Region encoding --------------------------------------------------
@@ -71,7 +81,6 @@ module yunit_mem
 
   // Y-unit VRAM planar access state (MAME midyunit_v.cpp control_w / vram_r/w).
   logic        videobank = 1'b0;         // CONTROL bit 5: 1 = pixel plane, 0 = palette-base plane
-  wire  [15:0] dma_palette = 16'h0000;   // blitter DMA_PALETTE reg (0 until yunit_dma wired, Phase 3)
   logic [15:0] nvram [0:CMOS_WORDS-1];   // battery NVRAM ('cmos' is a Verilog gate-primitive keyword)
   initial begin
     // sim-only preload; ROM_HEX is generated from the user's ROM (see sim/).
@@ -189,6 +198,12 @@ module yunit_mem
       mem_ack   <= 1'b0;
       mem_rdata <= 32'h0;
     end else begin
+      // Blitter VRAM write (independent of the CPU access FSM). The blitter
+      // never writes the same pixel the CPU is mid-accessing (the CPU polls
+      // the blitter and leaves VRAM alone while a blit runs), so a plain
+      // per-index store is safe in this functional model.
+      if (fb_we) vram[fb_addr] <= fb_wdata;
+
       unique case (state)
         M_IDLE: begin
           mem_ack <= 1'b0;

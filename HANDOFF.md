@@ -122,31 +122,81 @@ keyword; this bites you if you re-add it).
 
 ---
 
-## After the stall is cracked — the remaining Phase 2/3 path (build-to-MAME-spec)
+## Phase 2/3 path — CORRECTED BY MEASUREMENT (2026-07-04 MAME session)
 
-The interrupt/video-timing wiring I researched but did NOT build (it was premature —
-the game stalls before arming interrupts). When you get past the stall, this is next:
+⚠️ **The old "DPYINT/LINT1 interrupt-first" plan is WRONG for Smash T.V.** Measured
+in MAME (18 s of attract, whole trace):
+- **Zero `EINT`, one `DINT`** — the main 34010 **never enables maskable interrupts**.
+- It **never programs** DPYINT / INTENB / the video-timing regs (HESYNC..VTOTAL). The
+  only 34010 I/O regs touched are **CONVDP (`@C0000140`, 332×)** and CONTROL (`@C00000B0`,
+  1×) — both blitter/setup, not timing.
+- `midyunit.cpp` asserts **no interrupt line on the main CPU** (only the *sound* CPU
+  gets an NMI from the sound latch). The Y-unit uses **external video timing**, and the
+  game loop is a **poll-driven blitter draw loop**, not interrupt-driven.
+- **Frame/blitter sync = poll `DMA_COMMAND` bit 15.** The game writes a blit command
+  (bit 15 set = go/busy), then polls `dma_r` (`0x01A80000`, the `0x01A00000` mirror)
+  until bit 15 clears. MAME: `midyunit_v.cpp:372` `m_dma_register[DMA_COMMAND] &= ~0x8000`.
+  **`yunit_dma` already implements this exactly** (`reg_rdata` returns `{busy_r, cmd[14:0]}`
+  for DMA_COMMAND; set on trigger, cleared on done). Its `blit_irq`/LINT1 output exists
+  but the game ignores it. So **no CPU interrupt wiring is needed to render.**
 
-1. **DPYINT** (frame heartbeat): instantiate `rtl/tms34010/rtl/video/tms34010_video.sv`
-   (standalone; ports read — feeds timing regs → `dpyint_pulse`). Wire its timing-reg
-   inputs from io_reg[HESYNC..VTOTAL,DPYINT], clock it (functional: core clk; real:
-   pixel clk), route `dpyint_pulse` → a new `di_set` on `tms34010_io_regs` that sets
-   `INTPEND.DI` (bit 10), mirroring the existing `wvp_set`. Also feed video `vcount`/
-   `hcount` back so VCOUNT/HCOUNT reads are live. MAME spec: `tms34010.cpp:1022-1026`
-   (VCOUNT==DPYINT → set DI); `:826-835` (LINT1/2 → INT1/2); `:652` (INTPEND & INTENB).
-2. **LINT1**: add an external interrupt input to the core (P0003) → `int1_set` → INTPEND.INT1,
-   fed by `yunit_dma.blit_irq`.
-3. **Wire yunit_dma** to the DMA register region (0x01A00000, R_DMA in yunit_mem) +
-   gfx-unpack→`src_*` + `fb_*`→VRAM. Feed its DMA_PALETTE reg to yunit_mem's `dma_palette`.
-4. **yunit_video** scanout: VRAM (pixel plane) → pen_map6 → palette (xRGB1555) → RGB →
-   **first rendered frame vs MAME** (Phase-3 gate). Compare against a MAME attract-mode
-   frame dump.
-5. Inputs/CMOS, then **sound integration**: `rtl/sound/williams_cvsd/williams_cvsd_board.vhd`
-   (darfpga: 6809+jt51+hc55564+PIA; map == Y-unit) — adapt ROM banking to Smash TV's
-   `sl2` sound ROMs, wire the sound latch (0x01E00000) → `sound_select`/`sound_trig`.
-   ⚠️ GPL — the finished core is GPL (fine for a free/open release).
-6. Template_MiSTer `emu` wrap + SDRAM + MRA (`mra/Smash TV.mra` provisional), Quartus
-   build, DE10-Nano hardware.
+So the real Phase 2/3, in order:
+
+0. **Sim fast-forward past the ~140M-cycle POST** (Task #5) so an integrated TB reaches
+   the draw loop (`~0xFFF4FC40`, the sprite-list walker) quickly. HW keeps the real POST.
+1. **Wire `yunit_dma` into the integrated core** — ✅ **BUILT + Icarus-verified 2026-07-04**
+   as `rtl/yunit/yunit_memsys.sv` (wraps `yunit_mem` + `yunit_dma`, presents the CPU mem
+   interface): routes DMA region (`0x01A00000`, mirror `0x01A80000`) → blitter regs with a
+   2-cycle ack FSM; `yunit_dma.fb_*` → new VRAM write port on `yunit_mem`; `DMA_PALETTE` →
+   `yunit_mem.dma_palette`; `src_*` exposed as ports (external gfx ROM). `tb_yunit_memsys`
+   (bus-driver, no core → Icarus) PASSES: programs a blit, triggers via COMMAND bit15,
+   polls to done (the game's exact sync), verifies VRAM — solid fill (mode 0xF) + gfx copy
+   (mode 0x3). **Remaining for this step:** (a) swap `yunit_mem`→`yunit_memsys` in the
+   integrated boot TB (Questa) so the REAL CPU drives it; (b) a gfx-ROM source (extract +
+   1-byte/pixel unpack from the user's smashtv.zip); (c) handle CPU reads of the gfx window
+   `0x02000000` (`gfxrom_r` packing) for the boot checksum — currently returns 0.
+2. **`yunit_video` scanout** — ✅ **BUILT + Icarus-verified 2026-07-04** (`rtl/yunit/yunit_video.sv`,
+   `tb_yunit_video`): VRAM word → `pen_map6 {w[11:8],w[15:14],w[5:0]}` → palette (xRGB1555) →
+   `pal5bit` RGB888, in raster order, with external video timing (ours). 3-stage read pipeline
+   (vram_rdata + pal_rdata + output reg); de/sync delayed to match. Geometry parameterized —
+   **Smash T.V. = SLOW/stdres** (midyunit.cpp:1238 "slow==smashtv"; VRAM 512 cols, coladdr wraps
+   `0x1ff`; set_raw stdres visarea). Test proves the pen/palette/RGB pipeline (white/black/RGB).
+   **Remaining for the first-frame gate:** add a VRAM + palette READ port to `yunit_mem` and wire
+   `yunit_video` to them at the system level; get the real game to draw an attract frame into
+   VRAM (needs the fast-forward + gfx source above); dump the frame and diff vs a MAME
+   `-seconds_to_run` attract screenshot. Display start = VRAM row 0 (game leaves DPYSTRT at reset).
+**★ PROGRESS 2026-07-04 (fast-forward + current blocker):**
+- ✅ **Sim fast-forward WORKS** (Task 0 above): one-word sim-only ROM patch — word @`0xfff4ebf0`
+  (RAM-test/checksum routine entry, normally `0x0550` SETF) → **`0x0135` EXGPC B5** makes the
+  POST return immediately with B0=0 (no errors). `sim/build/smashtv_maindata_ffwd.hex` +
+  `sim/tb_yunit_ffwd*.sv`. Boot now reaches palette-init (`fff4f6f0`) @cyc 2094 and VRAM-clear
+  (`fff505xx`) @cyc 2694 instead of ~140M cycles. The POST routine is called via `EXGPC B5`
+  (`fff47ef0: MOVI FFF4EBF0h,B5; fff47f20: EXGPC B5`), caller `CLR B0` first — so the skip is clean.
+- ⛔ **NEXT BLOCKER (pinned): a line-draw routine at `fff4fa60` gets garbage endpoints.** After
+  the VRAM clear the game reaches a DRAV/CMPXY line loop (`fff4fa60: DRAV A2,A0` / `fff4fa70:
+  CMPXY A0,A1` / `JRNN`+`JRNE`) that never terminates (PC pinned cyc 1M–3M, 0 blits). MAME draws
+  **144 lines** here fine. Golden vs ours at `fff4fa70`: A1=`000F0186` (both ✅); **A0=`000F0006`
+  (MAME) vs `000FFDBC` (ours)** — A0.Y ✅ but **A0.X garbage**; **A2=`00000001`/+1 (MAME) vs
+  `0000FFFF`/−1 (ours)** — step negated (a *consequence* of CVXYL(garbage A0)→wrong CMP/NEG at
+  `fff4f9c0–fa10`). So the root is **upstream**: the caller computes A0.X wrong. **Two hypotheses
+  to check next (MAME method, like the ANDI P0003 hunt):** (a) a 3rd core bug in the A0.X
+  computation — trace MAME back to where A0 is set for these lines and diff vs our sim; (b) the
+  fast-forward skipped a POST side-effect the coords depend on — validate by a *shrink-descriptor*
+  fast-forward (run the test on tiny regions instead of skipping) and see if A0.X comes out sane.
+  This is the gate before "first frame": once the game draws correctly, wire `yunit_video`'s
+  VRAM+palette reads to `yunit_mem` and dump a frame vs a MAME attract screenshot.
+
+3. Inputs (`0x01C00000` `input_r`) / CMOS (`0x01400000`), then **sound**:
+   `rtl/sound/williams_cvsd/williams_cvsd_board.vhd` (6809+jt51+hc55564+PIA; map == Y-unit)
+   — adapt ROM banking to Smash T.V.'s `sl2` sound ROMs, wire the sound latch
+   (`0x01E00000`) → `sound_select`/`sound_trig`. ⚠️ GPL.
+4. Template_MiSTer `emu` wrap + SDRAM + MRA, Quartus build, DE10-Nano hardware.
+
+**Y-unit peripheral map (from `midyunit.cpp:186-194`, the build-to spec):**
+`0x00000000` VRAM · `0x01000000` mainram · `0x01400000` CMOS · `0x01800000` palette ·
+`0x01A00000`(+mirror `0x080000`) DMA blitter · `0x01C00000` inputs · `0x01C00060`
+protection/cmos-enable · `0x01E00000` sound · `0x01F00000` control · `0x02000000` gfx ROM ·
+`0xFF800000` maindata ROM.
 
 ## Licensing summary
 birdybro TMS34010 = MIT; jt51/darfpga/6809 = GPL → **whole core is GPL** (open, fine

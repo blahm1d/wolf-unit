@@ -1,0 +1,135 @@
+// yunit_memsys.sv — Y-unit memory subsystem: yunit_mem + yunit_dma glued into
+// one slave on the TMS34010 core's request-valid memory interface.
+//
+// This is the block the CPU talks to. It routes:
+//   - the DMA blitter register region (0x01A00000, mirror +0x80000) -> yunit_dma
+//   - everything else                                               -> yunit_mem
+// and wires the blitter back into VRAM: yunit_dma.fb_* -> yunit_mem VRAM write
+// port, yunit_dma.dma_palette -> yunit_mem CPU vram_w byte-lane.
+//
+// The unpacked gfx-ROM read (yunit_dma.src_*) is exposed as ports — on HW it is
+// backed by SDRAM; in sim by a gfx model. (CPU reads of the gfx *window*
+// 0x02000000, used only by the boot checksum, are still handled by yunit_mem
+// and currently return 0 — wired when the boot checksum path is exercised.)
+//
+// Measured rationale (2026-07-04 MAME session): Smash T.V. drives the whole
+// game loop through this blitter and polls DMA_COMMAND bit15 for done; it uses
+// no CPU interrupts. So this subsystem — not any DPYINT/LINT1 wiring — is what
+// makes the game render. yunit_dma.blit_irq is left unconnected (game ignores it).
+
+`default_nettype none
+
+module yunit_memsys
+  import yunit_pkg::*;
+#(
+  parameter ROM_HEX = "smashtv_maindata.hex"
+)(
+  input  logic        clk,
+  input  logic        rst,
+
+  // CPU (TMS34010 core) request-valid memory interface.
+  input  logic        mem_req,
+  input  logic        mem_we,
+  input  logic [31:0] mem_addr,          // bit address
+  input  logic  [5:0] mem_size,          // field width 1..32
+  input  logic [31:0] mem_wdata,
+  output logic [31:0] mem_rdata,
+  output logic        mem_ack,
+
+  // Unpacked-gfx source (to external gfx ROM / SDRAM): 1 byte/pixel.
+  output logic        src_req,
+  output logic [23:0] src_addr,
+  input  logic  [7:0] src_data,
+  input  logic        src_ack,
+
+  // Observability
+  output logic        blit_busy
+);
+
+  // ---- DMA-region detect (0x01A00000 and its 0x080000 mirror) -----------
+  wire is_dma_now = (mem_addr[31:20] == 12'h01A);
+
+  // ---- yunit_mem (all non-DMA regions, incl. VRAM/PAL/RAM/ROM/CMOS/CTRL) --
+  logic        mem_req_m;
+  logic [31:0] mem_rdata_m;
+  logic        mem_ack_m;
+
+  // ---- yunit_dma blitter ------------------------------------------------
+  logic        dma_reg_we;
+  logic  [3:0] dma_reg_addr;
+  logic [15:0] dma_reg_wdata;
+  logic [15:0] dma_reg_rdata;
+  logic        dma_fb_we;
+  logic [FB_ADDR_W-1:0] dma_fb_addr;
+  logic [15:0] dma_fb_wdata;
+  logic [15:0] dma_palette;
+  logic        dma_blit_irq_unused;
+
+  yunit_mem #(.ROM_HEX(ROM_HEX)) u_mem (
+    .clk(clk), .rst(rst),
+    .mem_req(mem_req_m), .mem_we(mem_we), .mem_addr(mem_addr),
+    .mem_size(mem_size), .mem_wdata(mem_wdata),
+    .mem_rdata(mem_rdata_m), .mem_ack(mem_ack_m),
+    .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
+    .dma_palette(dma_palette)
+  );
+
+  yunit_dma u_dma (
+    .clk(clk), .rst(rst),
+    .reg_we(dma_reg_we), .reg_addr(dma_reg_addr),
+    .reg_wdata(dma_reg_wdata), .reg_rdata(dma_reg_rdata),
+    .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
+    .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
+    .busy(blit_busy), .blit_irq(dma_blit_irq_unused), .dma_palette(dma_palette)
+  );
+
+  // ---- DMA register access FSM (2 cycles, same shape as yunit_mem) ------
+  // reg reads are combinational (dma_reg_rdata on dma_reg_addr); reg writes
+  // land on the D_ACK clock edge. One ack pulse per access.
+  typedef enum logic [0:0] { D_IDLE, D_ACK } dstate_t;
+  dstate_t dstate;
+  logic [31:0] d_addr_q;
+  logic        d_we_q;
+  logic [15:0] d_wd_q;
+  logic        dma_ack;
+
+  assign dma_reg_addr  = d_addr_q[7:4];       // reg index = addr[7:4]
+  assign dma_reg_wdata = d_wd_q;
+
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      dstate     <= D_IDLE;
+      dma_ack    <= 1'b0;
+      dma_reg_we <= 1'b0;
+    end else begin
+      dma_reg_we <= 1'b0;
+      unique case (dstate)
+        D_IDLE: begin
+          dma_ack <= 1'b0;
+          if (mem_req && is_dma_now && !mem_ack) begin
+            d_addr_q <= mem_addr;
+            d_we_q   <= mem_we;
+            d_wd_q   <= mem_wdata[15:0];
+            dstate   <= D_ACK;
+          end
+        end
+        D_ACK: begin
+          dma_ack    <= 1'b1;
+          dma_reg_we <= d_we_q;   // one-cycle write strobe into yunit_dma
+          dstate     <= D_IDLE;
+        end
+        default: dstate <= D_IDLE;
+      endcase
+    end
+  end
+
+  // ---- output mux -------------------------------------------------------
+  // Route the request: DMA region -> the DMA FSM (mem_req_m held low so
+  // yunit_mem ignores it); everything else -> yunit_mem.
+  assign mem_req_m = mem_req && !is_dma_now;
+  assign mem_ack   = is_dma_now ? dma_ack : mem_ack_m;
+  assign mem_rdata = is_dma_now ? {16'h0000, dma_reg_rdata} : mem_rdata_m;
+
+endmodule
+
+`default_nettype wire

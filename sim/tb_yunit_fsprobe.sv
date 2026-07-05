@@ -31,7 +31,8 @@ module tb_yunit_fsprobe;
     .clk(clk), .rst(rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
     .mem_size(mem_size), .mem_wdata(mem_wdata),
-    .mem_rdata(mem_rdata), .mem_ack(mem_ack)
+    .mem_rdata(mem_rdata), .mem_ack(mem_ack),
+    .fb_we(1'b0), .fb_addr('0), .fb_wdata(16'h0), .dma_palette(16'h0)
   );
 
   int cyc = 0;
