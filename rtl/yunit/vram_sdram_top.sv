@@ -34,6 +34,12 @@ module vram_sdram_top #(
   input  logic [8:0]   erase_row0,
   input  logic [9:0]   erase_lines,
   output logic         erase_busy,
+  // video scanout READ channel (highest priority = real-time). The video module owns the
+  // line-buffer + row-burst sequencing (W3) and drives this raw read channel.
+  input  logic         scan_req,       // read request (held until scan_ack)
+  input  logic [17:0]  scan_addr,      // VRAM entry to read
+  output logic [15:0]  scan_data,      // read data (valid at scan_ack)
+  output logic         scan_ack,
   // shared single-word SDRAM channel
   output logic [SD_AW-1:0] sd_addr,
   output logic [15:0]  sd_din,
@@ -99,25 +105,29 @@ module vram_sdram_top #(
     endcase
   end
 
-  // ---- grant-held transaction arbiter (CPU field > fb > autoerase) ----
+  // ---- grant-held transaction arbiter (scanout > CPU field > fb > autoerase) ----
+  // scanout is highest = real-time (must deliver pixels every line); its per-line traffic
+  // is bounded (one row) so it can't starve the others. All non-scanout requesters can
+  // wait (CPU/blitter stall gracefully; autoerase is background).
   wire cpu_req = c_rd | c_wr;
   wire fb_req  = f_pending;
   wire ae_req  = ae_rd_req | ae_wr_req;
-  logic [1:0] gnt; logic gnt_held; logic [1:0] gnt_r; logic bubble;
+  logic [2:0] gnt; logic gnt_held; logic [2:0] gnt_r; logic bubble;
   always_comb begin
     if (gnt_held)      gnt = gnt_r;
-    else if (bubble)   gnt = 2'd0;     // 1-cycle gap: drops sd_rd/sd_wr so the next
-    else if (cpu_req)  gnt = 2'd1;     //   transaction gets a clean rising edge (the
-    else if (fb_req)   gnt = 2'd2;     //   model edge-accepts; back-to-back rd->wr would
-    else if (ae_req)   gnt = 2'd3;     //   otherwise keep (rd|wr) high and stall)
-    else               gnt = 2'd0;
+    else if (bubble)   gnt = 3'd0;     // 1-cycle gap: drops sd_rd/sd_wr so the next
+    else if (scan_req) gnt = 3'd1;     //   transaction gets a clean rising edge (the
+    else if (cpu_req)  gnt = 3'd2;     //   model edge-accepts; back-to-back rd->wr would
+    else if (fb_req)   gnt = 3'd3;     //   otherwise keep (rd|wr) high and stall)
+    else if (ae_req)   gnt = 3'd4;
+    else               gnt = 3'd0;
   end
   always_ff @(posedge clk) begin
-    if (rst) begin gnt_held <= 1'b0; gnt_r <= 2'd0; bubble <= 1'b0; end
+    if (rst) begin gnt_held <= 1'b0; gnt_r <= 3'd0; bubble <= 1'b0; end
     else begin
       bubble <= 1'b0;
       if (!gnt_held) begin
-        if (!bubble && gnt != 2'd0) begin gnt_held <= 1'b1; gnt_r <= gnt; end
+        if (!bubble && gnt != 3'd0) begin gnt_held <= 1'b1; gnt_r <= gnt; end
       end else if (sd_ack) begin
         gnt_held <= 1'b0; bubble <= 1'b1;   // transaction done -> gap -> re-arbitrate
       end
@@ -128,17 +138,21 @@ module vram_sdram_top #(
   logic c_ack_i, f_ack_i;
   always_comb begin
     sd_addr = '0; sd_din = 16'h0; sd_be = 2'b00; sd_rd = 1'b0; sd_wr = 1'b0;
-    c_ack_i = 1'b0; f_ack_i = 1'b0; ae_ack_i = 1'b0;
+    c_ack_i = 1'b0; f_ack_i = 1'b0; ae_ack_i = 1'b0; scan_ack = 1'b0;
     case (gnt)
-      2'd1: begin                        // CPU field
+      3'd1: begin                        // scanout read (highest priority)
+        sd_addr = VRAM_BASE + {{(SD_AW-18){1'b0}}, scan_addr}; sd_be = 2'b00; sd_rd = scan_req;
+        scan_ack = sd_ack;
+      end
+      3'd2: begin                        // CPU field
         sd_addr = c_addr; sd_din = c_din; sd_be = c_be; sd_rd = c_rd; sd_wr = c_wr;
         c_ack_i = sd_ack;
       end
-      2'd2: begin                        // fb write (full-word)
+      3'd3: begin                        // fb write (full-word)
         sd_addr = VRAM_BASE + {{(SD_AW-18){1'b0}}, f_a}; sd_din = f_d; sd_be = 2'b11; sd_wr = f_pending;
         f_ack_i = sd_ack;
       end
-      2'd3: begin                        // autoerase: read src / write dst (full-word)
+      3'd4: begin                        // autoerase: read src / write dst (full-word)
         if (ae_rd_req) begin sd_addr = VRAM_BASE + {{(SD_AW-18){1'b0}}, ae_src}; sd_be = 2'b00; sd_rd = 1'b1; end
         else           begin sd_addr = VRAM_BASE + {{(SD_AW-18){1'b0}}, ae_dst}; sd_din = er_data; sd_be = 2'b11; sd_wr = 1'b1; end
         ae_ack_i = sd_ack;
@@ -146,5 +160,6 @@ module vram_sdram_top #(
       default: ;
     endcase
   end
+  assign scan_data = sd_dout;            // valid at scan_ack
 endmodule
 `default_nettype wire

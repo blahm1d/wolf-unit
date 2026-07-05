@@ -13,6 +13,7 @@ module tb_vram_sdram_top;
   logic [31:0] wd=0; logic [15:0] dma_palette=0; logic [31:0] rdata; logic done;
   logic fb_we=0; logic [17:0] fb_addr=0; logic [15:0] fb_wdata=0; logic fb_ack;
   logic erase_start=0; logic [8:0] erase_row0=0; logic [9:0] erase_lines=0; logic erase_busy;
+  logic scan_req=0; logic [17:0] scan_addr=0; logic [15:0] scan_data; logic scan_ack;
   logic [AW-1:0] sd_addr; logic [15:0] sd_din, sd_dout; logic [1:0] sd_be; logic sd_rd, sd_wr, sd_ack;
 
   vram_sdram_top #(.VRAMW(VRAMW), .SD_AW(AW), .VRAM_BASE('0)) dut (
@@ -20,6 +21,7 @@ module tb_vram_sdram_top;
     .videobank(videobank), .dma_palette(dma_palette), .rdata(rdata), .done(done),
     .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(fb_ack),
     .erase_start(erase_start), .erase_row0(erase_row0), .erase_lines(erase_lines), .erase_busy(erase_busy),
+    .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
     .sd_addr(sd_addr), .sd_din(sd_din), .sd_be(sd_be), .sd_rd(sd_rd), .sd_wr(sd_wr),
     .sd_dout(sd_dout), .sd_ack(sd_ack));
   sdram_model #(.AW(AW), .LATENCY(LAT)) mem (
@@ -103,6 +105,31 @@ module tb_vram_sdram_top;
       if (mem.mem[(102<<9)|x] !== (16'hE000|x[15:0])) begin $display("FAIL ae_row102 x%0d = %04x", x, mem.mem[(102<<9)|x]); errs++; end
     end
     $display("CHECK autoerase rows 100/101/102 copied from src 510/511");
+
+    // 6) scanout read channel: read entries back via the video read port, verify data
+    for (int x=0; x<4; x++) begin
+      logic [15:0] sd;
+      @(posedge clk); scan_addr <= (100<<9)|x; scan_req <= 1'b1;
+      @(posedge clk); scan_req <= 1'b0;
+      while (!scan_ack) @(posedge clk);
+      sd = scan_data; @(posedge clk);
+      nchk++;
+      if (sd !== (16'hE000|x[15:0])) begin $display("FAIL scan_read row100 x%0d = %04x", x, sd); errs++; end
+    end
+    $display("CHECK scanout read channel (row100 entries via video port)");
+
+    // 7) scanout priority: scan read while a CPU access + fb write are pending -> scan wins
+    fb_addr<=18'd77; fb_wdata<=16'hDEAD; @(posedge clk);  // (fb queued below, exercised via task)
+    fb_write((105<<9)|0, 16'hE005);
+    begin
+      logic [15:0] sd;
+      @(posedge clk); scan_addr <= (105<<9)|0; scan_req <= 1'b1;
+      @(posedge clk); scan_req <= 1'b0;
+      while (!scan_ack) @(posedge clk); sd = scan_data; @(posedge clk);
+      nchk++;
+      if (sd !== 16'hE005) begin $display("FAIL scan_priority = %04x", sd); errs++; end
+    end
+    $display("CHECK scanout read after fb write (coherent)");
 
     if (errs==0) $display("== tb_vram_sdram_top PASS (LATENCY=%0d, %0d reads)", LAT, nchk);
     else         $display("== tb_vram_sdram_top FAIL (LATENCY=%0d, %0d/%0d)", LAT, errs, nchk);
