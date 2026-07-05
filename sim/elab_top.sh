@@ -28,7 +28,7 @@ SRC+=( "$ROOT/rtl/pkg/yunit_pkg.sv"
        "$ROOT/rtl/sdram/yunit_sdram_arb.sv" "$ROOT/rtl/sdram/sdram_phy.sv" )
 while IFS= read -r f; do SRC+=( "$f" ); done < <(find "$SND/jt51/hdl" -maxdepth 1 -name '*.v' | sort)
 SRC+=( "$SND/williams_cvsd/mc6809is.v" "$SND/smashtv_snd_rom.sv"
-       "$ROOT/rtl/yunit/yunit_top.sv" )
+       "$ROOT/rtl/yunit/yunit_mem_cdc.sv" "$ROOT/rtl/yunit/yunit_top.sv" )
 
 "$VLOG" -sv -quiet -svinputport=var +define+SYNTHESIS -work work_top "${SRC[@]}"
 

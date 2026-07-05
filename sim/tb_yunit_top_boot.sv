@@ -9,8 +9,10 @@
 `default_nettype none
 module tb_yunit_top_boot;
   // clocks: core/SDRAM ~100 MHz; sound ~12 MHz (independent); ce_pix ~8.3 MHz (core/12)
-  logic clk=0;     always #5     clk=~clk;
-  logic clk_snd=0; always #41.66 clk_snd=~clk_snd;
+  logic clk=0;     always #5     clk=~clk;           // 100 MHz (memory/SDRAM/video)
+  logic clk_snd=0; always #41.66 clk_snd=~clk_snd;   // ~12 MHz sound
+  logic [1:0] cpudiv=0; always @(posedge clk) cpudiv<=cpudiv+1;
+  wire  clk_cpu = cpudiv[1];                          // clk/4 = 25 MHz, edge-aligned
   logic rst=1, rst_pon=1;
   logic [3:0] cediv=0; logic ce_pix;
   always_ff @(posedge clk) cediv <= (cediv==4'd11)?4'd0:cediv+4'd1;
@@ -30,7 +32,7 @@ module tb_yunit_top_boot;
   localparam [24:0] ROMW_BASE = 25'h0C0000;
 
   yunit_top #(.ROM_HEX("build/smashtv_maindata_ffwd.hex")) dut (
-    .clk(clk), .ce_pix(ce_pix), .clk_snd(clk_snd), .rst(rst), .rst_pon(rst_pon),
+    .clk(clk), .clk_cpu(clk_cpu), .ce_pix(ce_pix), .clk_snd(clk_snd), .rst(rst), .rst_pon(rst_pon),
     .inputs(inputs),
     .ioctl_wr(ioctl_wr), .ioctl_addr(ioctl_addr), .ioctl_dout(ioctl_dout), .ioctl_wait(ioctl_wait),
     .SDRAM_DQ(DQ), .SDRAM_A(A), .SDRAM_BA(BA), .SDRAM_DQML(DQML), .SDRAM_DQMH(DQMH),

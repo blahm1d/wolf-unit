@@ -29,7 +29,8 @@ module yunit_top
   parameter [24:0] VRAMW_BASE= 25'h0E0000,
   parameter [23:0] GFX_BYTES = 24'h180000
 )(
-  input  logic        clk,        // core clock (CPU + memory + SDRAM + video logic)
+  input  logic        clk,        // core clock (memory + SDRAM + video logic), ~96 MHz
+  input  logic        clk_cpu,    // CPU clock, ~24 MHz (TMS34010 execute path maxes ~30 MHz)
   input  logic        ce_pix,     // pixel-clock enable (video raster)
   input  logic        clk_snd,    // ~12 MHz sound-board clock
   input  logic        rst,        // core reset (active high)
@@ -79,20 +80,39 @@ module yunit_top
   // ioctl channel can write it, while the CPU/video wait until the ROMs are loaded.
   wire  core_rst = rst | ~sdram_ready | ioctl_download;
 
-  // ---- CPU <-> memory interface ----------------------------------------------
-  logic mem_req, mem_we;
-  logic [ADDR_WIDTH-1:0]       mem_addr;
-  logic [FIELD_SIZE_WIDTH-1:0] mem_size;
-  logic [DATA_WIDTH-1:0]       mem_wdata, mem_rdata;
-  logic mem_ack, int1;
+  // ---- CPU (clk_cpu ~24 MHz) <-> memsys (clk_sys 96 MHz) via CDC adapter -------
+  // The vendored TMS34010's combinational execute path maxes ~30 MHz; memsys/SDRAM/
+  // video need 96 MHz. So the CPU runs on clk_cpu and yunit_mem_cdc bridges its
+  // req/ack memory interface to memsys on clk_sys. Reset + the DMA interrupt (int1)
+  // are synchronized into clk_cpu.
+  logic core_rst_cpu_m, core_rst_cpu;
+  always_ff @(posedge clk_cpu) begin core_rst_cpu_m <= core_rst; core_rst_cpu <= core_rst_cpu_m; end
+  logic int1, int1_m, int1_cpu;
+  always_ff @(posedge clk_cpu) begin int1_m <= int1; int1_cpu <= int1_m; end
+
+  // CPU-domain memory interface (clk_cpu)
+  logic cpu_req, cpu_we; logic [ADDR_WIDTH-1:0] cpu_addr; logic [FIELD_SIZE_WIDTH-1:0] cpu_size;
+  logic [DATA_WIDTH-1:0] cpu_wdata, cpu_rdata; logic cpu_ack;
   core_state_t state_w; instr_word_t instr_w;
 
   tms34010_core u_core (
-    .clk(clk), .rst(core_rst),
-    .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size),
-    .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
+    .clk(clk_cpu), .rst(core_rst_cpu),
+    .mem_req(cpu_req), .mem_we(cpu_we), .mem_addr(cpu_addr), .mem_size(cpu_size),
+    .mem_wdata(cpu_wdata), .mem_rdata(cpu_rdata), .mem_ack(cpu_ack),
     .state_o(state_w), .pc_o(pc_dbg), .instr_word_o(instr_w),
-    .illegal_opcode_o(illegal_dbg), .lint1_in(int1));
+    .illegal_opcode_o(illegal_dbg), .lint1_in(int1_cpu));
+
+  // memsys-domain memory interface (clk_sys); fed by the CDC's memsys side
+  logic mem_req, mem_we; logic [ADDR_WIDTH-1:0] mem_addr; logic [FIELD_SIZE_WIDTH-1:0] mem_size;
+  logic [DATA_WIDTH-1:0] mem_wdata, mem_rdata; logic mem_ack;
+
+  yunit_mem_cdc #(.AW(ADDR_WIDTH), .DW(DATA_WIDTH), .SW(FIELD_SIZE_WIDTH)) u_memcdc (
+    .clk_cpu(clk_cpu), .rst_cpu(core_rst_cpu),
+    .c_req(cpu_req), .c_we(cpu_we), .c_addr(cpu_addr), .c_size(cpu_size), .c_wdata(cpu_wdata),
+    .c_ack(cpu_ack), .c_rdata(cpu_rdata),
+    .clk_sys(clk), .rst_sys(core_rst),
+    .m_req(mem_req), .m_we(mem_we), .m_addr(mem_addr), .m_size(mem_size), .m_wdata(mem_wdata),
+    .m_rdata(mem_rdata), .m_ack(mem_ack));
 
   // ---- memsys external channels ----------------------------------------------
   logic        src_req;  logic [23:0] src_addr;  logic [7:0] src_data;  logic src_ack;

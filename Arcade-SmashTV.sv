@@ -156,7 +156,7 @@ localparam CONF_STR = {
 ////////////////////////////////////////////////////////////////////////////////
 // CLOCKS — clk_sys/clk_sdram = 96 MHz (SDRAM+CPU+video), clk_snd = 12 MHz (CVSD)
 ////////////////////////////////////////////////////////////////////////////////
-wire clk_sys, clk_sdram, clk_snd;
+wire clk_sys, clk_sdram, clk_snd, clk_cpu;
 wire locked;
 
 pll pll
@@ -166,6 +166,7 @@ pll pll
 	.outclk_0(clk_sys),      // 96 MHz
 	.outclk_1(clk_sdram),    // 96 MHz, phase-shifted for the SDRAM chip
 	.outclk_2(clk_snd),      // 12 MHz sound-board clock
+	.outclk_3(clk_cpu),      // 24 MHz CPU clock (TMS34010 execute path maxes ~30 MHz)
 	.locked(locked)
 );
 
@@ -305,6 +306,7 @@ always @(posedge clk_sys)
 yunit_top #(.ROM_HEX("")) yunit_top
 (
 	.clk(clk_sys),
+	.clk_cpu(clk_cpu),
 	.ce_pix(ce_pix),
 	.clk_snd(clk_snd),
 	.rst(reset),
