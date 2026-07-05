@@ -40,6 +40,9 @@
   `ifndef USE_HW_RAM
     `define USE_HW_RAM
   `endif
+  `ifndef USE_HW_VRAM
+    `define USE_HW_VRAM
+  `endif
 `endif
 `ifdef USE_EXT_GFX
   `define YM_EXT_RD
@@ -198,9 +201,11 @@ module yunit_mem
   //  M_IDLE/M_ACK    : always. M_GFX : external gfx/rom fetch (YM_EXT_RD).
   //  M_HR1/M_HR2/M_HW2 : clocked-BRAM window read / 3rd-word / 3rd-word-write
   //                      for the CPU field engine (USE_HW_RAM / USE_HW_VRAM).
-  localparam logic [2:0] M_IDLE=3'd0, M_ACK=3'd1, M_GFX=3'd2,
-                         M_HR1=3'd3, M_HR2=3'd4, M_HFIN=3'd5, M_HW2=3'd6;
-  logic [2:0] state;
+  localparam logic [3:0] M_IDLE=4'd0, M_ACK=4'd1, M_GFX=4'd2,
+                         M_HR1=4'd3, M_HR2=4'd4, M_HFIN=4'd5, M_HW2=4'd6,
+                         // VRAM clocked engine (USE_HW_VRAM)
+                         M_VRD=4'd7, M_VWR0=4'd8, M_VWR1=4'd9, M_VWW0=4'd10, M_VWW1=4'd11;
+  logic [3:0] state;
 `ifdef YM_EXT_RD
   logic [23:0] gfx_base;      // byte addr of the 3-word (6-byte) window
   logic [2:0]  gfx_cnt;       // 0..5 fetch counter
@@ -275,6 +280,7 @@ module yunit_mem
         rel = gw - WB_RAM;   if (rel < RAMW)  read_word = ram[rel];
 `endif
       end else if (rgn == R_VRAM) begin
+`ifndef USE_HW_VRAM
         // MAME vram_r: each 34010 word offset -> 2 pixels; byte-lane per videobank.
         rel = gw - WB_VRAM;                        // 34010 VRAM word offset
         if (((rel << 1) + 28'd1) < VRAMW) begin
@@ -283,6 +289,7 @@ module yunit_mem
           else                                     // palette-base plane: the two high-bytes
             read_word = {vram[(rel<<1)+1][15:8], vram[rel<<1][15:8]};
         end
+`endif
       end else if (rgn == R_PAL) begin
 `ifndef USE_HW_RAM
         rel = gw - WB_PAL;   if (rel < PALW)  read_word = pal[rel];
@@ -443,6 +450,88 @@ module yunit_mem
   wire is_hwram = 1'b0;   // engine disabled: all regions use the functional path
 `endif
 
+`ifdef USE_HW_VRAM
+  // ---- Phase 6 W1c: clocked 2-port BRAM VRAM engine + accessor arbiter --------
+  // VRAM (512x512, 16b/pixel {palette_hi, pixel_lo}) has 4 accessors: CPU field
+  // read/write (byte-lane, videobank plane select), blitter fb_we write, and the
+  // autoerase row-copy. They map onto ONE true-dual-port BRAM via a priority
+  // arbiter: CPU field access > fb_we > autoerase (the accessors are time-disjoint
+  // in practice — the CPU polls, not draws, during blits; autoerase is post-
+  // scanout; verified by the byte-identical frame gate). Reads never straddle
+  // (measured) -> 1 word = 2 entries. Video scanout (W3) will add a read port.
+  wire is_hwvram = (region == R_VRAM);
+  logic [17:0] va_addr, vb_addr;  logic va_we, vb_we;  logic [15:0] va_wd, vb_wd, va_q, vb_q;
+
+  // CPU VRAM entry geometry (WB_VRAM=0). e0/e1 = word widx; e2/e3 = word widx+1.
+  wire [17:0] ve0 = (widx << 1);              wire [17:0] ve1 = (widx << 1) + 18'd1;
+  wire [17:0] ve2 = ((widx+28'd1) << 1);      wire [17:0] ve3 = ((widx+28'd1) << 1) + 18'd1;
+  wire [17:0] vea = (widx << 1) + {17'd0, boff[3]};   // sz<=8 single-pixel entry
+  wire v01 = (((widx<<1)+28'd1) < VRAMW);
+  wire v23 = ((((widx+28'd1)<<1)+28'd1) < VRAMW);
+  wire vea_v = ((widx<<1)+{27'd0,boff[3]}) < VRAMW;
+  // captured old entry values (for the non-videobank low-byte-preserve RMW)
+  logic [15:0] o0, o1, o2, o3;
+  wire [7:0] oea = boff[3] ? o1[7:0] : o0[7:0];
+  // merged new entry values (exact copies of the functional vram_w byte-lane math)
+  wire [15:0] vnew0  = videobank ? {dma_palette[7:0],  wd_q[7:0]}   : {wd_q[7:0],   o0[7:0]};
+  wire [15:0] vnew1  = videobank ? {dma_palette[15:8], wd_q[15:8]}  : {wd_q[15:8],  o1[7:0]};
+  wire [15:0] vnew2  = videobank ? {dma_palette[7:0],  wd_q[23:16]} : {wd_q[23:16], o2[7:0]};
+  wire [15:0] vnew3  = videobank ? {dma_palette[15:8], wd_q[31:24]} : {wd_q[31:24], o3[7:0]};
+  wire [15:0] vnewea = videobank ? {(boff[3]?dma_palette[15:8]:dma_palette[7:0]), wd_q[7:0]}
+                                 : {wd_q[7:0], oea};
+  // CPU field read: form the 16-bit word from the two entries' selected byte lane.
+  wire [15:0] vword = videobank ? {vb_q[7:0], va_q[7:0]} : {vb_q[15:8], va_q[15:8]};
+
+  // CPU port requests (combinational by state); cpu owns the ports when active.
+  wire cpu_vram_active = ((state==M_ACK) & is_hwvram) |
+                         (state==M_VRD) | (state==M_VWR0) | (state==M_VWR1) |
+                         (state==M_VWW0) | (state==M_VWW1);
+  logic [17:0] cv_aa, cv_ba;  logic cv_awe, cv_bwe;  logic [15:0] cv_awd, cv_bwd;
+  always_comb begin
+    cv_aa=ve0; cv_ba=ve1; cv_awe=1'b0; cv_bwe=1'b0; cv_awd=vnew0; cv_bwd=vnew1;
+    case (state)
+      M_VWR0: if (sz_q > 6'd16) begin cv_aa=ve2; cv_ba=ve3; end    // issue e2/e3 read
+      M_VWW0: if (sz_q <= 6'd8) begin cv_aa=vea; cv_awe=vea_v; cv_awd=vnewea; end
+              else begin cv_awe=v01; cv_awd=vnew0; cv_bwe=v01; cv_bwd=vnew1; end
+      M_VWW1: begin cv_aa=ve2; cv_ba=ve3; cv_awe=v23; cv_awd=vnew2; cv_bwe=v23; cv_bwd=vnew3; end
+      default: ;                                                   // M_ACK/M_VRD/M_VWR1: read e0/e1
+    endcase
+  end
+
+  // autoerase 3-cycle engine (ER0 issue-read -> ER0b capture src -> ER2 write).
+  // Advances only on grant (paused while CPU/fb_we own the ports); the ER0b
+  // capture is unconditional (va_q one cycle after ER0's read == src, whoever
+  // addresses the port that cycle). src row = 510|parity; rows 510/511 not erased.
+  logic [1:0]  er_ph;           // 0=ER0(read) 1=ER0b(capture) 2=ER2(write)
+  logic [15:0] er_srcval;
+  wire ae_grant = er_run & ~cpu_vram_active & ~fb_we;
+  wire [17:0] ae_src = {8'hFF, er_row[0], er_x};
+  wire [17:0] ae_dst = {er_row, er_x};
+  wire ae_dowr = (er_row != 9'd510) && (er_row != 9'd511);
+
+  // ---- 2-port arbiter: CPU field > fb_we > autoerase --------------------------
+  always_comb begin
+    va_addr=18'd0; vb_addr=18'd0; va_we=1'b0; vb_we=1'b0; va_wd=16'd0; vb_wd=16'd0;
+    if (cpu_vram_active) begin
+      va_addr=cv_aa; vb_addr=cv_ba; va_we=cv_awe; vb_we=cv_bwe; va_wd=cv_awd; vb_wd=cv_bwd;
+    end else if (fb_we) begin
+      va_addr=fb_addr; va_we=1'b1; va_wd=fb_wdata;               // blitter single-entry write
+    end else if (ae_grant && er_ph==2'd0) begin
+      va_addr=ae_src;                                            // autoerase: read src
+    end else if (ae_grant && er_ph==2'd2) begin
+      va_addr=ae_dst; va_we=ae_dowr; va_wd=er_srcval;            // autoerase: write dst
+    end
+  end
+
+  // true-dual-port VRAM BRAM (Quartus infers M10K). Plain always for sim preload.
+  always @(posedge clk) begin
+    if (va_we) vram[va_addr] <= va_wd;   va_q <= vram[va_addr];
+    if (vb_we) vram[vb_addr] <= vb_wd;   vb_q <= vram[vb_addr];
+  end
+`else
+  wire is_hwvram = 1'b0;
+`endif
+
   // The 48-bit window and merged write value are computed SEQUENTIALLY inside
   // M_ACK (below), NOT as continuous assigns: a continuous assign that reads a
   // memory via read_word() does not re-evaluate when the array is written, so a
@@ -507,12 +596,17 @@ module yunit_mem
 `ifdef YM_EXT_RD
       gfx_rd     <= 1'b0;
 `endif
+`ifdef USE_HW_VRAM
+      er_ph      <= 2'd0;
+`endif
     end else begin
       // Blitter VRAM write (independent of the CPU access FSM). The blitter
       // never writes the same pixel the CPU is mid-accessing (the CPU polls
       // the blitter and leaves VRAM alone while a blit runs), so a plain
       // per-index store is safe in this functional model.
+`ifndef USE_HW_VRAM
       if (fb_we) vram[fb_addr] <= fb_wdata;
+`endif
 
       // ---- Autoerase engine (MAME midyunit_v.cpp:534-560) ----------------
       // Per frame, every DISPLAYED row is refilled with the erase pattern the
@@ -542,6 +636,7 @@ module yunit_mem
       // controller will burst. Ordered AFTER the blitter fb_we store so a
       // same-cycle collision resolves to the erase (MAME's erase timer also
       // runs after the blit that raced it).
+`ifndef USE_HW_VRAM
       if (er_run) begin
         if (er_row != 9'd510 && er_row != 9'd511)     // never erase the erase-pattern rows
           vram[{er_row, er_x}] <= vram[{8'hFF, er_row[0], er_x}]; // src row = 510 | parity
@@ -560,6 +655,37 @@ module yunit_mem
         er_x    <= 9'd0;
         er_left <= erase_lines + 10'd1;               // + the final-line timer row (:558)
       end
+`endif
+`ifdef USE_HW_VRAM
+      // autoerase 3-cycle engine (ports driven by the VRAM arbiter above). ER0
+      // issues the src read (on grant), ER0b captures src from va_q (unconditional
+      // -- va_q one cycle after ER0 == src regardless of who addresses the port),
+      // ER2 writes dst (on grant) and advances the sweep. Paused (no advance) while
+      // the CPU field engine or fb_we owns the ports -> byte-identical to MAME's
+      // per-row copy, just spread across contention.
+      if (er_run) begin
+        case (er_ph)
+          2'd0: if (ae_grant) er_ph <= 2'd1;                   // read issued -> capture next
+          2'd1: begin er_srcval <= va_q; er_ph <= 2'd2; end    // va_q == vram[src]
+          2'd2: if (ae_grant) begin                            // dst written -> advance
+                  er_ph <= 2'd0;
+                  if (er_x == 9'd511) begin
+                    er_x    <= 9'd0;
+                    er_row  <= er_row + 9'd1;                  // mod-512 row advance
+                    er_left <= er_left - 10'd1;
+                    if (er_left <= 10'd1) er_run <= 1'b0;      // last row done
+                  end else er_x <= er_x + 9'd1;
+                end
+          default: er_ph <= 2'd0;
+        endcase
+      end else if (erase_start === 1'b1 && autoerase && erase_lines != 10'd0) begin
+        er_run  <= 1'b1;
+        er_row  <= erase_row0 - 9'd1;
+        er_x    <= 9'd0;
+        er_left <= erase_lines + 10'd1;
+        er_ph   <= 2'd0;
+      end
+`endif
 
       unique case (state)
         M_IDLE: begin
@@ -593,6 +719,11 @@ module yunit_mem
             // in M_HR1. Field math unchanged (hwin/hmerged mirror win_s/merged_s).
             mem_ack <= 1'b0;
             state   <= M_HR1;
+          end else if (is_hwvram) begin
+            // VRAM -> clocked 2-port BRAM engine. M_ACK issues the e0/e1 read (via
+            // the arbiter); reads go to M_VRD, writes to M_VWR0 (read-modify-write).
+            mem_ack <= 1'b0;
+            state   <= we_q ? M_VWR0 : M_VRD;
           end else begin
           mem_ack <= 1'b1;
           // Sample the 3-word window FRESH from committed memory this cycle.
@@ -628,6 +759,7 @@ module yunit_mem
                 if (lastb >= 6'd32 && (wrel+2) < RAMW)  ram[wrel + 2] <= merged_s[47:32];
               end
 `endif
+`ifndef USE_HW_VRAM
               R_VRAM: begin
                 // MAME vram_w byte-lane: each 34010 word offset -> 2 pixels
                 // (offset*2, +1); videobank picks pixel vs palette-base plane.
@@ -668,6 +800,7 @@ module yunit_mem
                 end
                 end // sz > 8 (2/4-pixel word write)
               end
+`endif
 `ifndef USE_HW_RAM
               R_PAL: begin
                 wrel = widx - WB_PAL;
@@ -769,6 +902,32 @@ module yunit_mem
           state   <= M_IDLE;
         end
 `endif  // USE_HW_RAM
+`ifdef USE_HW_VRAM
+        // Clocked VRAM engine. Ports are driven combinationally by `state` (via cv
+        // + the arbiter). Read: 1 word (never straddles). Write: RMW e0/e1 (+e2/e3).
+        M_VRD: begin
+          mem_rdata <= 32'((({32'h0, vword} >> boff) & rmask));   // form+extract field
+          mem_ack   <= 1'b1;
+          state     <= M_IDLE;
+        end
+        M_VWR0: begin
+          o0 <= va_q; o1 <= vb_q;                 // e0/e1 old values (read in M_ACK)
+          state <= (sz_q > 6'd16) ? M_VWR1 : M_VWW0;  // sz>16 also needs e2/e3 (issued now)
+        end
+        M_VWR1: begin
+          o2 <= va_q; o3 <= vb_q;                 // e2/e3 old values
+          state <= M_VWW0;
+        end
+        M_VWW0: begin
+          // e0/e1 (or ea) writes issued this cycle via cv/arbiter.
+          if (sz_q > 6'd16) state <= M_VWW1;
+          else begin mem_ack <= 1'b1; state <= M_IDLE; end
+        end
+        M_VWW1: begin                             // e2/e3 writes issued this cycle
+          mem_ack <= 1'b1;
+          state   <= M_IDLE;
+        end
+`endif  // USE_HW_VRAM
         default: begin
           state   <= M_IDLE;
           mem_ack <= 1'b0;
