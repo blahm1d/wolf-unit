@@ -50,7 +50,7 @@ unset LM_LICENSE_FILE MGLS_LICENSE_FILE
 # The declaration-before-use strictness of 25.1std (vlog-2730) is handled by the
 # P0002 hoist baked into the vendored core (rtl/tms34010/PATCHES.md) — re-apply it
 # after a `git -C rtl/tms34010 pull`. Full design compiles clean (0 errors).
-VLOG_FLAGS="-sv -quiet -svinputport=var"
+VLOG_FLAGS="-sv -quiet -svinputport=var ${EXTRA_VLOG:-}"
 
 cd "$ROOT/sim"
 rm -rf work; "$VLIB" work >/dev/null

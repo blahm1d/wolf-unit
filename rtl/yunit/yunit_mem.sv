@@ -26,6 +26,27 @@
 
 `default_nettype none
 
+// Phase-6 external-read machinery guard: shared FSM/ports for serving CPU
+// read-only regions (GFX, program ROM) from an external memory (SDRAM). Active
+// if EITHER region is externalized. SYNTHESIS implies both. USE_EXT_GFX /
+// USE_EXT_ROM alone drive the focused equivalence TBs (tb_yunit_gfx/tb_yunit_rom).
+`ifdef SYNTHESIS
+  `ifndef USE_EXT_GFX
+    `define USE_EXT_GFX
+  `endif
+  `ifndef USE_EXT_ROM
+    `define USE_EXT_ROM
+  `endif
+`endif
+`ifdef USE_EXT_GFX
+  `define YM_EXT_RD
+`endif
+`ifdef USE_EXT_ROM
+  `ifndef YM_EXT_RD
+    `define YM_EXT_RD
+  `endif
+`endif
+
 module yunit_mem
   import yunit_pkg::*;
 #(
@@ -94,14 +115,16 @@ module yunit_mem
   input  logic [8:0]            erase_row0,    // first DISPLAYED VRAM row
   input  logic [9:0]            erase_lines,   // visible scanline count
   output logic                  erase_busy
-`ifdef USE_EXT_GFX
-  // Phase 6 W1: external gfx read (SDRAM-backed). The unpacked gfx array is 1.5 MB
-  // and OOMs Quartus as on-chip RAM, so the CPU gfx-window read (R_GFX; boot ROM-
-  // checksum only — the blitter already reads gfx via yunit_dma.src_*) is fetched
-  // byte-by-byte through the arbiter/SDRAM instead. Same byte address space as src_*.
+`ifdef YM_EXT_RD
+  // Phase 6 W1: external read-only-region port (SDRAM-backed). The unpacked gfx
+  // array (1.5 MB) and program ROM (256 KB) OOM Quartus as on-chip RAM, so the CPU
+  // read-only windows — R_GFX (boot ROM-checksum; blitter reads gfx via src_*) and
+  // R_ROM (instruction fetch + ROM data) — are fetched byte-by-byte through the
+  // arbiter/SDRAM. ONE port: CPU R_GFX and R_ROM serialize through this FSM.
+  // SDRAM byte layout: gfx @ 0, program ROM @ SDRAM_ROMB (= gfx byte size).
   , output logic        gfx_rd      // read request (held until gfx_rack)
-  , output logic [23:0] gfx_raddr   // gfx byte address
-  , input  logic [7:0]  gfx_rdata   // gfx byte
+  , output logic [23:0] gfx_raddr   // external byte address (gfx or ROM region)
+  , input  logic [7:0]  gfx_rdata   // read byte
   , input  logic        gfx_rack    // data-valid strobe
 `endif
 );
@@ -122,7 +145,9 @@ module yunit_mem
   localparam logic [27:0] ROM_PROG_OFF = 28'h60000;          // program sits at region word 0x60000
 
   // ---- Backing stores ---------------------------------------------------
-  logic [15:0] rom  [0:ROM_WORDS-1];
+`ifndef USE_EXT_ROM
+  logic [15:0] rom  [0:ROM_WORDS-1];     // program ROM (externalized to SDRAM under USE_EXT_ROM)
+`endif
   logic [15:0] ram  [0:RAM_WORDS-1];
   logic [15:0] vram [0:VRAM_WORDS-1];    // local_videoram: 512x512 pixels, {palette_hi, pixel_lo}
   logic [15:0] pal  [0:PAL_WORDS-1];     // palette RAM (xRGB1555)
@@ -155,7 +180,9 @@ module yunit_mem
     for (int i = 0; i < VRAM_WORDS; i++) vram[i] = 16'h0000;
     for (int i = 0; i < PAL_WORDS;  i++) pal[i]  = 16'h0000;
     for (int i = 0; i < CMOS_WORDS; i++) nvram[i] = 16'h0000;
+`ifndef USE_EXT_ROM
     $readmemh(ROM_HEX, rom);
+`endif
 `ifndef USE_EXT_GFX
     for (int i = 0; i < GFX_PIXELS; i++) gfx[i]  = 8'h00;
     $readmemh(GFX_HEX, gfx);   // unpacked gfx ROM; harmless no-op if the file is absent
@@ -164,11 +191,13 @@ module yunit_mem
 `endif
 
   // ---- Request latch / FSM ---------------------------------------------
-`ifdef USE_EXT_GFX
+`ifdef YM_EXT_RD
   typedef enum logic [1:0] { M_IDLE, M_ACK, M_GFX } mstate_t;
   logic [23:0] gfx_base;      // byte addr of the 3-word (6-byte) window
   logic [2:0]  gfx_cnt;       // 0..5 fetch counter
   logic [7:0]  gfx_buf [0:4]; // bytes 0..4 (byte 5 = gfx_rdata on the last cycle)
+  // SDRAM byte layout: gfx region @ 0, program ROM region @ SDRAM_ROMB.
+  localparam logic [23:0] SDRAM_ROMB = 24'(GFX_PIXELS);   // = gfx byte size (0x180000)
 `else
   typedef enum logic [0:0] { M_IDLE, M_ACK } mstate_t;
 `endif
@@ -228,9 +257,13 @@ module yunit_mem
     begin
       read_word = 16'h0000;
       if (rgn == R_ROM) begin
+`ifndef USE_EXT_ROM
         rel = gw - WB_ROM;                           // region-relative word
         if (rel >= ROM_PROG_OFF && (rel - ROM_PROG_OFF) < ROMW)
           read_word = rom[rel - ROM_PROG_OFF];
+`endif
+        // USE_EXT_ROM: in-range R_ROM reads are served by the M_GFX external fetch;
+        // out-of-range reads fall here and return 0 (matches the internal array).
       end else if (rgn == R_RAM) begin
         rel = gw - WB_RAM;   if (rel < RAMW)  read_word = ram[rel];
       end else if (rgn == R_VRAM) begin
@@ -278,8 +311,33 @@ module yunit_mem
   wire [47:0] rmask = (48'd1 << sz) - 48'd1;         // sz low bits
   wire [47:0] smask = rmask << boff;                 // field in place
   wire [5:0]  lastb = boff + sz - 6'd1;              // top bit (<=46)
-`ifdef USE_EXT_GFX
+`ifdef YM_EXT_RD
   assign gfx_raddr = gfx_base + 24'(gfx_cnt);        // current fetch byte address
+  // Select which (if any) read-only region routes through the external fetch, and
+  // its SDRAM byte base. R_GFX: gfx region @0. R_ROM: program ROM @SDRAM_ROMB, and
+  // ONLY within the populated program range (out-of-range ROM reads fall through
+  // to the normal path -> read_word()=0, byte-identical to the internal array).
+  logic        ext_fetch;
+  logic [23:0] ext_base;
+  logic [27:0] rom_rel;
+  always_comb begin
+    ext_fetch = 1'b0;
+    ext_base  = 24'd0;
+    rom_rel   = widx - WB_ROM;
+  `ifdef USE_EXT_GFX
+    if (region == R_GFX && !we_q) begin
+      ext_fetch = 1'b1;
+      ext_base  = 24'((widx - WB_GFX) << 1);
+    end
+  `endif
+  `ifdef USE_EXT_ROM
+    if (region == R_ROM && !we_q &&
+        rom_rel >= ROM_PROG_OFF && (rom_rel - ROM_PROG_OFF) < ROMW) begin
+      ext_fetch = 1'b1;
+      ext_base  = SDRAM_ROMB + 24'((rom_rel - ROM_PROG_OFF) << 1);
+    end
+  `endif
+  end
 `endif
 
   // The 48-bit window and merged write value are computed SEQUENTIALLY inside
@@ -289,6 +347,43 @@ module yunit_mem
   // value. Sampling in the clocked block reads the committed memory each cycle.
   logic [47:0] win_s, merged_s;
   logic [27:0] wrel;                                  // region-relative write base
+
+`ifdef MEASURE_ACCESS
+  // Sim-only Phase-6 instrumentation: per-region access distribution, to decide
+  // how simple each region's synthesizable field engine can be. A "straddle"
+  // read/write spans >1 (>=word+1) or >2 (>=word+2) 16-bit words. Aligned,
+  // single-word accesses need only a registered 2-port BRAM; straddles need the
+  // multi-cycle window FSM. Guarded — inert unless +define+MEASURE_ACCESS.
+  integer rd_cnt   [0:15]; integer wr_cnt   [0:15];   // total reads / writes
+  integer rd_str1  [0:15]; integer wr_str1  [0:15];   // spans word+1
+  integer rd_str2  [0:15]; integer wr_str2  [0:15];   // spans word+2
+  integer rd_boffnz[0:15]; integer wr_boffnz[0:15];   // boff != 0
+  integer rd_szmax [0:15]; integer wr_szmax [0:15];   // max field size
+  initial begin
+    for (int i=0;i<16;i++) begin
+      rd_cnt[i]=0; wr_cnt[i]=0; rd_str1[i]=0; wr_str1[i]=0;
+      rd_str2[i]=0; wr_str2[i]=0; rd_boffnz[i]=0; wr_boffnz[i]=0;
+      rd_szmax[i]=0; wr_szmax[i]=0;
+    end
+  end
+  function automatic string rname(input logic [3:0] r);
+    case (r)
+      R_VRAM:rname="VRAM"; R_RAM:rname="RAM";  R_CMOS:rname="CMOS"; R_PAL:rname="PAL";
+      R_DMA:rname="DMA";  R_INPUT:rname="INPUT";R_PROT:rname="PROT"; R_SOUND:rname="SOUND";
+      R_CTRL:rname="CTRL";R_GFX:rname="GFX";   R_ROM:rname="ROM";   default:rname="NONE";
+    endcase
+  endfunction
+  final begin report_access(); end
+  task automatic report_access;
+    $display("=== MEASURE_ACCESS: per-region field distribution ===");
+    $display("%-6s %8s %8s %8s %6s | %8s %8s %8s %6s",
+             "region","rd","rd>=w+1","rd>=w+2","szmax","wr","wr>=w+1","wr>=w+2","szmax");
+    for (int i=0;i<16;i++) if (rd_cnt[i]||wr_cnt[i])
+      $display("%-6s %8d %8d %8d %6d | %8d %8d %8d %6d",
+        rname(i[3:0]), rd_cnt[i], rd_str1[i], rd_str2[i], rd_szmax[i],
+        wr_cnt[i], wr_str1[i], wr_str2[i], wr_szmax[i]);
+  endtask
+`endif
 
   // ---- sequential ------------------------------------------------------
   // Plain `always` (not `always_ff`) so `ram` can also be driven by the sim-only
@@ -306,7 +401,7 @@ module yunit_mem
       snd_reset  <= 1'b1;   // board held in reset until the game's first
                             // latch write with D[8]=1 releases it (MAME model)
       er_run     <= 1'b0;
-`ifdef USE_EXT_GFX
+`ifdef YM_EXT_RD
       gfx_rd     <= 1'b0;
 `endif
     end else begin
@@ -375,13 +470,15 @@ module yunit_mem
           end
         end
         M_ACK: begin
-`ifdef USE_EXT_GFX
-          // External gfx read (R_GFX, read only): fetch the 6 window bytes
-          // (words widx..widx+2 -> consecutive gfx bytes) over gfx_rd/gfx_rack,
-          // then complete. All other regions/writes take the normal path below.
-          if (region == R_GFX && !we_q) begin
+`ifdef YM_EXT_RD
+          // External read-only fetch (R_GFX and/or R_ROM): fetch the 6 window bytes
+          // (words widx..widx+2 -> consecutive little-endian bytes) over
+          // gfx_rd/gfx_rack, then complete. ext_fetch/ext_base select the region
+          // and byte base (gfx @0, program ROM @SDRAM_ROMB). Writes + all other
+          // regions (and out-of-range ROM) take the normal path below.
+          if (ext_fetch) begin
             mem_ack  <= 1'b0;                          // hold ack until fetched
-            gfx_base <= 24'((widx - WB_GFX) << 1);     // byte addr of word0 low byte
+            gfx_base <= ext_base;                      // byte addr of word0 low byte
             gfx_cnt  <= 3'd0;
             gfx_rd   <= 1'b1;
             state    <= M_GFX;
@@ -393,6 +490,21 @@ module yunit_mem
                       read_word(region, widx + 28'd1),
                       read_word(region, widx)};
           merged_s = (win_s & ~smask) | (({16'h0, wd_q} << boff) & smask);
+`ifdef MEASURE_ACCESS
+          if (we_q) begin
+            wr_cnt[region] <= wr_cnt[region] + 1;
+            if (lastb >= 6'd16) wr_str1[region] <= wr_str1[region] + 1;
+            if (lastb >= 6'd32) wr_str2[region] <= wr_str2[region] + 1;
+            if (boff != 4'd0)   wr_boffnz[region] <= wr_boffnz[region] + 1;
+            if (sz > wr_szmax[region][5:0]) wr_szmax[region] <= sz;
+          end else begin
+            rd_cnt[region] <= rd_cnt[region] + 1;
+            if (lastb >= 6'd16) rd_str1[region] <= rd_str1[region] + 1;
+            if (lastb >= 6'd32) rd_str2[region] <= rd_str2[region] + 1;
+            if (boff != 4'd0)   rd_boffnz[region] <= rd_boffnz[region] + 1;
+            if (sz > rd_szmax[region][5:0]) rd_szmax[region] <= sz;
+          end
+`endif
           if (we_q) begin
             // Writable regions: RAM / VRAM / palette / CMOS. ROM read-only; the
             // register regions (DMA/INPUT/CTRL/SOUND/PROT) are routed elsewhere
@@ -481,13 +593,13 @@ module yunit_mem
             mem_rdata <= 32'((win_s >> boff) & rmask);
           end
           state <= M_IDLE;
-`ifdef USE_EXT_GFX
-          end  // else (non-gfx / write path)
+`ifdef YM_EXT_RD
+          end  // else (non-external / write path)
 `endif
         end
-`ifdef USE_EXT_GFX
+`ifdef YM_EXT_RD
         M_GFX: begin
-          // Fetch 6 consecutive gfx bytes; assemble the 48-bit window (word N =
+          // Fetch 6 consecutive bytes; assemble the 48-bit window (word N =
           // {hi=byte[2N+1], lo=byte[2N]}), then extract the field. gfx_raddr is
           // driven combinationally (= gfx_base+gfx_cnt); req/ack with a 1-cycle gap
           // (deassert gfx_rd on ack) so ANY SDRAM read latency works, not just 0.
@@ -506,7 +618,7 @@ module yunit_mem
             gfx_rd <= 1'b1;                            // (re)issue request for gfx_cnt
           end
         end
-`endif
+`endif  // YM_EXT_RD
         default: begin
           state   <= M_IDLE;
           mem_ack <= 1'b0;
