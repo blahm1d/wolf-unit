@@ -55,6 +55,43 @@ ROM 256 KB, main RAM, palette 8 KB, CMOS 32 KB) in BRAM.
   baseline. Any divergence = the adapter broke the field contract → fix before Quartus.
 - Only after byte-identical sim do we trust `quartus_fit`/`quartus_sta` timing.
 
-**Status:** controller vendored + access map + design locked. Next chunk = step 1
-(gfx externalization) — a careful FSM change on the proven core, sim-gated. Not
-rushed: the field-access contract is the crown jewel of the working core.
+## PROGRESS (2026-07-05) — memory subsystem is now fully synthesizable
+
+**Root-cause refinement (measured, not theorised):** the blocker was NOT just array
+size. The functional model reads a *combinational 3-word window* (`read_word` called
+3×/access) = 3+ async reads per region per cycle. That is un-inferrable as BRAM →
+`quartus_map` register-explodes (yunit_mem alone hit >18 GB RSS, killed). EVERY region
+had to go clocked, not just the big ones. Per-region access distribution was measured
+with a `+define+MEASURE_ACCESS` instrument in tb_yunit_frame (VRAM reads NEVER straddle;
+RAM needs the general 3-word window; no region ever needs word+3).
+
+**Architecture change vs the original plan above:** VRAM stays in **BRAM** (2-port,
+inferred), NOT SDRAM. VRAM-in-SDRAM would need the brittle 3-domain arbiter + scanout
+line-FIFO. Only the read-only ROMs (gfx 1.5 MB + program ROM 256 KB) go to SDRAM.
+
+**Four clocked engines built + committed, each byte-identical verified:**
+| commit | guard | what | gate |
+|--------|-------|------|------|
+| 8dfacb2 | USE_EXT_GFX | gfx CPU read → external 6-byte SDRAM fetch | tb_yunit_gfx 7/7 |
+| 8743a1d | USE_EXT_ROM | program ROM CPU read → same external port (gfx@0, ROM@0x180000) | tb_yunit_rom 8/8 |
+| 821db6b | USE_HW_RAM  | RAM/PAL/CMOS → true-dual-port BRAM + multi-cycle window RMW | tb_yunit_hwram 10/10 |
+| c73fcc7 | USE_HW_VRAM | VRAM → 2-port BRAM + arbiter (CPU>fb_we>autoerase), byte-lane exact | tb_yunit_hwvram 9/9 + tb_yunit_autoerase full-VRAM |
+
+`SYNTHESIS` auto-defines all four (top of yunit_mem.sv). The functional default path is
+**100% untouched** — every existing sim TB still green. Field MATH (win/merge/byte-lane)
+is copied verbatim; only *how the window is filled* changed (combinational → clocked).
+
+**Verify harness:** `quartus/memtest/` maps yunit_mem in isolation (via `sv2v -DSYNTHESIS
+rtl/pkg/yunit_pkg.sv rtl/yunit/yunit_mem.sv > build_syn/yunit_mem_syn.v`). Pre-engines it
+exploded >18 GB; post-engines it maps bounded (BRAM inferred).
+
+**Perf note (watch in frame/timing):** the field engine adds 3–4 cyc/access. Counts that
+look scary are per-RUN not per-frame (MEASURE ran 5.5 M cyc ≈ 7.5 frames). Likely fine at
+40 MHz (34010 effective ~6 MHz); if the frame/timing gate shows a budget problem, optimise
+(single-word RAM-read shortcut, 1–2 cyc autoerase pipeline, or faster memory clock).
+
+**REMAINING W1:** wire the real `sdram.sv` + a 2-reader arbiter (yunit_mem ext port +
+blitter src port) + ioctl loader + a behavioral SDRAM model; run the integrated
+tb_yunit_frame with all four HW guards → byte-identical VRAM/pal dump vs baseline (the
+ultimate W1 gate). Then full-core `quartus_map` + real resource numbers + right-size
+RAM/CMOS if over 5.53 Mbit M10K.
