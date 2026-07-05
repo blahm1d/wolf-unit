@@ -236,7 +236,22 @@ module yunit_mem
               R_VRAM: begin
                 // MAME vram_w byte-lane: each 34010 word offset -> 2 pixels
                 // (offset*2, +1); videobank picks pixel vs palette-base plane.
-                // Low 16-bit sub-word at offset widx:
+                // CRITICAL: apply only the ACCESSED byte lane(s). A single 8-bit
+                // pixel write (the PIXBLT binary color-expand runs psize=8, one
+                // pixel per mem op) must NOT touch the neighbouring pixel — the
+                // old code always wrote both, so wd_q[15:8]=0 corrupted the odd
+                // pixel and garbled non-uniform content (text). Solid fills hid it.
+                if (sz <= 6'd8) begin
+                  // one pixel, selected by the bit offset (boff 0 -> even, 8 -> odd)
+                  wrel = (widx<<1) + {27'b0, boff[3]};
+                  if (wrel < VRAMW) begin
+                    if (videobank)
+                      vram[wrel] <= {(boff[3] ? dma_palette[15:8] : dma_palette[7:0]), wd_q[7:0]};
+                    else
+                      vram[wrel] <= {wd_q[7:0], vram[wrel][7:0]};
+                  end
+                end else begin
+                // Low 16-bit sub-word (2 pixels) at offset widx:
                 if (((widx<<1)+28'd1) < VRAMW) begin
                   if (videobank) begin
                     vram[ widx<<1     ] <= {dma_palette[7:0],  wd_q[7:0]};
@@ -256,6 +271,7 @@ module yunit_mem
                     vram[((widx+1)<<1)+1] <= {wd_q[31:24], vram[((widx+1)<<1)+1][7:0]};
                   end
                 end
+                end // sz > 8 (2/4-pixel word write)
               end
               R_PAL: begin
                 wrel = widx - WB_PAL;
