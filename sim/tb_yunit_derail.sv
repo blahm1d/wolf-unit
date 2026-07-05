@@ -41,6 +41,40 @@ module tb_yunit_derail;
     $display("current pc=%08x illegal=%0b state=%0d SP=%08x", pc_w, illegal_w, state_w, u_core.rf_sp);
   endtask
 
+  // ---- A0 write tracker: last 16 changes (pc + value); dumped at first ffea9080 -
+  logic seq_on=0; core_state_t state_prev;
+  logic [31:0] a0_prev, a0ring_pc[0:15], a0ring_v[0:15]; int a0rp=0;
+  always @(posedge clk) if(!rst && !done) begin
+    if (seq_on && u_core.u_regfile.a_regs[0] !== a0_prev) begin
+      a0ring_pc[a0rp] <= pc_w; a0ring_v[a0rp] <= u_core.u_regfile.a_regs[0];
+      a0rp <= (a0rp+1)%16;
+    end
+    a0_prev <= u_core.u_regfile.a_regs[0];
+  end
+
+  // main-code PC-sequence logger (from FFE0F8A0 to the derail) for diff vs MAME
+  always @(posedge clk) if(!rst && !done) begin
+    if (pc_w==32'hFFE0F8A0 && cyc>1400000) seq_on <= 1'b1;
+    // log one PC per instruction: on entry to CORE_FETCH (opcode fetch)
+    if (seq_on && state_w==CORE_FETCH && state_prev!==CORE_FETCH)
+      $display("PCSEQ %08x", pc_w);
+    state_prev <= state_w;
+  end
+
+  // one-shot capture at the JRLS divergence (ffea9090) after CMP A10,A0
+  logic jrls_cap=0;
+  always @(posedge clk) if(!rst && !done && seq_on) begin
+    if (pc_w==32'hFFEA9080 && !jrls_cap && state_w==CORE_FETCH) begin
+      jrls_cap <= 1'b1;
+      $display("== ffea9080 (first hit): A0=%08x A10=%08x  (MAME A0=00000000 A10=0000000a)",
+        u_core.u_regfile.a_regs[0], u_core.u_regfile.a_regs[10]);
+      $display("-- last 16 A0 writes (pc -> value), oldest->newest --");
+      for (int i=0;i<16;i++)
+        if (a0ring_v[(a0rp+i)%16]!==32'h0 || a0ring_pc[(a0rp+i)%16]!==32'h0)
+          $display("   pc=%08x  A0<=%08x", a0ring_pc[(a0rp+i)%16], a0ring_v[(a0rp+i)%16]);
+    end
+  end
+
   logic main_captured=0;
   always @(posedge clk) if(!rst && !done) begin
     // one-shot capture of ALL regs at main-code entry FFE0F8A0 (diff vs MAME)
