@@ -1,0 +1,67 @@
+<!--
+  Smash T.V. (rev 8.00) — Williams Y-unit — MiSTer MRA
+  Source set: smashtv (MAME). Loads from the user's own smashtv.zip.
+
+  PROVISIONAL download layout (finalized against the core ROM loader in Phase 6,
+  see STATUS.md). Offsets are into the ioctl index-0 download:
+
+    0x000000  maindata  256 KB  34010 program, 16-bit LE (u105=even, u89=odd)
+    0x040000  sound     192 KB  6809 CVSD board banks (u4, u19, u20)
+    0x070000  gfx plane0 384 KB  u111, u112, u113
+    0x0D0000  gfx plane1 384 KB  u95,  u96,  u97
+    0x130000  gfx plane2 384 KB  u106, u107, u108
+    (total ~1.6 MB → SDRAM)
+
+  Plane grouping matches MAME init_gfxrom(6bpp): pixel = p0 | p1<<2 | p2<<4.
+  Unpack (2-bit-plane → 6-bit pixel byte) is done in the core's gfx-read path.
+-->
+<misterromdescription>
+  <name>Smash T.V.</name>
+  <setname>smashtv</setname>
+  <rbf>smashtv</rbf>
+  <mameversion>0</mameversion>
+  <year>1990</year>
+  <manufacturer>Williams</manufacturer>
+  <players>2</players>
+  <buttons>4</buttons>
+  <category>Shooter</category>
+
+  <rom index="0" zip="smashtv.zip" md5="none">
+
+    <!-- 0x000000: 34010 program, interleaved to 16-bit LE (256 KB) -->
+    <interleave output="16">
+      <part name="la8_smash_tv_game_rom_u105.u105" crc="48cd793f" map="01"/>
+      <part name="la8_smash_tv_game_rom_u89.u89"   crc="8e7fe463" map="10"/>
+    </interleave>
+
+    <!-- 0x040000: CVSD sound-board 6809 banks (192 KB) -->
+    <part name="sl2_smash_tv_sound_rom_u4.u4"   crc="29d3f6c8"/>
+    <part name="sl2_smash_tv_sound_rom_u19.u19" crc="ac5a402a"/>
+    <part name="sl2_smash_tv_sound_rom_u20.u20" crc="875c66d9"/>
+
+    <!-- 0x070000: gfx plane 0 (384 KB) -->
+    <part name="la1_smash_tv_game_rom_u111.u111" crc="72f0ba84"/>
+    <part name="la1_smash_tv_game_rom_u112.u112" crc="436f0283"/>
+    <part name="la1_smash_tv_game_rom_u113.u113" crc="4a4b8110"/>
+
+    <!-- 0x0D0000: gfx plane 1 (384 KB) -->
+    <part name="la1_smash_tv_game_rom_u95.u95" crc="e864a44b"/>
+    <part name="la1_smash_tv_game_rom_u96.u96" crc="15555ea7"/>
+    <part name="la1_smash_tv_game_rom_u97.u97" crc="ccac9d9e"/>
+
+    <!-- 0x130000: gfx plane 2 (384 KB) -->
+    <part name="la1_smash_tv_game_rom_u106.u106" crc="5c718361"/>
+    <part name="la1_smash_tv_game_rom_u107.u107" crc="0fba1e36"/>
+    <part name="la1_smash_tv_game_rom_u108.u108" crc="cb0a092f"/>
+  </rom>
+
+  <!-- Twin-stick: left stick = move (8-way), right stick = fire (4-way). -->
+  <buttons names="Fire Up,Fire Down,Fire Left,Fire Right,Start,Coin" default="A,B,X,Y,Start,Select" count="6"/>
+
+  <!-- DIP defaults (DSW port, active-low). Coinage only latches on factory reset. -->
+  <switches default="ff,ff" base="0">
+    <dip name="Test Switch"   bits="15"    ids="On,Off"/>
+    <dip name="Rotary Enable" bits="14"    ids="On,Off"/>
+    <dip name="Coinage"       bits="0,5"   ids="USA 1,USA 2,USA 3,German 1,German 2,German 3,France 1,France 2,France 3"/>
+  </switches>
+</misterromdescription>

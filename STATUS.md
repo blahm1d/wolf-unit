@@ -1,0 +1,164 @@
+# Arcade-SmashTV_MiSTer — STATUS (single source of truth)
+
+**Goal:** a free, open, community-buildable MiSTer FPGA core for **Smash T.V.** (Williams
+Y-unit, 1990) — and a chassis that reaches the rest of the Y-unit family — to break the
+Patreon paywall on TMS34010 arcade cores.
+
+**Date started:** 2026-07-03 · **Phase:** 0 — research complete, scaffold up, integration not begun.
+
+---
+
+## TL;DR — the honest state
+
+- The **only** thing that ever blocked an open Y/T-unit core is the **TMS34010** — a 32-bit
+  bit-addressed graphics CPU that no framework wraps. Every existing FPGA TMS34010 was
+  **closed/paywalled** (pram0d / "Coin-Op Collection", Analogue Pocket → MiSTer via Patreon).
+- **That block is now gone.** `birdybro/TMS34010_sv` (Kevin Coleman, **MIT**) is an actively
+  developed SystemVerilog TMS34010 with **122 instruction forms implemented** — including
+  every graphics op Smash T.V. needs (PIXBLT/FILL/LINE/DRAV/PIXT with window clipping),
+  MMTM/MMFM, CALL/RET/TRAP, DIV/MPY, shifts — and per-instruction self-checking testbenches.
+  Vendored here at commit `39c7aaf` (2026-06-15).
+- **Smash T.V. is the ideal first target:** it has **no main-CPU protection**
+  (`init_smashtv` → `m_prot_data = nullptr`), 6bpp, the plain CVSD sound board, and small ROMs.
+- **What remains is integration, not invention.** We write a Y-unit *wrapper* around the CPU:
+  memory controller, DMA blitter, palette, video fetch, CMOS, and the CVSD sound board. All of
+  it is fully specified by MAME (see `docs/HARDWARE-REFERENCE.md`) — no reverse engineering left.
+
+**This is a multi-session build, not a one-shot RBF.** birdybro's core is sim-verified
+per-instruction but **has never been run in a real game** — this core will be its first
+shakedown, so expect integration bugs. The path is clear and tractable; the effort is real.
+
+---
+
+## Architecture decision (locked)
+
+- **Chassis:** standard **`Template_MiSTer`** (`sys/` + `emu` + `hps_io` + MRA ROM load).
+  **Not JTFRAME.** Rationale: the CPU is already framework-agnostic; self-contained =
+  easier for the community to build (the whole point); matches the vector-core chassis the
+  author already runs. We cherry-pick open sound IP (`jt51`) as standalone modules without
+  adopting the framework. *(Confirmed with user 2026-07-03.)*
+- **CPU:** `rtl/tms34010/` — vendored `birdybro/TMS34010_sv` (MIT). Pull updates with
+  `git -C rtl/tms34010 pull` — it is under active development upstream.
+- **Frame buffer + ROM:** SDRAM (gfx ROM ~576 KB + 512×512×16 frame buffer). Palette/CMOS/
+  main-RAM in BRAM.
+
+---
+
+## Integration boundary (who provides what)
+
+```
+        ┌────────────────────────── emu (Template_MiSTer) ──────────────────────────┐
+        │  hps_io · MRA ROM download · video (ascal) · audio · OSD/dips · SDRAM if   │
+        └───────────────────────────────────┬───────────────────────────────────────┘
+                                             │
+        ┌──────────────────── rtl/yunit/yunit_top.sv (WE WRITE) ────────────────────┐
+        │                                                                            │
+        │   birdybro TMS34010_sv           │   Y-unit wrapper (this repo)            │
+        │   ──────────────────────         │   ──────────────────────────           │
+        │   • CPU + all 122 instrs         │   • yunit_mem  : bit-addr → Y memory map│
+        │   • on-chip I/O regs             │   •            : field (1-32b) R/W glue │
+        │   • video timing (needs wiring)  │   • yunit_dma  : sprite blitter (DONE*) │
+        │   • interrupts (need LINT1 in)   │   • yunit_palette : xRGB1555 + pen_map  │
+        │   • mem req/valid interface      │   • yunit_video   : scanline fetch→RGB  │
+        │                                  │   • CMOS/NVRAM, control reg, inputs     │
+        │                                  │   • williams_cvsd : 6809+jt51+HC55516   │
+        └────────────────────────────────────────────────────────────────────────────┘
+```
+
+**CPU interface** (`tms34010_core.sv`): `clk, rst`, `mem_req/mem_we/mem_addr[32]/mem_size[6]/
+mem_wdata[32]/mem_rdata[32]/mem_ack`, plus observability outs. Bit-addressed; `mem_size` =
+field width. The wrapper's `yunit_mem` translates bit-address → the §3 memory map and
+implements field R/W (matching `sim/models/sim_memory_model.sv` semantics).
+
+---
+
+## Roadmap (phased, sim-gated)
+
+| Ph | Deliverable | Gate |
+|----|-------------|------|
+| **0** | Research + scaffold + vendored CPU + MRA + memory-map pkg + **DMA blitter RTL (✅ sim-verified, Icarus)** | ✅ done |
+| **1a** | `yunit_mem`: bit-address decode + 1–32b field R/W (RMW, straddling) over ROM+RAM. **✅ sim-verified (Icarus, tb_yunit_mem 9/9)**: reset-vector read → 0xFFE0F5C0, first instr, cross-word field RMW + bit-preservation. | ✅ done |
+| **1b** | Reset-vector read (P0001) + P0002 hoist; `tb_yunit_boot` boots the real 34010 through `yunit_mem`. **✅ PASSED (Questa)**: fetch[0]@0xFFE0F5C0, PC walks real code + branches, 0 illegal ops. **The old "stall" (0xfff4edd0–f150) is the normal boot RAM-test+GFX-checksum — finite, MAME-confirmed; our sim marches MAME's exact 23 descriptors (`tb_yunit_ramtest`). NOT a hang.** | ✅ done |
+| **1c** | **★ CPU bug found+fixed+verified via MAME debugger (2026-07-04, P0003): ANDI immediate is one's-complemented — birdybro used `ALU_OP_AND` → every `ANDI` computed `Rd & ~K`. Fixed → `ALU_OP_ANDN`. Verified: FS1 16 not 0/32, palette stride matches MAME, `tb_immi_il`+`tb_yunit_boot` PASS.** | ✅ done |
+| 2 | Wire CPU video-timing regs → `tms34010_video`; add **LINT1** external-interrupt input; DPYINT loop. (Boot POST is ~140M cyc — fast-forward it in sim, don't run it whole. See HANDOFF.) | game reaches its main loop; IRQs fire |
+| 3 | `yunit_dma` integrated + `yunit_palette` + `yunit_video`; gfx-ROM unpack | **first rendered frame** in sim (attract mode) vs MAME ref |
+| 4 | CMOS/NVRAM, control reg, inputs, DIPs | boots to attract/self-test, coins up |
+| 5 | CVSD sound board — **darfpga `williams_cvsd_board` vendored** (6809+jt51+hc55564+PIA; map == Y-unit). Adapt ROM banking to Smash TV sound ROMs + wire sound-latch. | music + speech in sim |
+| 6 | Template_MiSTer `emu` wrap, SDRAM, MRA, OSD | **builds in Quartus**, timing met |
+| 7 | Hardware bring-up on DE10-Nano | **boots + plays on the cab** |
+
+Each phase is sim-gated with self-checking testbenches (birdybro's methodology + the
+author's own "measure don't theory-fix" rule). No phase is "done" on build-success alone.
+
+---
+
+## Toolchain (measured 2026-07-03)
+
+- **Sim wrapper unit tests: Icarus 12** (`/c/iverilog/bin`), via `sim/run.sh <tb>`.
+  Two green: `tb_yunit_dma` (blitter), `tb_yunit_mem` (memory map + field engine).
+- **Integrated core boot sim: needs Questa.** Icarus 12 **cannot parse** birdybro's
+  core — it uses SV struct assignment patterns (`'{n:…,c:…}`) and `unsigned'()` casts
+  (core.sv:1503–2370). birdybro's *ALU* TB does pass under Icarus, so it's specifically
+  those constructs, not Icarus being weak. Quartus synth handles the full subset fine.
+  - **Questa FSE 25.1std** (Questa 2025.2) installed at `/c/altera/25.1std/questa_fse/win64`.
+    **The full design COMPILES clean** (0 errors) — via `vlog -svinputport=var` (typed
+    ports) + the **P0002 declaration hoist** baked into the vendored core (PATCHES.md;
+    25.1std enforces declare-before-use, which the P0002 hoist resolves). Run integrated
+    TBs via `sim/run_questa.sh`. **Only blocker left: the license DATE** — the free FSE
+    license was issued dated 04-Jul-2026 (UTC); the local clock (Pacific) reaches that at
+    midnight, so vsim activates then (or set the clock forward with admin to run sooner).
+    License files at `C:\altera\LR-17521{2,3}_License.dat`; `SALT_LICENSE_SERVER` set;
+    bogus `LM_LICENSE_FILE` removed.
+- Icarus gotchas already worked around (keep the patterns): hoist constant bit/part-
+  selects to continuous assigns; `if/else` (not ternary) for enum next-state; `$signed`
+  casts on narrowing; **don't** unroll big `for` loops (init a small RAM only);
+  **don't** read a memory array through a continuous-assign function (it won't
+  re-evaluate on array writes → stale reads) — sample arrays in a clocked block.
+
+## Known risks (flag early, measure don't assume)
+
+1. **First real-game shakedown of the CPU.** 122 instrs pass unit TBs but integrated
+   behaviour (instruction interactions, timing) is unproven. Budget debug time.
+2. **Field-access across word boundaries** — birdybro `A0005` is an open spec question.
+   Smash T.V.'s blitter + 34010 PIXBLT stress unaligned field ops. High-risk area.
+   *(2026-07-04: the FIRST real bug surfaced right here — not field straddling, but the
+   `ANDI` immediate-complement bug (P0003) that fed the field-size registers. Fixed +
+   MAME-verified. Field straddling itself: still watch it once video/blitter run.)*
+3. **CPU video-timing block not yet wired to the I/O timing registers** (upstream Task 0097
+   pending). We may need to wire it ourselves or drive video from the frame buffer directly.
+4. **No external interrupt port** on `tms34010_core` — must add LINT1/LINT2 in (DMA-done IRQ).
+   Small RTL addition to the CPU or a thin shim that pokes INTPEND.
+5. **Not cycle-accurate yet** (birdybro `A0006`, cycle timing is Phase 6+ upstream). Smash T.V.
+   is forgiving (DMA-done + DPYINT drive the loop), but watch for timing-sensitive effects.
+6. **VRAM shift-register path** modelled functionally — we read the frame buffer directly for
+   video rather than replicating the serial-out electrical cycle. Should be fine; verify.
+
+---
+
+## Repo layout
+
+```
+STATUS.md                     ← this file (source of truth)
+HANDOFF.md                    ← current frontier / next concrete steps
+docs/HARDWARE-REFERENCE.md    ← conclusive Y-unit chip/memory/video/sound reference
+docs/spec/                    ← TMS34010 User's Guide PDF
+docs/mame-ref/                ← MAME driver files (authority)
+docs/tms34010_sv-ref/         ← birdybro core docs (interface model)
+rtl/tms34010/                 ← vendored birdybro TMS34010_sv (MIT, commit 39c7aaf)
+rtl/pkg/yunit_pkg.sv          ← memory-map + video constants (no magic numbers)
+rtl/yunit/yunit_dma.sv        ← sprite DMA blitter (written; unverified — see HANDOFF)
+rtl/yunit/*.sv                ← mem / palette / video / top (to write)
+rtl/sound/                    ← CVSD board (to write)
+sim/                          ← testbenches
+mra/Smash TV.mra              ← ROM manifest for Template_MiSTer
+pal/                          ← EP610 JED fuse maps (cross-check)
+roms/                         ← smashtv.zip (not distributed)
+```
+
+## Attribution / licensing
+
+- TMS34010 CPU: `birdybro/TMS34010_sv`, MIT, © 2026 Kevin Coleman. Keep `rtl/tms34010/LICENSE`.
+- YM2151: `jotego/jt51` (to add) — its own license, credit jotego.
+- Hardware behaviour derived from MAME (BSD-3, credit Alex Pasadyn, Zsolt Vasvari, Ernesto
+  Corvi, Aaron Giles). **No MAME code is copied into RTL** — behaviour only.
+- **No ROM data is distributed.** MRA loads the user's own `smashtv.zip`.
