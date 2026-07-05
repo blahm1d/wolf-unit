@@ -1,40 +1,55 @@
 # Smash T.V. — Williams Y-unit MiSTer core — HANDOFF
 
-**Frontier (2026-07-05 PM):** The **custom-chip self-test (`FFF4E570`) PASSES, matching MAME** and the boot **runs into MAIN CODE (`FFE0F8A0`) with ALL 31 registers matching MAME exactly** (`sim/tb_yunit_derail.sv` full-regfile diff). Six fixes this session: real gfx-ROM wired to the CPU window `@0x02000000` + blit source (`sim/make_gfx_hex.py`); `yunit_memsys` DMA FSM splits a 32-bit field write across two regs (WIDTH+HEIGHT); **P0008** (SUBI/CMPI one's-complement immediate); **P0009** (PIXBLT leaves SADDR short by pitch−width — fixed B0); **P0010** (PIXBLT XY-dest writes DADDR back linear instead of XY — fixed B2). **NOW the derail is a pure MAIN-CODE divergence, decoupled from register state:** our main-code PC sequence matches MAME **exactly for 1453 instructions** from `FFE0F8A0`, then splits at **`ffea9090: JRLS FFEA90C0h`** (after `CMP A10,A0`) — MAME takes it, we fall through → eventually a bad `MMFM`/`RETS` at `ffeaa6b0` → derail (`fff0a78a`, cyc 1745583, constant across all reg fixes). The split is driven by **A0**: in a string/counter routine (`ffea95c0` loop → `ffea9620 MOVE A10,A0` → `ffea9630` down-count loop calling `ffea8fa0`→`ffea9080`), A0 ends up wrong vs MAME. **Methodology note (hard-won): do NOT blind-skip routines to fast-forward** — a naive `EXGPC B5` skip of the whole ROM-checksum left registers/stack in a state that *looked* like a core bug (register-diff at `FFE0F8A0` proved it an artifact); the fast-forward must preserve the routine's side-effects (descriptor walk + display) and short-circuit only the slow inner loop, then be verified with a register-diff at the next checkpoint.
+**Frontier (2026-07-05 late PM): the MMTM/MMFM derail is FIXED (P0011). The boot now
+runs with NO derail through 6,000,000 cycles.** The strong lead in the previous
+frontier was correct: **MMTM and MMFM use OPPOSITE register-list bit orderings**
+(MMFM: bit N = R(N); MMTM: bit N = R(15−N)), so the assembler emits mirror-image list
+words for a matching push/pop pair — proven with `unidasm` on the real ROM (`MMTM
+SP,A0,A4,A6,A7` at `ffea8df0` = `0x8b00`, the exact bit-reverse of `MMFM
+SP,A0,A4,A6,A7` at `ffea8f70` = `0x00d1`) and against MAME's `34010ops.hxx`. birdybro
+mapped both identically (A0026), so the `ffea8df0` MMTM pushed the mirror-image
+register set and the `ffea8f70` MMFM popped a code address (`0xFFEA57B0`) into A0 →
+`ffea9090: JRLS` fell through where MAME takes it → illegal opcode at `fff0a78a`
+(cyc 1745583). **Fixed** in the core (`P0011`, `rtl/tms34010/PATCHES.md`, committed on
+`yunit-local-patches`): the `ffea9090` JRLS is now **taken** (matches MAME) every time,
+all 31 regs still match MAME at `FFE0F8A0` (identical pre/post fix), and the run reaches
+a steady loop with no illegal ops. Unit TBs `tb_mmtm`/`tb_mmfm`/`tb_mmtm_nflag` PASS
+(tb_mmtm now checks absolute stack layout; also fixed a pre-existing reset-vector
+harness bug those TBs had from P0001). Measured via `sim/tb_yunit_derail.sv`
+(`sim/derail_p0011.log` wrapper log + `sim/transcript` full output).
 
-**Open frontier (A0 = a code address popped from the stack → derail):** All 31 regs
-match MAME at `FFE0F8A0`. The main-code PC sequence matches MAME for 1453 instrs,
-then at `ffea9090: JRLS` our **A0 = `0xFFEA57B0` (a CODE address) where MAME has a
-small count (≤0x0a)**, so `A0 > A10` → JRLS falls through → derail. **A0's bad value
-is POPPED from the stack** by `MMFM SP,A0,A4,A6,A7` at `ffea8f70` (measured via the
-A0-write ring in `tb_yunit_derail.sv`: last write is at the `MMFM`/`RETS`). The SAME
-`0xFFEA57B0` is popped in the final derail `MMFM` at `ffeaa6b0`. So A0's saved stack
-SLOT holds a code/return address instead of the count — a **stack-layout / MMFM-MMTM
-corruption**, not the string data. NEXT: (1) find the matching `MMTM` prologue that
-pushed A0 for this routine (`ffea8f40` family) and check the core's MMTM/MMFM
-register-mask **order + count** (does a non-contiguous mask like `A0,A4,A6,A7` push/pop
-to the right offsets? the boot used mostly contiguous masks, so a non-contiguous one
-may expose an ordering bug); (2) OR A0 was already `0xFFEA57B0` *before* the push —
-trace back where A0 gets a code address. This is the same register-diff method that
-found P0008/P0009/P0010; the start-state now matches MAME so the diff is clean.
-**Strong lead — MMTM/MMFM absolute stack layout:** the vendored core's own comment
-(`core.sv:989-991`) says birdybro's MMTM/MMFM TB only checks the push→pop **round
-trip** (registers restored), NOT that the absolute stack LAYOUT matches HW. A
-wrong-but-self-consistent order passes that TB (exactly the blind spot that hid
-P0003/P0008) yet diverges from MAME whenever code touches the stack directly, or
-`CALL`/`RETS` interleaves with an `MMTM`/`MMFM` (as here: `ffea8f40` does `MMTM`,
-then `CALLR ffeaa130`, then `MMFM SP,A0,A4,A6,A7`). Verify the core's MMTM push
-order + Rp seeding (`core.sv:960-1035`, mm-iterator) against the TMS34010 UG and a
-MAME stack dump for a known non-contiguous mask. `tb_yunit_derail.sv` has the tooling
-(`PCSEQ` logger on `CORE_FETCH`, A0/B0 write rings, full-regfile dump, first-illegal
-pinpoint). Fast-forwards: `sim/make_ffwd_hex.py`.
-Everything below is written for a fresh instance to pick up from here.
+**Open frontier — the boot has reached the MAIN LOOP; it's now waiting on a frame/event
+tick that isn't wired in the minimal sim.** After the derail fix the boot settles into
+its steady state (disassembled with `unidasm`, so identified, not guessed):
+- `ffe0a2e0` — **poll loop**: `CALLA ffe01e40` (process the object list) → `MOVE
+  @1086760h,A0` → `JREQ ffe0a2e0` (loop while the flag at bit-addr `0x1086760` is 0).
+- `ffe01e40` — an **object / linked-list walker**: walks nodes via `MOVE *A0,A2`, key-
+  compares against `0x80000000` sentinels, and insertion-sorts in a `PUSHST`/`DINT`
+  critical section. This is the **sprite-list processor** §5.2 predicted the boot would
+  reach. It opens with `MMTM SP,A0-A2,A4,A5,A7,A8` (mask `0xed80`) / closes with the
+  matching `MMFM` (`0x01b7`) — a **non-contiguous** P0011 pair that now round-trips
+  every iteration for millions of cycles with no derail (independent P0011 confirmation).
+
+So the flag `@0x1086760` is a per-frame / event flag the game polls; it never flips in
+`tb_yunit_derail` because that TB wires **no periodic tick** (no VBLANK/display-int, no
+timer, no watchdog). This is the correct next integration boundary, NOT a bug. NEXT:
+(1) find who sets `@0x1086760` in MAME (`bpset` on a write to `0x1086760`; likely the
+display-interrupt / scanline handler or the CPU-driven frame counter) and wire the
+equivalent tick into the integrated sim (a periodic poke, or the real interrupt path if
+Smash T.V. does use DPYINT here — re-measure, the earlier "poll-driven, no IRQ" note was
+about the *blitter*, not this main-loop flag); (2) with the tick live, let the object
+walker issue real per-frame blits and re-render a frame (`tb_yunit_frame` →
+`render_frame.py`) to diff vs a MAME `-seconds_to_run` screenshot; (3) then Phase 4
+(inputs/CMOS) so it coins up. `tb_yunit_derail.sv` has the tooling (`PCSEQ` logger on
+`CORE_FETCH`, A0/B0 write rings, full-regfile dump, first-illegal pinpoint).
+Fast-forwards: `sim/make_ffwd_hex.py`. `sim/derail_p0011.log` + `sim/transcript` = the
+P0011 pass run. Everything below is written for a fresh instance to pick up from here.
 
 ---
 
 ## 1. What was fixed
 
-Six real **birdybro-core** bugs (P0003–P0008, found by the MAME-diff method, §3) + three **wrapper** fixes (VRAM single-pixel, gfx window, DMA 32-bit reg write). All core patches are documented in `rtl/tms34010/PATCHES.md` and committed on core branch **`yunit-local-patches`** (core `main` stays at birdybro base `39c7aaf`). *(P0008 + the gfx-window / DMA-32bit wrapper fixes are 2026-07-05 PM and may be uncommitted — verify `git status`.)*
+**Nine** real **birdybro-core** bugs (P0003–P0011, found by the MAME-diff method, §3) + three **wrapper** fixes (VRAM single-pixel, gfx window, DMA 32-bit reg write). All core patches are documented in `rtl/tms34010/PATCHES.md` and committed on core branch **`yunit-local-patches`** (core `main` stays at birdybro base `39c7aaf`).
 
 | ID | Where | Bug (one line) |
 |---|---|---|
@@ -46,13 +61,16 @@ Six real **birdybro-core** bugs (P0003–P0008, found by the MAME-diff method, �
 | **P0006** | core `tms34010_core.sv:2740` | **PIXBLT/FILL with a zero-dimension array hung** — now no-ops when ΔX==0 or ΔY==0. |
 | **P0007** | core `tms34010_core.sv:1927` | **MOVK/ADDK/SUBK** constant field: value `k5==0` encodes **32**, not 0. |
 | **P0008** | core `tms34010_core.sv` (`alu_b` mux) | **SUBI/CMPI (IW+IL) immediates are one's-complemented** (like ANDI) — `alu_b=~imm32`. `CMPI 505h` (enc `0xFAFA`) compared A3=0x505 vs `0xFFFFFAFA`→Z=0→fail. Surfaced by the custom-chip test. |
+| **P0009** | core `tms34010_core.sv` (CORE_PBLT write-ack) | **PIXBLT leaves SADDR short by (pitch−width)** — final-row advance was gated `!pblt_done`; now advances to next row start (fixed B0). |
+| **P0010** | core `tms34010_core.sv` (`rf_wr_data`, `INSTR_PIXBLT_LL`) | **PIXBLT XY-dest writes DADDR back linear, not XY** — now writes `{ystart+DY, xstart}` (fixed B2). |
+| **P0011** | core `tms34010_core.sv` (mm iterator ~1003-1030, read port ~1180); `decode.sv` | **MMTM register-list mask is REVERSED vs MMFM** (MMTM bit N = R(15−N); MMFM bit N = R(N)). birdybro mapped both identically → MMTM pushed the mirror-image regs → MMFM popped a code addr into A0 → the boot derail. Unified iterator to highest-bit-first + `mm_reg_idx=15−iter` for MMTM. |
 | **VRAM fix** | wrapper `rtl/yunit/yunit_mem.sv:244-252` | Single-pixel (8-bit) VRAM write corrupted the neighbour pixel → garbled text. Now writes exactly ONE `vram[]` index selected by `boff[3]`. Solid fills hid it; text exposed it. |
 | **gfx window** | wrapper `rtl/yunit/yunit_mem.sv` (`R_GFX` in `read_word`) | CPU reads of the gfx ROM window `@0x02000000` returned 0; now serve MAME `gfxrom_r` packing from a real unpacked gfx array (`GFX_HEX`, `sim/make_gfx_hex.py`). |
 | **DMA 32-bit reg write** | wrapper `rtl/yunit/yunit_memsys.sv` (DMA FSM) | A >16-bit field write to a DMA reg now writes reg N (low) AND reg N+1 (high). Old 16-bit-only FSM dropped HEIGHT (WIDTH+HEIGHT set via one 32-bit `MOVE`) → blit no-op. |
 
 The **VRAM single-pixel fix is a WRAPPER bug** in the Y-unit memory controller (`rtl/yunit/`), NOT a core bug — it carries no `Pxxxx` marker and is not part of the P-series (those live in `rtl/tms34010/`).
 
-Verify all eight core markers survive after any core pull: `grep -rn "P000[1-8]" rtl/tms34010/rtl/`.
+Verify all core markers survive after any core pull: `grep -rn "P00\(0[1-9]\|1[01]\)" rtl/tms34010/rtl/` (P0001–P0011).
 
 ---
 
@@ -61,8 +79,9 @@ Verify all eight core markers survive after any core pull: `grep -rn "P000[1-8]"
 **Core** (`rtl/tms34010/`, vendored birdybro, gitignored per `.gitignore`/`VENDOR.md`):
 - `main` = `39c7aaf` (birdybro base, unchanged).
 - Branch **`yunit-local-patches`** (currently checked out) holds the patches:
-  - `815423b` P0001–P0003 · `0a1c90b` P0004+P0005 · `3a3ebe4` P0006 · `15029cd` P0007.
-- Working tree clean.
+  - `815423b` P0001–P0003 · `0a1c90b` P0004+P0005 · `3a3ebe4` P0006 · `15029cd` P0007
+    · `1154319` P0008 · `fd41e32` P0009+P0010 · `5abae9d` **P0011 (MMTM/MMFM mask reversed)**.
+- Working tree clean (build dirs `work_*` are throwaway).
 
 **Wrapper** (`D:/deck/fpga/smash tv/Arcade-SmashTV_MiSTer`), branch `main`, 8 commits, oldest→newest:
 - `2a7dbfd` Initial commit (Phase 1c)
