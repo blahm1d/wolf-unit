@@ -58,8 +58,9 @@ port(
  
  pia_audio    : out std_logic_vector( 7 downto 0);
  speech_out   : out std_logic_vector(15 downto 0);
- ym2151_left  : out signed (15 downto 0);
- ym2151_right : out signed (15 downto 0);
+ -- std_logic_vector for clean mixed-language binding (values are signed PCM)
+ ym2151_left  : out std_logic_vector(15 downto 0);
+ ym2151_right : out std_logic_vector(15 downto 0);
   
  dbg_out : out std_logic_vector(31 downto 0)
 
@@ -68,33 +69,31 @@ end williams_cvsd_board;
 
 architecture struct of williams_cvsd_board is
 
+-- jt51 component matching the vendored jt51 @4a47f66 (this revision has no
+-- dacleft/dacright; full-resolution outs are xleft/xright). Vector ports are
+-- std_logic_vector for clean Questa mixed-language default binding.
 component jt51 is
 port (
-
  rst   : in std_logic;    -- reset
  clk   : in std_logic;    -- main clock
  cen   : in std_logic;    -- clock enable (* direct_enable *)
  cen_p1: in std_logic;    -- clock enable at half the speed (* direct_enable *)
  cs_n  : in std_logic;    -- chip select
  wr_n  : in std_logic;    -- write
- a0    : in std_logic;   
+ a0    : in std_logic;
  din   : in  std_logic_vector(7 downto 0); -- data in
  dout  : out std_logic_vector(7 downto 0); -- data out
  -- peripheral control
  ct1   : out std_logic;
  ct2   : out std_logic;
  irq_n : out std_logic;    -- I do not synchronize this signal
- 
  -- Low resolution output (same as real chip)
  sample: out std_logic;     -- marks new output sample
- left  : out signed (15 downto 0);
- right : out signed (15 downto 0);
+ left  : out std_logic_vector(15 downto 0);
+ right : out std_logic_vector(15 downto 0);
  -- Full resolution output
- xleft  : out signed (15 downto 0);
- xright : out signed (15 downto 0);
- -- unsigned outputs for sigma delta converters, full resolution
- dacleft  : out signed (15 downto 0);
- dacright : out signed (15 downto 0)
+ xleft  : out std_logic_vector(15 downto 0);
+ xright : out std_logic_vector(15 downto 0)
 ); end component jt51;
 
 
@@ -104,6 +103,8 @@ port (
  fallE_en : in  std_logic;
  fallQ_en : in  std_logic;
 
+ OP     : in  std_logic_vector(7 downto 0); -- Konami-1 opcode port (unused
+                                            -- with default generics; tied =D)
  D      : in  std_logic_vector(7 downto 0);
  DOut   : out std_logic_vector(7 downto 0);
  ADDR   : out std_logic_vector(15 downto 0);
@@ -145,11 +146,26 @@ end component mc6809is;
  signal cpu_q_en   : std_logic;
   
  signal page_cs         : std_logic;
- signal page            : std_logic_vector( 2 downto 0);
+ -- Smash TV adaptation (Arcade-SmashTV): the Y-unit CVSD bank register is 4
+ -- bits (MAME williamssound.cpp bank_select_w: data & 0x0f) — D0/D1 select the
+ -- chip (0=U4 1=U19 2=U20), D2 = chip A15, D3 = chip A16 (mirror on these
+ -- 64KB chips, matching the driver's ROM_RELOADs). joust2 used 3 bits with
+ -- 32KB chips; Smash TV needs page(2) as A15 into 64KB chips.
+ signal page            : std_logic_vector( 3 downto 0);
  signal rom_cs          : std_logic;
+ signal rom_chip_addr   : std_logic_vector(15 downto 0);
  signal rom_bank_a_do   : std_logic_vector( 7 downto 0);
  signal rom_bank_b_do   : std_logic_vector( 7 downto 0);
  signal rom_bank_c_do   : std_logic_vector( 7 downto 0);
+
+ component smashtv_snd_rom
+  generic ( HEX : string );
+  port (
+   clk  : in  std_logic;
+   addr : in  std_logic_vector(15 downto 0);
+   data : out std_logic_vector(7 downto 0)
+  );
+ end component;
 
  signal sram_cs        : std_logic;
  signal sram_we        : std_logic;
@@ -278,12 +294,12 @@ cpu_di <=
 process (reset, clock_12)
 begin
 	if reset='1' then
-		page <= "000";
+		page <= "0000";
 		cvsd_data <= '0';
 		cvsd_clk  <= '0';
-	else 
-		if rising_edge(clock_12) then 
-			if page_cs = '1' and write_n = '0' then page <= cpu_do(2 downto 0); end if;
+	else
+		if rising_edge(clock_12) then
+			if page_cs = '1' and write_n = '0' then page <= cpu_do(3 downto 0); end if;  -- Smash TV: 4-bit bank (MAME data & 0x0f)
 			if cvsd1_cs = '1' then cvsd_data <= cpu_do(0); end if;
 			if cvsd1_cs = '1' then cvsd_clk <= '0';        end if;
 			if cvsd2_cs = '1' then cvsd_clk <= '1';        end if;			
@@ -320,6 +336,7 @@ port map (
  fallE_en => cpu_e_en, -- : in  std_logic;
  fallQ_en => cpu_q_en, -- : in  std_logic;
 
+ OP       => cpu_di,   -- Konami-1 port, unused with default generics
  D        => cpu_di,   -- : in  std_logic_vector(7 downto 0);
  DOut     => cpu_do,   -- : out std_logic_vector(7 downto 0);
  ADDR     => cpu_addr, -- : out std_logic_vector(15 downto 0); 
@@ -342,27 +359,35 @@ port map (
  RegData  => open    -- : out std_logic_vector(111 downto 0);
 );
 
+-- Smash TV (Y-unit) sound ROMs: 64KB chips; the CPU's 32KB banked window
+-- (0x8000-0xFFFF) selects the half via page(2) = A15 (page(3) = A16 mirrors
+-- on 64KB parts). Chip select stays page(1:0) in the cpu_di mux below.
+rom_chip_addr <= page(2) & cpu_addr(14 downto 0);
+
 -- rom0 IC_U4
-bank_a_rom : entity work.joust2_bg_sound_bank_a
+bank_a_rom : smashtv_snd_rom
+generic map ( HEX => "build/snd_u4.hex" )
 port map(
  clk  => clock_12,
- addr => cpu_addr(14 downto 0),
+ addr => rom_chip_addr,
  data => rom_bank_a_do
 );
 
 -- rom1 IC_U19
-bank_b_rom : entity work.joust2_bg_sound_bank_b
+bank_b_rom : smashtv_snd_rom
+generic map ( HEX => "build/snd_u19.hex" )
 port map(
  clk  => clock_12,
- addr => cpu_addr(14 downto 0),
+ addr => rom_chip_addr,
  data => rom_bank_b_do
 );
 
 -- rom2 IC_U20
-bank_c_rom : entity work.joust2_bg_sound_bank_c
+bank_c_rom : smashtv_snd_rom
+generic map ( HEX => "build/snd_u20.hex" )
 port map(
  clk  => clock_12,
- addr => cpu_addr(14 downto 0),
+ addr => rom_chip_addr,
  data => rom_bank_c_do
 );
 
@@ -470,12 +495,9 @@ port map (
  sample => ym2151_sample, -- marks new output sample
  left   => open,
  right  => open,
- -- Full resolution output
- xleft  => open,
- xright => open,
- -- unsigned outputs for sigma delta converters, full resolution
- dacleft  => ym2151_left,
- dacright => ym2151_right
+ -- Full resolution output (this jt51 revision has no dac* ports)
+ xleft  => ym2151_left,
+ xright => ym2151_right
 );
 
 end struct;

@@ -52,6 +52,11 @@ module yunit_memsys
   // The game's blit-queue pump ISR (INT1 vector -> ffe00000) depends on it.
   output logic        int1,
 
+  // Sound latch (Phase 5) -> williams_cvsd_board (see yunit_mem).
+  output logic [7:0]  snd_select,
+  output logic        snd_trig,
+  output logic        snd_reset,
+
   // Observability
   output logic        blit_busy
 );
@@ -81,7 +86,8 @@ module yunit_memsys
     .mem_rdata(mem_rdata_m), .mem_ack(mem_ack_m),
     .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
     .dma_palette(dma_palette),
-    .inputs(inputs)
+    .inputs(inputs),
+    .snd_select(snd_select), .snd_trig(snd_trig), .snd_reset(snd_reset)
   );
 
   yunit_dma u_dma (

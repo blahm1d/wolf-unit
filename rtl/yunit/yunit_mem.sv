@@ -63,7 +63,15 @@ module yunit_mem
   // Player inputs (Phase 4). Packed {DSW, IN2, IN1, IN0}, all ACTIVE-LOW
   // (idle = all-ones). Read at 0x01C00000 region (MAME input_r): offset 0=IN0
   // (twin-stick), 1=IN1 (coins/start/service/tilt), 2=IN2, 3=DSW (coinage/dips).
-  input  logic [63:0]           inputs
+  input  logic [63:0]           inputs,
+
+  // Sound latch (Phase 5) -> williams_cvsd_board. Decoded per MAME
+  // cvsd_sound_w (midyunit_m.cpp:650): a write of D to 0x01E00000 does
+  // reset_write(~D[8]) and write((D&0xff)|((D&0x200)>>1)) — i.e. the board
+  // sees select = D[7:0], CB1 trig = D[9], and reset asserted while D[8]=0.
+  output logic [7:0]            snd_select,
+  output logic                  snd_trig,
+  output logic                  snd_reset
 );
 
   // ---- Region encoding --------------------------------------------------
@@ -231,6 +239,10 @@ module yunit_mem
       state     <= M_IDLE;
       mem_ack   <= 1'b0;
       mem_rdata <= 32'h0;
+      snd_select <= 8'h00;
+      snd_trig   <= 1'b0;
+      snd_reset  <= 1'b1;   // board held in reset until the game's first
+                            // latch write with D[8]=1 releases it (MAME model)
     end else begin
       // Blitter VRAM write (independent of the CPU access FSM). The blitter
       // never writes the same pixel the CPU is mid-accessing (the CPU polls
@@ -331,6 +343,13 @@ module yunit_mem
               videobank <= wd_q[5];
               cmos_page <= wd_q[7:6];
               autoerase <= ~wd_q[4];
+            end
+            // SOUND latch write (0x01E00000, MAME cvsd_sound_w): board sees
+            // select = D[7:0], CB1 trig = D[9], reset while D[8] = 0.
+            if (region == R_SOUND) begin
+              snd_select <= wd_q[7:0];
+              snd_trig   <= wd_q[9];
+              snd_reset  <= ~wd_q[8];
             end
             mem_rdata <= 32'h0;
           end else begin
