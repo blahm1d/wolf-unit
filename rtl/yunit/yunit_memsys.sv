@@ -32,6 +32,9 @@
   `ifndef USE_SDRAM_VRAM
     `define USE_SDRAM_VRAM
   `endif
+  `ifndef USE_HW_RAM
+    `define USE_HW_RAM
+  `endif
 `endif
 `ifdef USE_EXT_GFX
   `define YM_EXT_RD
@@ -112,6 +115,15 @@ module yunit_memsys
   , input  logic [15:0] vsd_dout
   , input  logic        vsd_ack
 `endif
+`ifdef USE_HW_RAM
+  // W3: palette write-tap -> video scanout mirror (yunit_palram, in yunit_top).
+  , output logic        palv_we_a
+  , output logic [12:0] palv_aa
+  , output logic [15:0] palv_awd
+  , output logic        palv_we_b
+  , output logic [12:0] palv_ba
+  , output logic [15:0] palv_bwd
+`endif
 );
 
   // ---- DMA-region detect (0x01A00000 and its 0x080000 mirror) -----------
@@ -160,6 +172,10 @@ module yunit_memsys
     , .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack)
     , .vsd_addr(vsd_addr), .vsd_din(vsd_din), .vsd_be(vsd_be), .vsd_rd(vsd_rd), .vsd_wr(vsd_wr)
     , .vsd_dout(vsd_dout), .vsd_ack(vsd_ack)
+`endif
+`ifdef USE_HW_RAM
+    , .palv_we_a(palv_we_a), .palv_aa(palv_aa), .palv_awd(palv_awd)
+    , .palv_we_b(palv_we_b), .palv_ba(palv_ba), .palv_bwd(palv_bwd)
 `endif
   );
 

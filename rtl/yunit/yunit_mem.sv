@@ -162,6 +162,19 @@ module yunit_mem
   , input  logic [15:0] vsd_dout
   , input  logic        vsd_ack
 `endif
+`ifdef USE_HW_RAM
+  // Phase 6 W3: palette write-tap for the video scanout mirror (yunit_palram). The
+  // palette BRAM's two ports are consumed by the CPU field engine, so the video keeps
+  // a mirror updated from these strobes. Port A = word0, port B = word1 (a >=17-bit
+  // palette field writes both the same cycle; a 33-bit-spanning field writes word2 on
+  // port A a cycle later, i.e. another palv_we_a pulse).
+  , output logic        palv_we_a
+  , output logic [12:0] palv_aa
+  , output logic [15:0] palv_awd
+  , output logic        palv_we_b
+  , output logic [12:0] palv_ba
+  , output logic [15:0] palv_bwd
+`endif
 );
 
   // ---- Region encoding --------------------------------------------------
@@ -495,6 +508,11 @@ module yunit_mem
   always @(posedge clk) begin if (pal_bwe) pal[pal_ba]  <= pal_bwd;  pal_bq <= pal[pal_ba];  end
   always @(posedge clk) begin if (nv_awe)  nvram[nv_aa] <= nv_awd;   nv_aq  <= nvram[nv_aa]; end
   always @(posedge clk) begin if (nv_bwe)  nvram[nv_ba] <= nv_bwd;   nv_bq  <= nvram[nv_ba]; end
+
+  // W3: tap palette writes for the video scanout mirror (pal_awe/pal_bwe already
+  // include the hsel==PAL select, so they pulse only on real palette writes).
+  assign palv_we_a = pal_awe;  assign palv_aa = pal_aa;  assign palv_awd = pal_awd;
+  assign palv_we_b = pal_bwe;  assign palv_ba = pal_ba;  assign palv_bwd = pal_bwd;
 `else
   wire is_hwram = 1'b0;   // engine disabled: all regions use the functional path
 `endif

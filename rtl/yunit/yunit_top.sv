@@ -1,0 +1,205 @@
+// yunit_top.sv — Phase 6 W2: the synthesizable Y-unit core (everything below the
+// Template_MiSTer chassis). Composes the proven pieces into one top the emu wraps:
+//
+//   tms34010_core  <-> yunit_memsys (CPU + DMA blitter + memory map; SYNTHESIS
+//                      selects the external gfx/ROM/VRAM SDRAM ports)
+//   yunit_sdram_arb + sdram_phy  : all SDRAM traffic (gfx ROM, prog ROM, VRAM,
+//                      + ioctl ROM download) onto one MT48LC16M16 word port
+//   yunit_video_top : VRAM(SDRAM) -> line buffer -> pen_map6 -> palette -> RGB
+//   yunit_palram    : palette mirror (video read port, fed by CPU palette writes)
+//   williams_cvsd_board : Y-unit sound (6809 + YM2151 + CVSD), on its own ~12 MHz
+//                      clock; the sound latch is crossed clk -> clk_snd (CDC).
+//
+// Clocking: `clk` runs the CPU / memory / SDRAM / video logic; `ce_pix` gates the
+// raster; `clk_snd` (~12 MHz) runs the sound board. Game/CPU speed calibration
+// (the real 34010 runs far slower than the SDRAM clock) is a later tuning knob.
+`default_nettype none
+module yunit_top
+  import yunit_pkg::*;
+  import tms34010_pkg::*;
+#(
+  parameter ROM_HEX = "smashtv_maindata.hex",
+  // video geometry (Smash T.V. stdres; see yunit_video)
+  parameter int H_ACT=410, H_FP=6,  H_SYNC=40, H_BP=50,
+  parameter int V_ACT=256, V_FP=13, V_SYNC=8,  V_BP=12,
+  parameter int DISP_ROW0=0,
+  // SDRAM word-address map (see rtl/sdram/yunit_sdram_arb.sv, tb_sdram_full)
+  parameter [24:0] GFXW_BASE = 25'h000000,
+  parameter [24:0] ROMW_BASE = 25'h0C0000,
+  parameter [24:0] VRAMW_BASE= 25'h0E0000,
+  parameter [23:0] GFX_BYTES = 24'h180000
+)(
+  input  logic        clk,        // core clock (CPU + memory + SDRAM + video logic)
+  input  logic        ce_pix,     // pixel-clock enable (video raster)
+  input  logic        clk_snd,    // ~12 MHz sound-board clock
+  input  logic        rst,        // core reset (active high)
+  input  logic        rst_pon,    // power-on reset (sound board full init)
+
+  input  logic [63:0] inputs,     // {DSW, IN2, IN1, IN0}, active-low
+
+  // ioctl ROM download -> SDRAM word writes (gfx@GFXW_BASE, prog ROM@ROMW_BASE).
+  // The MRA/loader presents a linear WORD address matching the SDRAM layout.
+  input  logic        ioctl_wr,
+  input  logic [24:0] ioctl_addr,   // SDRAM word address
+  input  logic [15:0] ioctl_dout,
+  output logic        ioctl_wait,
+
+  // SDRAM (MT48LC16M16) pins
+  inout  wire  [15:0] SDRAM_DQ,
+  output logic [12:0] SDRAM_A,
+  output logic [1:0]  SDRAM_BA,
+  output logic        SDRAM_DQML, SDRAM_DQMH,
+  output logic        SDRAM_nCS, SDRAM_nRAS, SDRAM_nCAS, SDRAM_nWE,
+  output logic        SDRAM_CKE,
+
+  // video out
+  output logic [7:0]  vid_r, vid_g, vid_b,
+  output logic        hsync, vsync, hblank, vblank, de,
+
+  // audio out (signed PCM)
+  output logic signed [15:0] audio_l, audio_r,
+
+  // debug
+  output logic [31:0] pc_dbg,
+  output logic        illegal_dbg
+);
+  // ---- CPU <-> memory interface ----------------------------------------------
+  logic mem_req, mem_we;
+  logic [ADDR_WIDTH-1:0]       mem_addr;
+  logic [FIELD_SIZE_WIDTH-1:0] mem_size;
+  logic [DATA_WIDTH-1:0]       mem_wdata, mem_rdata;
+  logic mem_ack, int1;
+  core_state_t state_w; instr_word_t instr_w;
+
+  tms34010_core u_core (
+    .clk(clk), .rst(rst),
+    .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size),
+    .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
+    .state_o(state_w), .pc_o(pc_dbg), .instr_word_o(instr_w),
+    .illegal_opcode_o(illegal_dbg), .lint1_in(int1));
+
+  // ---- memsys external channels ----------------------------------------------
+  logic        src_req;  logic [23:0] src_addr;  logic [7:0] src_data;  logic src_ack;
+  logic        cgfx_rd;  logic [23:0] cgfx_addr; logic [7:0] cgfx_data; logic cgfx_ack;
+  logic        scan_req; logic [17:0] scan_addr; logic [15:0] scan_data; logic scan_ack;
+  logic [24:0] vsd_addr; logic [15:0] vsd_din, vsd_dout; logic [1:0] vsd_be;
+  logic        vsd_rd, vsd_wr, vsd_ack;
+  logic [7:0]  snd_select; logic snd_trig, snd_reset;
+  logic        erase_busy, blit_busy;
+  // palette write-tap
+  logic        palv_we_a, palv_we_b; logic [12:0] palv_aa, palv_ba; logic [15:0] palv_awd, palv_bwd;
+
+  // autoerase: whole-frame sweep triggered at vblank (post-scanout model, frame-
+  // gate verified). row0 = DISP_ROW0, lines = V_ACT.
+  logic vblank_irq;
+
+  yunit_memsys #(.ROM_HEX(ROM_HEX)) u_sys (
+    .clk(clk), .rst(rst),
+    .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size),
+    .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
+    .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
+    .inputs(inputs), .int1(int1),
+    .snd_select(snd_select), .snd_trig(snd_trig), .snd_reset(snd_reset),
+    .erase_start(vblank_irq), .erase_row0(9'(DISP_ROW0)), .erase_lines(10'(V_ACT)),
+    .erase_busy(erase_busy), .blit_busy(blit_busy),
+    // external gfx/ROM read (CPU gfx window)
+    .cpu_gfx_rd(cgfx_rd), .cpu_gfx_raddr(cgfx_addr), .cpu_gfx_rdata(cgfx_data), .cpu_gfx_rack(cgfx_ack),
+    // VRAM SDRAM channel + video scanout (memsys's fb_ack is internal — not a port)
+    .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
+    .vsd_addr(vsd_addr), .vsd_din(vsd_din), .vsd_be(vsd_be), .vsd_rd(vsd_rd), .vsd_wr(vsd_wr),
+    .vsd_dout(vsd_dout), .vsd_ack(vsd_ack),
+    // palette write-tap
+    .palv_we_a(palv_we_a), .palv_aa(palv_aa), .palv_awd(palv_awd),
+    .palv_we_b(palv_we_b), .palv_ba(palv_ba), .palv_bwd(palv_bwd));
+
+  // ---- video subsystem -------------------------------------------------------
+  logic [11:0] pal_raddr; logic [15:0] pal_rdata;
+  yunit_video_top #(
+    .H_ACT(H_ACT), .H_FP(H_FP), .H_SYNC(H_SYNC), .H_BP(H_BP),
+    .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP),
+    .DISP_ROW0(DISP_ROW0), .NCOL(512)
+  ) u_video (
+    .clk(clk), .rst(rst), .ce_pix(ce_pix),
+    .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
+    .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
+    .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
+    .hsync(hsync), .vsync(vsync), .hblank(hblank), .vblank(vblank), .de(de),
+    .vblank_irq(vblank_irq));
+
+  // ---- palette mirror (video read port) --------------------------------------
+  yunit_palram #(.AW(13)) u_pal (
+    .clk(clk), .rst(rst),
+    .we_a(palv_we_a), .aa(palv_aa), .awd(palv_awd),
+    .we_b(palv_we_b), .ba(palv_ba), .bwd(palv_bwd),
+    .raddr({1'b0, pal_raddr}), .rdata(pal_rdata));
+
+  // ---- SDRAM arbiter + physical controller -----------------------------------
+  logic [24:0] sd_addr; logic [15:0] sd_din, sd_dout; logic [1:0] sd_be; logic sd_rd, sd_wr, sd_ack;
+  logic        iol_ack;
+  assign ioctl_wait = 1'b0;   // arbiter accepts writes promptly; loader may still poll iol_ack
+
+  yunit_sdram_arb #(
+    .SD_AW(25), .GFXW_BASE(GFXW_BASE), .ROMW_BASE(ROMW_BASE),
+    .VRAMW_BASE(VRAMW_BASE), .GFX_BYTES(GFX_BYTES)
+  ) u_arb (
+    .clk(clk), .rst(rst),
+    .vsd_addr(vsd_addr), .vsd_din(vsd_din), .vsd_be(vsd_be), .vsd_rd(vsd_rd), .vsd_wr(vsd_wr),
+    .vsd_dout(vsd_dout), .vsd_ack(vsd_ack),
+    .cgfx_rd(cgfx_rd), .cgfx_addr(cgfx_addr), .cgfx_data(cgfx_data), .cgfx_ack(cgfx_ack),
+    .src_rd(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
+    .iol_wr(ioctl_wr), .iol_addr(ioctl_addr), .iol_din(ioctl_dout), .iol_ack(iol_ack),
+    .sd_addr(sd_addr), .sd_din(sd_din), .sd_be(sd_be), .sd_rd(sd_rd), .sd_wr(sd_wr),
+    .sd_dout(sd_dout), .sd_ack(sd_ack));
+
+  // SDRAM phy init pulse: one cycle after reset release.
+  logic rst_q, sd_init;
+  always_ff @(posedge clk) begin rst_q <= rst; sd_init <= (rst_q & ~rst); end
+
+  sdram_phy #(.CAS(2), .RASCAS(3), .TRP(3), .TRFC(9), .REFRESH_IV(780)) u_phy (
+    .clk(clk), .init(sd_init),
+    .addr(sd_addr), .din(sd_din), .be(sd_be), .rd(sd_rd), .wr(sd_wr), .dout(sd_dout), .ack(sd_ack),
+    .SDRAM_DQ(SDRAM_DQ), .SDRAM_A(SDRAM_A), .SDRAM_BA(SDRAM_BA),
+    .SDRAM_DQML(SDRAM_DQML), .SDRAM_DQMH(SDRAM_DQMH),
+    .SDRAM_nCS(SDRAM_nCS), .SDRAM_nRAS(SDRAM_nRAS), .SDRAM_nCAS(SDRAM_nCAS),
+    .SDRAM_nWE(SDRAM_nWE), .SDRAM_CKE(SDRAM_CKE));
+
+  // ---- sound-latch CDC: clk -> clk_snd ---------------------------------------
+  // snd_select is a held bus; snd_trig is a 1-clk pulse (new command). Cross with
+  // a toggle: flip on each trig, 2-FF sync into clk_snd, edge-detect -> 1-(snd)clk
+  // pulse. snd_reset is a level (2-FF sync).
+  logic        cmd_toggle;
+  logic [7:0]  cmd_sel_q;
+  always_ff @(posedge clk) begin
+    if (rst) begin cmd_toggle <= 1'b0; cmd_sel_q <= 8'h00; end
+    else if (snd_trig) begin cmd_toggle <= ~cmd_toggle; cmd_sel_q <= snd_select; end
+  end
+  (* preserve *) logic [2:0] tgl_sync;
+  (* preserve *) logic [1:0] rst_sync;
+  logic [7:0]  sel_sync;
+  logic        strig_snd;
+  always_ff @(posedge clk_snd) begin
+    tgl_sync <= {tgl_sync[1:0], cmd_toggle};
+    rst_sync <= {rst_sync[0], snd_reset};
+    sel_sync <= cmd_sel_q;                       // slow bus; stable at sample
+    strig_snd <= tgl_sync[2] ^ tgl_sync[1];      // edge -> 1-clk pulse
+  end
+
+  logic [7:0]  pia_audio; logic [15:0] speech_out;
+  logic signed [15:0] ym_l, ym_r; logic [31:0] snd_dbg;
+  williams_cvsd_board u_board (
+    .clock_12(clk_snd), .reset(rst_sync[1]), .reset_pon(rst_pon),
+    .sound_select(sel_sync), .sound_trig(strig_snd),
+    .pia_audio(pia_audio), .speech_out(speech_out),
+    .ym2151_left(ym_l), .ym2151_right(ym_r), .dbg_out(snd_dbg));
+
+  // ---- audio mix -------------------------------------------------------------
+  // YM2151 (signed) + CVSD speech DAC (unsigned, centered) + PIA DAC (unsigned).
+  // Simple summed mix with headroom; exact levels are a later tuning pass.
+  wire signed [15:0] speech_s = $signed({1'b0, speech_out}) - 16'sd16384;   // ~center
+  wire signed [15:0] pia_s    = {{8{pia_audio[7]}}, pia_audio} <<< 6;        // small DAC, scaled
+  always_ff @(posedge clk_snd) begin
+    audio_l <= ym_l + (speech_s >>> 1) + (pia_s >>> 2);
+    audio_r <= ym_r + (speech_s >>> 1) + (pia_s >>> 2);
+  end
+endmodule
+`default_nettype wire

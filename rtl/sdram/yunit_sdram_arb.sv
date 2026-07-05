@@ -89,8 +89,8 @@ module yunit_sdram_arb #(
   end
 
   // route the granted requester to the physical port; return ack/data to it only.
+  logic cgfx_bsel_q, src_bsel_q;   // (decl before use: Questa/Quartus need decl-before-use)
   wire [7:0] rd_byte = cgfx_bsel_q ? sd_dout[15:8] : sd_dout[7:0];  // byte-channel select (registered bsel)
-  logic cgfx_bsel_q, src_bsel_q;
   always_ff @(posedge clk) begin                     // latch the byte-select at grant time
     if (gnt==G_CGFX) cgfx_bsel_q <= cgfx_bsel;
     if (gnt==G_SRC)  src_bsel_q  <= src_bsel;

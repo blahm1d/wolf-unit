@@ -30,6 +30,7 @@ module yunit_scanline #(
   (* ramstyle = "no_rw_check" *) logic [15:0] lb0 [0:511];
   (* ramstyle = "no_rw_check" *) logic [15:0] lb1 [0:511];
   logic disp_sel;
+  logic [ROWW-1:0] disp_row;   // (declared before sel_now: Questa/Quartus need decl-before-use)
   // Select the buffer COMBINATIONALLY: if the raster row has already advanced past disp_row
   // (the registered swap lands next edge), read the prefetched (next-row) buffer NOW -- else
   // the first pixel of each row would read the stale buffer (1-clk swap latency artifact).
@@ -41,7 +42,6 @@ module yunit_scanline #(
 
   // which row each buffer currently holds (+ valid)
   logic [ROWW-1:0] buf_row [0:1]; logic buf_valid [0:1];
-  logic [ROWW-1:0] disp_row;
   wire  [ROWW-1:0] next_row = disp_row + 1'b1;
 
   // loader: bursts `tgt_row` into buffer `tgt_sel`
