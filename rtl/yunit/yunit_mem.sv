@@ -154,9 +154,12 @@ module yunit_mem
 `ifndef USE_EXT_ROM
   logic [15:0] rom  [0:ROM_WORDS-1];     // program ROM (externalized to SDRAM under USE_EXT_ROM)
 `endif
-  logic [15:0] ram  [0:RAM_WORDS-1];
-  logic [15:0] vram [0:VRAM_WORDS-1];    // local_videoram: 512x512 pixels, {palette_hi, pixel_lo}
-  logic [15:0] pal  [0:PAL_WORDS-1];     // palette RAM (xRGB1555)
+  // ramstyle no_rw_check: infer M10K without read-during-write bypass (the field
+  // engine never reads+writes the same entry in one cycle). Required for Quartus
+  // 17.0 to infer these as block RAM instead of register-exploding.
+  (* ramstyle = "no_rw_check" *) logic [15:0] ram  [0:RAM_WORDS-1];
+  (* ramstyle = "no_rw_check" *) logic [15:0] vram [0:VRAM_WORDS-1]; // 512x512 {palette_hi, pixel_lo}
+  (* ramstyle = "no_rw_check" *) logic [15:0] pal  [0:PAL_WORDS-1];  // palette RAM (xRGB1555)
 `ifndef USE_EXT_GFX
   logic  [7:0] gfx  [0:GFX_PIXELS-1];    // unpacked gfx ROM (1 byte/pixel, 6bpp); CPU window @0x02000000
 `endif
@@ -172,7 +175,7 @@ module yunit_mem
   logic  [8:0] er_x;                     // column within the row
   logic  [9:0] er_left;                  // rows remaining (incl. current)
   assign erase_busy = er_run;
-  logic [15:0] nvram [0:CMOS_WORDS-1];   // battery NVRAM ('cmos' is a Verilog gate-primitive keyword)
+  (* ramstyle = "no_rw_check" *) logic [15:0] nvram [0:CMOS_WORDS-1]; // battery NVRAM
 `ifndef SYNTHESIS
   // sim-only preload; in synthesis the arrays init to 0 (BRAM) and ROMs load via
   // the framework ioctl download (Phase 6 W5). Quartus can't run the big for-loops
@@ -438,14 +441,14 @@ module yunit_mem
     eng_aq = (hsel==2'd0)?ram_aq : (hsel==2'd1)?pal_aq : nv_aq;
     eng_bq = (hsel==2'd0)?ram_bq : (hsel==2'd1)?pal_bq : nv_bq;
   end
-  always @(posedge clk) begin
-    if (ram_awe) ram[ram_aa]  <= ram_awd;   ram_aq <= ram[ram_aa];
-    if (ram_bwe) ram[ram_ba]  <= ram_bwd;   ram_bq <= ram[ram_ba];
-    if (pal_awe) pal[pal_aa]  <= pal_awd;   pal_aq <= pal[pal_aa];
-    if (pal_bwe) pal[pal_ba]  <= pal_bwd;   pal_bq <= pal[pal_ba];
-    if (nv_awe)  nvram[nv_aa] <= nv_awd;    nv_aq  <= nvram[nv_aa];
-    if (nv_bwe)  nvram[nv_ba] <= nv_bwd;    nv_bq  <= nvram[nv_ba];
-  end
+  // ONE always block per port (canonical Quartus true-dual-port template — a
+  // single block driving both ports does NOT infer M10K in Quartus 17.0).
+  always @(posedge clk) begin if (ram_awe) ram[ram_aa]  <= ram_awd;  ram_aq <= ram[ram_aa];  end
+  always @(posedge clk) begin if (ram_bwe) ram[ram_ba]  <= ram_bwd;  ram_bq <= ram[ram_ba];  end
+  always @(posedge clk) begin if (pal_awe) pal[pal_aa]  <= pal_awd;  pal_aq <= pal[pal_aa];  end
+  always @(posedge clk) begin if (pal_bwe) pal[pal_ba]  <= pal_bwd;  pal_bq <= pal[pal_ba];  end
+  always @(posedge clk) begin if (nv_awe)  nvram[nv_aa] <= nv_awd;   nv_aq  <= nvram[nv_aa]; end
+  always @(posedge clk) begin if (nv_bwe)  nvram[nv_ba] <= nv_bwd;   nv_bq  <= nvram[nv_ba]; end
 `else
   wire is_hwram = 1'b0;   // engine disabled: all regions use the functional path
 `endif
@@ -524,10 +527,9 @@ module yunit_mem
   end
 
   // true-dual-port VRAM BRAM (Quartus infers M10K). Plain always for sim preload.
-  always @(posedge clk) begin
-    if (va_we) vram[va_addr] <= va_wd;   va_q <= vram[va_addr];
-    if (vb_we) vram[vb_addr] <= vb_wd;   vb_q <= vram[vb_addr];
-  end
+  // one block per port (see RAM note above)
+  always @(posedge clk) begin if (va_we) vram[va_addr] <= va_wd;  va_q <= vram[va_addr];  end
+  always @(posedge clk) begin if (vb_we) vram[vb_addr] <= vb_wd;  vb_q <= vram[vb_addr];  end
 `else
   wire is_hwvram = 1'b0;
 `endif
