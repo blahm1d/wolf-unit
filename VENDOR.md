@@ -26,3 +26,4 @@ git clone https://github.com/birdybro/TMS34010_sv.git rtl/tms34010
 git -C rtl/tms34010 checkout 39c7aaf   # then re-apply patches per rtl/tms34010/PATCHES.md
 git clone https://github.com/jotego/jt51.git rtl/sound/jt51 && git -C rtl/sound/jt51 checkout 4a47f66
 ```
+- rtl/sdram/sdram.sv — darfpga MT48LC16M16 controller, lifted from rtl/sound/vhdl_joust2/.../rtl_dar/sdram.sv (GPL, darfpga). Phase 6 W1 SDRAM backing for gfx+VRAM.
