@@ -58,7 +58,7 @@ rm -rf work; "$VLIB" work >/dev/null
 # Source set: core pkg first, then all core rtl, then the Y-unit wrapper + TB.
 SRC=( "$CORE/rtl/tms34010_pkg.sv" )
 while IFS= read -r f; do SRC+=( "$f" ); done < <(find "$CORE/rtl" -name '*.sv' ! -name 'tms34010_pkg.sv' | sort)
-SRC+=( "$ROOT/rtl/pkg/yunit_pkg.sv" "$ROOT/rtl/yunit/yunit_mem.sv" "$ROOT/rtl/yunit/yunit_dma.sv" )
+SRC+=( "$ROOT/rtl/pkg/yunit_pkg.sv" "$ROOT/rtl/yunit/yunit_mem.sv" "$ROOT/rtl/yunit/yunit_dma.sv" "$ROOT/rtl/yunit/yunit_memsys.sv" )
 SRC+=( "$ROOT/sim/$TB.sv" )
 
 echo "compiling ${#SRC[@]} files..."

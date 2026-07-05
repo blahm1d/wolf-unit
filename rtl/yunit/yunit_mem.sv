@@ -36,7 +36,9 @@ module yunit_mem
   parameter int PAL_WORDS  = 32'h2000,   // palette RAM: region 0x01800000-0x0181FFFF = 0x2000 words
                                          // (8192 words; only low 4096 are live colors at 6bpp)
   parameter int CMOS_WORDS = 32'h8000,   // battery NVRAM
-  parameter     ROM_HEX    = "smashtv_maindata.hex"
+  parameter int GFX_PIXELS = 32'h180000, // unpacked gfx-ROM pixels (real data; rest fill)
+  parameter     ROM_HEX    = "smashtv_maindata.hex",
+  parameter     GFX_HEX    = "build/smashtv_gfx.hex" // unpacked 1 byte/pixel (make_gfx_hex.py)
 )(
   input  logic        clk,
   input  logic        rst,
@@ -71,6 +73,7 @@ module yunit_mem
   localparam logic [27:0] WB_VRAM = 28'(YMAP_VRAM_BASE     >> 4); // 0x0000000
   localparam logic [27:0] WB_PAL  = 28'(YMAP_PAL_BASE      >> 4); // 0x0180000
   localparam logic [27:0] WB_CMOS = 28'(YMAP_CMOS_BASE     >> 4); // 0x0140000
+  localparam logic [27:0] WB_GFX  = 28'(YMAP_GFX_BASE      >> 4); // 0x0200000
   localparam logic [27:0] ROM_PROG_OFF = 28'h60000;          // program sits at region word 0x60000
 
   // ---- Backing stores ---------------------------------------------------
@@ -78,6 +81,7 @@ module yunit_mem
   logic [15:0] ram  [0:RAM_WORDS-1];
   logic [15:0] vram [0:VRAM_WORDS-1];    // local_videoram: 512x512 pixels, {palette_hi, pixel_lo}
   logic [15:0] pal  [0:PAL_WORDS-1];     // palette RAM (xRGB1555)
+  logic  [7:0] gfx  [0:GFX_PIXELS-1];    // unpacked gfx ROM (1 byte/pixel, 6bpp); CPU window @0x02000000
 
   // Y-unit VRAM planar access state (MAME midyunit_v.cpp control_w / vram_r/w).
   logic        videobank = 1'b0;         // CONTROL bit 5: 1 = pixel plane, 0 = palette-base plane
@@ -91,7 +95,9 @@ module yunit_mem
     for (int i = 0; i < VRAM_WORDS; i++) vram[i] = 16'h0000;
     for (int i = 0; i < PAL_WORDS;  i++) pal[i]  = 16'h0000;
     for (int i = 0; i < CMOS_WORDS; i++) nvram[i] = 16'h0000;
+    for (int i = 0; i < GFX_PIXELS; i++) gfx[i]  = 8'h00;
     $readmemh(ROM_HEX, rom);
+    $readmemh(GFX_HEX, gfx);   // unpacked gfx ROM; harmless no-op if the file is absent
   end
 
   // ---- Request latch / FSM ---------------------------------------------
@@ -145,6 +151,7 @@ module yunit_mem
   localparam logic [27:0] VRAMW = VRAM_WORDS[27:0];
   localparam logic [27:0] PALW  = PAL_WORDS[27:0];
   localparam logic [27:0] CMOSW = CMOS_WORDS[27:0];
+  localparam logic [27:0] GFXPIXW = GFX_PIXELS[27:0];
 
   function automatic logic [15:0] read_word(input logic [3:0] rgn, input logic [27:0] gw);
     logic [27:0] rel;
@@ -169,6 +176,12 @@ module yunit_mem
         rel = gw - WB_PAL;   if (rel < PALW)  read_word = pal[rel];
       end else if (rgn == R_CMOS) begin
         rel = gw - WB_CMOS;  if (rel < CMOSW) read_word = nvram[rel];
+      end else if (rgn == R_GFX) begin
+        // MAME gfxrom_r (midyunit_v.cpp:116): offset*=2 (word->byte-pair);
+        // return gfx[2*rel] | gfx[2*rel+1]<<8. Unpacked 1 byte/pixel.
+        rel = gw - WB_GFX;
+        if (((rel << 1) + 28'd1) < GFXPIXW)
+          read_word = {gfx[(rel << 1) + 28'd1], gfx[rel << 1]};
       end
     end
   endfunction

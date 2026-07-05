@@ -1,12 +1,14 @@
 # Smash T.V. — Williams Y-unit MiSTer core — HANDOFF
 
-**Frontier (2026-07-05):** The integrated core — real **birdybro TMS34010** (MIT, vendored) + our **`yunit_memsys`** blitter/memory wrapper + a 1-word sim **fast-forward** past the ~140M-cycle power-on POST — **boots real Smash T.V. code under Questa and renders the self-test/attract screen PIXEL-FAITHFUL to MAME**: layout, boxes, colors, font, and text all match. The ONLY remaining delta is **game-state, not rendering**: our self-test prints `CUSTOM CHIP U99 BAD` (red) where MAME shows `CHECKING ROMS`. That means our custom-chip/DMA emulation (or the fast-forward) doesn't satisfy the game's self-test signature — it is NOT a pixel/render defect. Everything below is written for a fresh instance to pick up from here.
+**Frontier (2026-07-05 PM):** The **custom-chip self-test (`FFF4E570`) now PASSES, matching MAME** (`sim/tb_yunit_custchip.sv`: cmp#1 448/448, cmp#2 224/224, returns A0=0), and the boot **runs through to MAIN CODE (`FFE0F8A0`)** with **29 of 31 registers matching MAME exactly** at that entry (`sim/tb_yunit_derail.sv` full-regfile diff). Three fixes got past the `CUSTOM CHIP U99 BAD` gate: (1) real gfx-ROM wired to the CPU window `@0x02000000` + blit source (`sim/make_gfx_hex.py`, MAME-`init_gfxrom(6bpp)`-exact); (2) `yunit_memsys` DMA register FSM now splits a 32-bit field write across two regs (WIDTH+HEIGHT); (3) **P0008** — `SUBI`/`CMPI` immediates are one's-complemented (ANDI/P0003 family). **Remaining delta at main entry: `B0` (=SADDR, PIXBLT source addr) is off by 2 (`FFF55826` vs MAME `FFF55828`) and `B2` (=DADDR) differs** — a char→glyph **SADDR computation** residual (P0007 territory) that cascades into a corrupted stack frame → an `MMFM`/`RETS` derail at `ffeaa6b0`→`fff0a78a`. See §"Open frontier" below. **Methodology note (hard-won): do NOT blind-skip routines to fast-forward** — a naive `EXGPC B5` skip of the whole ROM-checksum left registers/stack in a state that *looked* like a core bug; the fast-forward must preserve the routine's side-effects (descriptor walk + display) and only short-circuit the slow inner loop, then be verified with a register-diff at the next checkpoint.
+
+**Open frontier (B0/B2 → derail):** `B0`/`B2` are 34010 B-file **graphics registers** (SADDR/DADDR). B0 = a font-glyph source address, off by 2 bits at `FFE0F8A0`; all other regs match MAME. NEXT: trace-back where B0/SADDR is computed on the path custom-chip-test → `FFE0F8A0` (the char→glyph lookup), diff vs MAME, fix the off-by-2 (likely a P0007-sibling glyph-addressing bug), then re-run `tb_yunit_derail`/`tb_yunit_fwd` to reach attract. Fast-forwards live in `sim/make_ffwd_hex.py` (POST + state-faithful ROM-checksum + post-test delay-loop). Everything below is written for a fresh instance to pick up from here.
 
 ---
 
 ## 1. What was fixed
 
-Five real **birdybro-core** bugs (found by the MAME-diff method, §3) + one **wrapper** bug. All core patches are documented in `rtl/tms34010/PATCHES.md` and committed on core branch **`yunit-local-patches`** (core `main` stays at birdybro base `39c7aaf`).
+Six real **birdybro-core** bugs (P0003–P0008, found by the MAME-diff method, §3) + three **wrapper** fixes (VRAM single-pixel, gfx window, DMA 32-bit reg write). All core patches are documented in `rtl/tms34010/PATCHES.md` and committed on core branch **`yunit-local-patches`** (core `main` stays at birdybro base `39c7aaf`). *(P0008 + the gfx-window / DMA-32bit wrapper fixes are 2026-07-05 PM and may be uncommitted — verify `git status`.)*
 
 | ID | Where | Bug (one line) |
 |---|---|---|
@@ -17,11 +19,14 @@ Five real **birdybro-core** bugs (found by the MAME-diff method, §3) + one **wr
 | **P0005** | core `tms34010_core.sv:2336` | **SRL/SRA K-form** shifted by wrong amount — added `shifter_amount=(~k5)+1`. |
 | **P0006** | core `tms34010_core.sv:2740` | **PIXBLT/FILL with a zero-dimension array hung** — now no-ops when ΔX==0 or ΔY==0. |
 | **P0007** | core `tms34010_core.sv:1927` | **MOVK/ADDK/SUBK** constant field: value `k5==0` encodes **32**, not 0. |
+| **P0008** | core `tms34010_core.sv` (`alu_b` mux) | **SUBI/CMPI (IW+IL) immediates are one's-complemented** (like ANDI) — `alu_b=~imm32`. `CMPI 505h` (enc `0xFAFA`) compared A3=0x505 vs `0xFFFFFAFA`→Z=0→fail. Surfaced by the custom-chip test. |
 | **VRAM fix** | wrapper `rtl/yunit/yunit_mem.sv:244-252` | Single-pixel (8-bit) VRAM write corrupted the neighbour pixel → garbled text. Now writes exactly ONE `vram[]` index selected by `boff[3]`. Solid fills hid it; text exposed it. |
+| **gfx window** | wrapper `rtl/yunit/yunit_mem.sv` (`R_GFX` in `read_word`) | CPU reads of the gfx ROM window `@0x02000000` returned 0; now serve MAME `gfxrom_r` packing from a real unpacked gfx array (`GFX_HEX`, `sim/make_gfx_hex.py`). |
+| **DMA 32-bit reg write** | wrapper `rtl/yunit/yunit_memsys.sv` (DMA FSM) | A >16-bit field write to a DMA reg now writes reg N (low) AND reg N+1 (high). Old 16-bit-only FSM dropped HEIGHT (WIDTH+HEIGHT set via one 32-bit `MOVE`) → blit no-op. |
 
 The **VRAM single-pixel fix is a WRAPPER bug** in the Y-unit memory controller (`rtl/yunit/`), NOT a core bug — it carries no `Pxxxx` marker and is not part of the P-series (those live in `rtl/tms34010/`).
 
-Verify all seven core markers survive after any core pull: `grep -rn "P000[1-7]" rtl/tms34010/rtl/`.
+Verify all eight core markers survive after any core pull: `grep -rn "P000[1-8]" rtl/tms34010/rtl/`.
 
 ---
 

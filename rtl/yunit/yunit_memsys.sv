@@ -83,41 +83,48 @@ module yunit_memsys
     .busy(blit_busy), .blit_irq(dma_blit_irq_unused), .dma_palette(dma_palette)
   );
 
-  // ---- DMA register access FSM (2 cycles, same shape as yunit_mem) ------
-  // reg reads are combinational (dma_reg_rdata on dma_reg_addr); reg writes
-  // land on the D_ACK clock edge. One ack pulse per access.
-  typedef enum logic [0:0] { D_IDLE, D_ACK } dstate_t;
+  // ---- DMA register access FSM ------------------------------------------
+  // The DMA registers are 16-bit at word-aligned bit addresses (reg index =
+  // addr[7:4]). The 34010 memory system splits a >16-bit field write into
+  // consecutive word writes, so a 32-bit field write to reg N updates reg N
+  // (low word) AND reg N+1 (high word) — MAME calls dma_w twice. The custom-
+  // chip test relies on this: `MOVE A14,@1A80060h,1` (32-bit) sets WIDTH(6)
+  // AND HEIGHT(7). A 16-bit-only FSM dropped HEIGHT -> blit height 0 -> no-op.
+  // So: writes visit D_LO (reg idx, wdata[15:0]) then, if size>16, D_HI
+  // (reg idx+1, wdata[31:16]); reads go straight to D_ACKR (combinational
+  // reg_rdata). One dma_ack pulse per access, after all register writes land.
+  typedef enum logic [1:0] { D_IDLE, D_LO, D_HI, D_ACKR } dstate_t;
   dstate_t dstate;
   logic [31:0] d_addr_q;
   logic        d_we_q;
-  logic [15:0] d_wd_q;
+  logic [31:0] d_wd_q;
+  logic  [5:0] d_sz_q;
   logic        dma_ack;
 
-  assign dma_reg_addr  = d_addr_q[7:4];       // reg index = addr[7:4]
-  assign dma_reg_wdata = d_wd_q;
+  wire d_second = (dstate == D_HI);
+  assign dma_reg_addr  = d_second ? (d_addr_q[7:4] + 4'd1) : d_addr_q[7:4];
+  assign dma_reg_wdata = d_second ? d_wd_q[31:16]          : d_wd_q[15:0];
+  assign dma_reg_we    = (dstate == D_LO) || (dstate == D_HI); // only entered on writes
 
   always_ff @(posedge clk) begin
     if (rst) begin
-      dstate     <= D_IDLE;
-      dma_ack    <= 1'b0;
-      dma_reg_we <= 1'b0;
+      dstate  <= D_IDLE;
+      dma_ack <= 1'b0;
     end else begin
-      dma_reg_we <= 1'b0;
       unique case (dstate)
         D_IDLE: begin
           dma_ack <= 1'b0;
           if (mem_req && is_dma_now && !mem_ack) begin
             d_addr_q <= mem_addr;
             d_we_q   <= mem_we;
-            d_wd_q   <= mem_wdata[15:0];
-            dstate   <= D_ACK;
+            d_wd_q   <= mem_wdata;
+            d_sz_q   <= mem_size;
+            dstate   <= mem_we ? D_LO : D_ACKR;
           end
         end
-        D_ACK: begin
-          dma_ack    <= 1'b1;
-          dma_reg_we <= d_we_q;   // one-cycle write strobe into yunit_dma
-          dstate     <= D_IDLE;
-        end
+        D_LO:   dstate <= (d_sz_q > 6'd16) ? D_HI : D_ACKR; // reg idx written this edge
+        D_HI:   dstate <= D_ACKR;                           // reg idx+1 written this edge
+        D_ACKR: begin dma_ack <= 1'b1; dstate <= D_IDLE; end
         default: dstate <= D_IDLE;
       endcase
     end

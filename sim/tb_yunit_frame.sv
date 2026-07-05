@@ -10,7 +10,14 @@ module tb_yunit_frame;
   logic [FIELD_SIZE_WIDTH-1:0] mem_size; logic [DATA_WIDTH-1:0] mem_wdata, mem_rdata; logic mem_ack;
   core_state_t state_w; logic [ADDR_WIDTH-1:0] pc_w; instr_word_t instr_w; logic illegal_w;
   logic src_req; logic [23:0] src_addr; logic [7:0] src_data; logic src_ack; logic blit_busy;
-  always_ff @(posedge clk) begin src_ack <= src_req; src_data <= src_addr[7:0]; end
+  // real unpacked gfx ROM (1 byte/pixel) feeding the blit source (make_gfx_hex.py)
+  localparam int GFXN = 32'h180000;
+  logic [7:0] gfxsrc [0:GFXN-1];
+  initial begin for (int i=0;i<GFXN;i++) gfxsrc[i]=8'h00; $readmemh("build/smashtv_gfx.hex", gfxsrc); end
+  always_ff @(posedge clk) begin
+    src_ack  <= src_req;
+    src_data <= (src_addr < GFXN) ? gfxsrc[src_addr] : 8'h00;
+  end
   tms34010_core u_core (.clk(clk), .rst(rst), .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
     .mem_size(mem_size), .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .state_o(state_w), .pc_o(pc_w), .instr_word_o(instr_w), .illegal_opcode_o(illegal_w));

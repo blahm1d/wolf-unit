@@ -22,3 +22,7 @@ docs/spec/*.pdf
 
 # Questa crash artifacts
 *.vstf
+
+# sim scratch logs / traces
+sim/*.log
+sim/*.tr
