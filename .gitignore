@@ -19,3 +19,6 @@ rtl/sound/vhdl_joust2/
 
 # Large freely-available reference PDFs (see docs/spec/SOURCE.md)
 docs/spec/*.pdf
+
+# Questa crash artifacts
+*.vstf
