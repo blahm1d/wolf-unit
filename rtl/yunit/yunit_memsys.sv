@@ -108,6 +108,7 @@ module yunit_memsys
     .reg_wdata(dma_reg_wdata), .reg_rdata(dma_reg_rdata),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
     .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
+    .fb_ack(1'b1),   // BRAM VRAM write is 1-cycle -> no blitter wait (SDRAM path drives real ack)
     .busy(blit_busy), .blit_irq(int1), .dma_palette(dma_palette)   // P0016: -> LINT1
   );
 

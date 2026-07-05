@@ -45,6 +45,9 @@ module yunit_dma
   output logic        fb_we,
   output logic [FB_ADDR_W-1:0] fb_addr,
   output logic [15:0] fb_wdata,
+  input  logic        fb_ack,        // write accepted/complete. Tie 1'b1 for a 1-cycle
+                                      // (BRAM) write; the SDRAM path drives it multi-cycle
+                                      // so the blitter self-paces (no fire-and-forget drops).
 
   // Status
   output logic        busy,          // COMMAND bit15 as seen by the CPU
@@ -180,7 +183,11 @@ module yunit_dma
                else                   state_n = S_FETCH;
       S_FETCH: if (!readmode_c)  state_n = S_WRITE;
                else if (src_ack) state_n = S_WRITE;
-      S_WRITE: if (col_i >= (width_c - 12'sd1)) state_n = S_ROW; else state_n = S_FETCH;
+      // Wait for the framebuffer write to be accepted (fb_ack) before advancing — the
+      // SDRAM write is multi-cycle. With fb_ack tied high (BRAM), this never stalls.
+      // A masked pixel (!pix_we) writes nothing, so it advances immediately.
+      S_WRITE: if (pix_we && !fb_ack) state_n = S_WRITE;
+               else if (col_i >= (width_c - 12'sd1)) state_n = S_ROW; else state_n = S_FETCH;
       S_DONE:  state_n = S_IDLE;
       default: state_n = S_IDLE;
     endcase
@@ -244,14 +251,19 @@ module yunit_dma
         S_WRITE: begin
           // No row_overrun term here: overrun rows never leave S_ROW, and by
           // this state cur_off is the NEXT row's base (see guard note above).
+          // fb_we is held (re-asserted each cycle) while waiting for fb_ack so the
+          // SDRAM fb writer captures it; the pixel advance is deferred until the
+          // write is accepted (fb_ack), or immediately for a masked pixel.
           if (pix_we) begin
-            fb_we    <= 1'b1;
+            fb_we    <= 1'b1;            // held while in S_WRITE; auto-clears on leaving
             fb_addr  <= {ty, tx9};       // ty*512 + tx
             fb_wdata <= pix_data;
           end
-          tx    <= tx + (flipx_c ? -12'sd1 : 12'sd1);
-          col_i <= col_i + 12'sd1;
-          if (readmode_c) o_ptr <= o_ptr + 32'sd1;
+          if (!pix_we || fb_ack) begin   // write accepted (or nothing to write) -> advance
+            tx    <= tx + (flipx_c ? -12'sd1 : 12'sd1);
+            col_i <= col_i + 12'sd1;
+            if (readmode_c) o_ptr <= o_ptr + 32'sd1;
+          end
         end
 
         S_DONE: begin

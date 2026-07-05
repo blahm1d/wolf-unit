@@ -58,14 +58,17 @@ module vram_sdram_top #(
     .sd_addr(c_addr), .sd_din(c_din), .sd_be(c_be), .sd_rd(c_rd), .sd_wr(c_wr),
     .sd_dout(sd_dout), .sd_ack(c_ack_i));
 
-  // ---- blitter fb writer: buffer ONE fb_we, write it, ack ----
-  logic [17:0] f_a; logic [15:0] f_d; logic f_pending;
+  // ---- blitter fb writer: buffer ONE fb_we (on its RISING edge — the blitter now HOLDS
+  // fb_we while waiting for fb_ack, so edge-detect avoids re-latching the same write),
+  // write it, ack ----
+  logic [17:0] f_a; logic [15:0] f_d; logic f_pending, fb_we_d;
   always_ff @(posedge clk) begin
-    if (rst) begin f_pending <= 1'b0; fb_ack <= 1'b0; end
+    if (rst) begin f_pending <= 1'b0; fb_ack <= 1'b0; fb_we_d <= 1'b0; end
     else begin
-      fb_ack <= 1'b0;
+      fb_ack  <= 1'b0;
+      fb_we_d <= fb_we;
       if (!f_pending) begin
-        if (fb_we) begin f_a <= fb_addr; f_d <= fb_wdata; f_pending <= 1'b1; end
+        if (fb_we & ~fb_we_d) begin f_a <= fb_addr; f_d <= fb_wdata; f_pending <= 1'b1; end
       end else if (f_ack_i) begin
         f_pending <= 1'b0; fb_ack <= 1'b1;
       end

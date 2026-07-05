@@ -54,6 +54,7 @@ module tb_yunit_dma_matrix;
   logic        fb_we;
   logic [FB_ADDR_W-1:0] fb_addr;
   logic [15:0] fb_wdata;
+  wire         fb_ack = 1'b1;   // 1-cycle write model -> blitter never waits (as before)
   logic        busy, blit_irq;
   logic [15:0] dma_palette;
 
