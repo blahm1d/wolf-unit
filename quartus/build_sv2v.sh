@@ -22,9 +22,15 @@ SV=( "$ROOT/rtl/pkg/yunit_pkg.sv" "$ROOT/rtl/tms34010/rtl/tms34010_pkg.sv" )
 while IFS= read -r f; do SV+=("$f"); done \
   < <(find "$ROOT/rtl/tms34010/rtl" -name '*.sv' ! -name 'tms34010_pkg.sv' | sort)
 SV+=( "$ROOT/rtl/yunit/yunit_mem.sv" "$ROOT/rtl/yunit/yunit_dma.sv" \
-      "$ROOT/rtl/yunit/yunit_memsys.sv" "$ROOT/rtl/yunit/yunit_video.sv" \
+      "$ROOT/rtl/yunit/vram_sdram.sv" "$ROOT/rtl/yunit/vram_sdram_top.sv" \
+      "$ROOT/rtl/yunit/yunit_memsys.sv" \
+      "$ROOT/rtl/yunit/yunit_video.sv" "$ROOT/rtl/yunit/yunit_scanline.sv" \
+      "$ROOT/rtl/yunit/yunit_video_top.sv" "$ROOT/rtl/yunit/yunit_palram.sv" \
+      "$ROOT/rtl/sdram/yunit_sdram_arb.sv" "$ROOT/rtl/sdram/sdram_phy.sv" \
+      "$ROOT/rtl/yunit/yunit_top.sv" \
       "$ROOT/rtl/sound/smashtv_snd_rom.sv" )
-# (add $ROOT/emu.sv here once the emu wrapper exists — W2)
+# emu.sv (Arcade-SmashTV.sv) is Quartus-native SV (NOT sv2v'd): it instantiates
+# yunit_top from this blob + sys/ modules by name; listed directly in files.qip.
 
 echo "sv2v: ${#SV[@]} SV files -> $OUT"
 "$SV2V" -DSYNTHESIS "${SV[@]}" > "$OUT"

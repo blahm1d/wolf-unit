@@ -19,7 +19,7 @@ module tb_yunit_top_boot;
   logic [63:0] inputs = 64'hFFFFFFFFFFFFFFFF;   // all released (active-low)
 
   // ioctl unused here (SDRAM preloaded directly)
-  logic ioctl_wr=0; logic [24:0] ioctl_addr=0; logic [15:0] ioctl_dout=0; logic ioctl_wait;
+  logic ioctl_download=0; logic ioctl_wr=0; logic [24:0] ioctl_addr=0; logic [15:0] ioctl_dout=0; logic ioctl_wait;
 
   // SDRAM pins
   wire [15:0] DQ; logic [12:0] A; logic [1:0] BA; logic DQML,DQMH,nCS,nRAS,nCAS,nWE,CKE;

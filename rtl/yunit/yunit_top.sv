@@ -39,6 +39,7 @@ module yunit_top
 
   // ioctl ROM download -> SDRAM word writes (gfx@GFXW_BASE, prog ROM@ROMW_BASE).
   // The MRA/loader presents a linear WORD address matching the SDRAM layout.
+  input  logic        ioctl_download,  // held high during ROM load (holds the CPU in reset)
   input  logic        ioctl_wr,
   input  logic [24:0] ioctl_addr,   // SDRAM word address
   input  logic [15:0] ioctl_dout,
@@ -74,7 +75,9 @@ module yunit_top
     if (rst) sdram_ready <= 1'b0;
     else if (sdram_phy_ready) sdram_ready <= 1'b1;
   end
-  wire  core_rst = rst | ~sdram_ready;
+  // Also hold the core during ROM download: SDRAM stays initialized (ready) so the
+  // ioctl channel can write it, while the CPU/video wait until the ROMs are loaded.
+  wire  core_rst = rst | ~sdram_ready | ioctl_download;
 
   // ---- CPU <-> memory interface ----------------------------------------------
   logic mem_req, mem_we;

@@ -1,1 +1,10 @@
 build_syn/
+
+# Quartus build outputs (generated)
+/output_files/
+/db/
+/incremental_db/
+/build_syn/
+/build_id.v
+/greybox_tmp/
+*.qws
