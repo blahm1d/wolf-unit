@@ -156,7 +156,13 @@ module yunit_dma
     endcase
   end
 
-  // overrun guard (MAME dma_draw:290)
+  // overrun guard (MAME dma_draw:290). MAME checks each row's OWN base once
+  // (`o` is latched before `offset += rowbytes`); cur_off equals that base only
+  // during the S_ROW decision cycle — by S_FETCH/S_WRITE it has already
+  // advanced to the NEXT row's base, so this wire must gate S_ROW ONLY. (Bug
+  // P0018: it was also ANDed into the S_WRITE fb write; a row whose SUCCESSOR
+  // row-base crossed 0x06000000 had all its writes falsely suppressed —
+  // caught by tb_yunit_dma_matrix case E9.)
   wire row_overrun = ($unsigned(cur_off) >= 32'h0600_0000) && (mode_c < 4'hC);
 
   // dest word index for the current pixel
@@ -236,7 +242,9 @@ module yunit_dma
         end
 
         S_WRITE: begin
-          if (!row_overrun && pix_we) begin
+          // No row_overrun term here: overrun rows never leave S_ROW, and by
+          // this state cur_off is the NEXT row's base (see guard note above).
+          if (pix_we) begin
             fb_we    <= 1'b1;
             fb_addr  <= {ty, tx9};       // ty*512 + tx
             fb_wdata <= pix_data;
