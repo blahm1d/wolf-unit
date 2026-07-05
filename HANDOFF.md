@@ -10,6 +10,41 @@ DISCOVER behavior. Don't spin out reverse-engineering in sim.**
 
 ---
 
+## ★★★ FIRST FRAME RENDERED (2026-07-05)
+
+The integrated core — **real birdybro TMS34010 + yunit_memsys (blitter) + fast-forward** —
+boots and **draws the Smash T.V. "CHECKING ROMS" attract screen into VRAM**;
+`sim/tb_yunit_frame.sv` dumps VRAM+palette and `sim/render_frame.py` renders it. It
+**matches MAME's reference** on box-grid layout, tile positions, and colors (green/gray/red).
+Getting here took **four real TMS34010 core bugs found+fixed+verified against MAME** (the
+"first shakedown" STATUS.md predicted). All are documented in `rtl/tms34010/PATCHES.md`
+and committed on the core branch `yunit-local-patches`:
+- **P0003** — `ANDI` immediate is one's-complemented (`ALU_OP_AND`→`ALU_OP_ANDN`). Every ANDI was wrong.
+- **P0004** — `JRP` condition code `0001` is P (`~N&~Z`), was mislabeled `CC_LO`/`st_c`.
+- **P0005** — `SRL/SRA` **K-form** encodes count as `32-K` (2's-comp); core passed raw `k5`.
+- **P0006** — `PIXBLT` with `ΔX=0`/`ΔY=0` must no-op; core underflowed → 65536-row hang (blank tiles).
+
+**Method that found each:** run the fast-forwarded boot in Questa → hit a hang → disasm the
+loop (unidasm) → trace the same code in MAME with `tracelog` register annotations → diff
+our sim's regs against MAME's golden values → the divergent instruction is the bug. Repeat.
+
+**Open follow-ups before a clean Phase-3 gate:**
+1. **Text glyphs differ** from MAME (layout/boxes/colors match). Likely the fast-forward
+   skipped the POST that populates the ROM-check screen's labels, or a residual char-source
+   detail — compare against a MAME frame taken at the *same* game state (run our sim without
+   fast-forward, or fast-forward MAME too).
+2. **Palette fold:** MAME addresses palette pens as `(write_offset & 0x0FFF)` (4096 pens);
+   `yunit_mem` stores the palette **unfolded** (0x2000 words), so the game's writes to
+   `0x01810000+` (offset `0x1000`) don't alias to pens 0+. `render_frame.py` folds in
+   software; **fix properly** by masking the palette write index (or the video read index)
+   with `0x0FFF` (i.e. PAL_WORDS effectively 0x1000). Then a hardware render is faithful.
+3. **Wire `yunit_video` at the system level:** add VRAM + palette READ ports to `yunit_mem`
+   (like the `fb_*` write port) and connect `yunit_video`; today the frame is dumped + rendered
+   offline. Then real streaming RGB.
+4. More core bugs may surface further into attract/gameplay — keep using the MAME-diff method.
+
+---
+
 ## TL;DR — where we are (2026-07-04, updated PM)
 
 The open TMS34010 (birdybro, MIT) + my Y-unit wrapper **boots real Smash T.V. code
