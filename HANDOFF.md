@@ -18,38 +18,43 @@ a steady loop with no illegal ops. Unit TBs `tb_mmtm`/`tb_mmfm`/`tb_mmtm_nflag` 
 harness bug those TBs had from P0001). Measured via `sim/tb_yunit_derail.sv`
 (`sim/derail_p0011.log` wrapper log + `sim/transcript` full output).
 
-**Open frontier — the boot has reached the MAIN LOOP; it's now waiting on a frame/event
-tick that isn't wired in the minimal sim.** After the derail fix the boot settles into
-its steady state (disassembled with `unidasm`, so identified, not guessed):
-- `ffe0a2e0` — **poll loop**: `CALLA ffe01e40` (process the object list) → `MOVE
-  @1086760h,A0` → `JREQ ffe0a2e0` (loop while the flag at bit-addr `0x1086760` is 0).
-- `ffe01e40` — an **object / linked-list walker**: walks nodes via `MOVE *A0,A2`, key-
-  compares against `0x80000000` sentinels, and insertion-sorts in a `PUSHST`/`DINT`
-  critical section. This is the **sprite-list processor** §5.2 predicted the boot would
-  reach. It opens with `MMTM SP,A0-A2,A4,A5,A7,A8` (mask `0xed80`) / closes with the
-  matching `MMFM` (`0x01b7`) — a **non-contiguous** P0011 pair that now round-trips
-  every iteration for millions of cycles with no derail (independent P0011 confirmation).
+**Frontier update 2 (2026-07-05, P0012): the main-loop tick is now WIRED — the boot
+takes display interrupts, advances the main loop, and RENDERS ~18 frames — then hits a
+NEW derail on the interrupt RETI path.** The post-P0011 "steady loop" was the game's
+**frame-synced main loop** (identified by `unidasm`): poll loop `ffe0a2e0` (`CALLA
+ffe01e40` object/linked-list walker → `MOVE @1086760h,A0` → `JREQ` spin) waiting on a
+RAM flag `@0x1086760` that the **display-interrupt handler** sets each frame (measured:
+at the loop `ST.IE=1`, `INTENB=0x0404` DINT+INT2, `DPYINT=0x9a`, `VTOTAL=0x120`,
+`HTOTAL=0xfc` — the game fully programmed the DI and only waited on `INTPEND.DI`). The
+core had the full interrupt machinery + a `tms34010_video` block emitting `dpyint_pulse`
+but never wired them; **P0012** instantiates the video block in `tms34010_io_regs` and
+sets `INTPEND.DI` on the pulse. Now the CPU takes the DI, the handler sets the flag, and
+the main loop advances + calls the per-frame render `ffeaefc0`.
 
-So the flag `@0x1086760` is a per-frame / event flag the game polls; it never flips in
-`tb_yunit_derail` because that TB wires **no periodic tick** (no VBLANK/display-int, no
-timer, no watchdog). This is the correct next integration boundary, NOT a bug. NEXT:
-(1) find who sets `@0x1086760` in MAME (`bpset` on a write to `0x1086760`; likely the
-display-interrupt / scanline handler or the CPU-driven frame counter) and wire the
-equivalent tick into the integrated sim (a periodic poke, or the real interrupt path if
-Smash T.V. does use DPYINT here — re-measure, the earlier "poll-driven, no IRQ" note was
-about the *blitter*, not this main-loop flag); (2) with the tick live, let the object
-walker issue real per-frame blits and re-render a frame (`tb_yunit_frame` →
-`render_frame.py`) to diff vs a MAME `-seconds_to_run` screenshot; (3) then Phase 4
-(inputs/CMOS) so it coins up. `tb_yunit_derail.sv` has the tooling (`PCSEQ` logger on
-`CORE_FETCH`, A0/B0 write rings, full-regfile dump, first-illegal pinpoint).
-Fast-forwards: `sim/make_ffwd_hex.py`. `sim/derail_p0011.log` + `sim/transcript` = the
-P0011 pass run. Everything below is written for a fresh instance to pick up from here.
+**Open frontier — first real exercise of the interrupt/RETI path DERAILS.** After ~40
+interrupts / ~18 rendered frames the boot derails: the **full-context interrupt handler
+epilogue** at `ffe0ef80` (`MMFM SP,A0-A14`; `MMFM SP,B0-B5`; `RETI` @`ffe0efc0`) **RETIs
+to `0x00020010`** (VRAM garbage) @cyc≈3.75M. Measured (`sim/tb_yunit_intstate.sv`): SP
+does **not** drift at the main-loop top (`010fffd0` throughout) — so it is NOT a steady
+stack leak; it is a **bad interrupt return** (RETI pops a wrong PC). This is the very
+first time a real game drives the core's `CORE_INT_PUSH_PC/ST` → `RETI` path (birdybro's
+first shakedown of interrupts). NEXT (MAME-diff method): (1) at the failing `RETI`
+(`ffe0efc0`) dump SP + the two stack words RETI pops as ST/PC (add a read tap on
+`yunit_mem`'s mainram), and compare against MAME at the same handler exit — is the
+*pushed* return PC wrong, or is the RETI SP arithmetic / pop offset wrong after the
+21-register MMFM restore? (2) check push order (TMS34010 pushes PC then ST) + RETI pop
+order/`SP+=64` against the UG; (3) check whether a **nested** DI (fires while a
+longer handler runs with IE re-enabled) is what corrupts — the two enabled sources are
+DINT + INT2. Tooling: `sim/tb_yunit_intstate.sv` (event counts, SP-drift, PC/instr ring,
+derail catch); `tb_yunit_derail.sv`. Note: with P0012, `tb_yunit_derail` now runs *past*
+the P0011 point and hits THIS derail (~3.75M) — expected, it's doing more (interrupt-
+driven). `sim/make_ffwd_hex.py` = fast-forward. Everything below is for a fresh pickup.
 
 ---
 
 ## 1. What was fixed
 
-**Nine** real **birdybro-core** bugs (P0003–P0011, found by the MAME-diff method, §3) + three **wrapper** fixes (VRAM single-pixel, gfx window, DMA 32-bit reg write). All core patches are documented in `rtl/tms34010/PATCHES.md` and committed on core branch **`yunit-local-patches`** (core `main` stays at birdybro base `39c7aaf`).
+**Nine** real **birdybro-core** bugs (P0003–P0011, found by the MAME-diff method, §3) + **P0012** (display-interrupt *integration*, not a bug) + three **wrapper** fixes (VRAM single-pixel, gfx window, DMA 32-bit reg write). All core patches are documented in `rtl/tms34010/PATCHES.md` and committed on core branch **`yunit-local-patches`** (core `main` stays at birdybro base `39c7aaf`).
 
 | ID | Where | Bug (one line) |
 |---|---|---|
@@ -64,13 +69,14 @@ P0011 pass run. Everything below is written for a fresh instance to pick up from
 | **P0009** | core `tms34010_core.sv` (CORE_PBLT write-ack) | **PIXBLT leaves SADDR short by (pitch−width)** — final-row advance was gated `!pblt_done`; now advances to next row start (fixed B0). |
 | **P0010** | core `tms34010_core.sv` (`rf_wr_data`, `INSTR_PIXBLT_LL`) | **PIXBLT XY-dest writes DADDR back linear, not XY** — now writes `{ystart+DY, xstart}` (fixed B2). |
 | **P0011** | core `tms34010_core.sv` (mm iterator ~1003-1030, read port ~1180); `decode.sv` | **MMTM register-list mask is REVERSED vs MMFM** (MMTM bit N = R(15−N); MMFM bit N = R(N)). birdybro mapped both identically → MMTM pushed the mirror-image regs → MMFM popped a code addr into A0 → the boot derail. Unified iterator to highest-bit-first + `mm_reg_idx=15−iter` for MMTM. |
+| **P0012** | core `tms34010_io_regs.sv` (video instance + INTPEND set) | **Display-interrupt source wired** (integration, was upstream Task 0097). Instantiated `tms34010_video`; set `INTPEND.DI` on `dpyint_pulse` (gated on `VTOTAL!=0`). Unblocks Smash T.V.'s frame-synced main loop → CPU takes DI, renders ~18 frames. Exposed the interrupt-RETI derail frontier. |
 | **VRAM fix** | wrapper `rtl/yunit/yunit_mem.sv:244-252` | Single-pixel (8-bit) VRAM write corrupted the neighbour pixel → garbled text. Now writes exactly ONE `vram[]` index selected by `boff[3]`. Solid fills hid it; text exposed it. |
 | **gfx window** | wrapper `rtl/yunit/yunit_mem.sv` (`R_GFX` in `read_word`) | CPU reads of the gfx ROM window `@0x02000000` returned 0; now serve MAME `gfxrom_r` packing from a real unpacked gfx array (`GFX_HEX`, `sim/make_gfx_hex.py`). |
 | **DMA 32-bit reg write** | wrapper `rtl/yunit/yunit_memsys.sv` (DMA FSM) | A >16-bit field write to a DMA reg now writes reg N (low) AND reg N+1 (high). Old 16-bit-only FSM dropped HEIGHT (WIDTH+HEIGHT set via one 32-bit `MOVE`) → blit no-op. |
 
 The **VRAM single-pixel fix is a WRAPPER bug** in the Y-unit memory controller (`rtl/yunit/`), NOT a core bug — it carries no `Pxxxx` marker and is not part of the P-series (those live in `rtl/tms34010/`).
 
-Verify all core markers survive after any core pull: `grep -rn "P00\(0[1-9]\|1[01]\)" rtl/tms34010/rtl/` (P0001–P0011).
+Verify all core markers survive after any core pull: `grep -rn "P00\(0[1-9]\|1[0-2]\)" rtl/tms34010/rtl/` (P0001–P0012).
 
 ---
 
@@ -80,7 +86,8 @@ Verify all core markers survive after any core pull: `grep -rn "P00\(0[1-9]\|1[0
 - `main` = `39c7aaf` (birdybro base, unchanged).
 - Branch **`yunit-local-patches`** (currently checked out) holds the patches:
   - `815423b` P0001–P0003 · `0a1c90b` P0004+P0005 · `3a3ebe4` P0006 · `15029cd` P0007
-    · `1154319` P0008 · `fd41e32` P0009+P0010 · `5abae9d` **P0011 (MMTM/MMFM mask reversed)**.
+    · `1154319` P0008 · `fd41e32` P0009+P0010 · `5abae9d` **P0011 (MMTM/MMFM mask reversed)**
+    · `a29b93d` **P0012 (display-interrupt source wired)**.
 - Working tree clean (build dirs `work_*` are throwaway).
 
 **Wrapper** (`D:/deck/fpga/smash tv/Arcade-SmashTV_MiSTer`), branch `main`, 8 commits, oldest→newest:
