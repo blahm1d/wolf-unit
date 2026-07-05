@@ -74,6 +74,22 @@ post-START frame) and diff vs MAME arena screenshot. ALPHA = docs, merge anytime
 
 ---
 
+## SOUND — ⚠️ CORRECTION 2026-07-05: the "timer heartbeat dies" ROOT CAUSE BELOW IS WRONG
+
+**Disproven by measurement + MAME-diff (see memory `project_smashtv_yunit` top entry).** The
+"YM heartbeat dies before 1.9s" is **NORMAL boot behavior**, not a jt51/timer bug: at cyc ~14.9M
+the sound board's boot DELAY loop (`0x8112 LDX #$5FFF`, ints ON, FIRQs re-arm the YM) ends and
+the **power-on SELF-TEST** begins — RAM test `0x8131` + **6× ROM checksum** (routine copied to
+RAM 0x0000, `JMP >$0000`; sum loop @ROM 0x81F5), all with **interrupts MASKED for ~2s**. MAME's
+YM re-arms ALSO climb to 7613 by frame 70 (1.4s) then go FLAT through 3.5s — IDENTICAL. jt51
+timer, 6809 stack (no leak), and YM busy (max spin=1) are all GOLDEN-FINE. tb_snd_tick's 26.4M
+window merely ended DURING the self-test. **Do NOT "fix the jt51 timer" — nothing is broken.**
+The real e2e-coin issue is a boot-timing collision (coin@2s lands mid-self-test) + an unresolved
+post-self-test operational state (needs the full e2e with the main CPU present, coin sent AFTER
+the self-test, longer capture). New probe: `sim/tb_snd_wedge.sv`. Golden refs: scratchpad
+`sound_golden.md`. The reset-split in williams_cvsd_board.vhd (committed `59a57ae`) is still
+MAME-correct and should stay. The stale (incorrect) analysis follows:
+
 ## SOUND — root cause pinned, fix NOT yet made
 
 - **Standalone coin sound WORKS** (committed). **E2E (game-driven) is SILENT.**
