@@ -31,30 +31,39 @@ but never wired them; **P0012** instantiates the video block in `tms34010_io_reg
 sets `INTPEND.DI` on the pulse. Now the CPU takes the DI, the handler sets the flag, and
 the main loop advances + calls the per-frame render `ffeaefc0`.
 
-**Open frontier — first real exercise of the interrupt/RETI path DERAILS.** After ~40
-interrupts / ~18 rendered frames the boot derails: the **full-context interrupt handler
-epilogue** at `ffe0ef80` (`MMFM SP,A0-A14`; `MMFM SP,B0-B5`; `RETI` @`ffe0efc0`) **RETIs
-to `0x00020010`** (VRAM garbage) @cyc≈3.75M. Measured (`sim/tb_yunit_intstate.sv`): SP
-does **not** drift at the main-loop top (`010fffd0` throughout) — so it is NOT a steady
-stack leak; it is a **bad interrupt return** (RETI pops a wrong PC). This is the very
-first time a real game drives the core's `CORE_INT_PUSH_PC/ST` → `RETI` path (birdybro's
-first shakedown of interrupts). NEXT (MAME-diff method): (1) at the failing `RETI`
-(`ffe0efc0`) dump SP + the two stack words RETI pops as ST/PC (add a read tap on
-`yunit_mem`'s mainram), and compare against MAME at the same handler exit — is the
-*pushed* return PC wrong, or is the RETI SP arithmetic / pop offset wrong after the
-21-register MMFM restore? (2) check push order (TMS34010 pushes PC then ST) + RETI pop
-order/`SP+=64` against the UG; (3) check whether a **nested** DI (fires while a
-longer handler runs with IE re-enabled) is what corrupts — the two enabled sources are
-DINT + INT2. Tooling: `sim/tb_yunit_intstate.sv` (event counts, SP-drift, PC/instr ring,
-derail catch); `tb_yunit_derail.sv`. Note: with P0012, `tb_yunit_derail` now runs *past*
-the P0011 point and hits THIS derail (~3.75M) — expected, it's doing more (interrupt-
-driven). `sim/make_ffwd_hex.py` = fast-forward. Everything below is for a fresh pickup.
+**Frontier update 3 (2026-07-05, P0013): the interrupt/RETI derail is FIXED — the boot now
+runs the interrupt-driven main loop with NO derail through 6M cycles, rendering frames
+frame-paced.** The derail was a **fetch/interrupt handshake race**, exposed once P0012 made
+the display interrupt asynchronous: `CORE_FETCH` asserts `mem_req` for a fetch, then (a
+cycle later) the DI pends, `int_take` rises, and the core ABORTS the fetch to jump to
+`CORE_INT_PUSH_PC`. But the memsys is still finishing the aborted read; its `mem_ack` lands
+while the core drives the return-PC WRITE, so the core mistakes the read-ack for its
+write-ack → **the PC push is never committed** (measured: `ram[FFF9]` stays 0 after the
+push; the next word, the ST push, commits fine). `RETI` then returns to `0x00000000`.
+**Fix P0013** (`tms34010_core.sv`): `fetch_inflight_q` — once a fetch is latched, ignore
+`int_take` until `mem_ack`; the interrupt is taken at the next fetch boundary (HW-correct).
+Verified: NO derail through 6M cyc, **frame-advances (114) now track render-calls (114)
+1:1** (was 6084 vs 18), ~one DI per frame. *(False start recorded in PATCHES.md P0013: the
+derail first looked like a wrong DI vector — it isn't; MAME `check_interrupt` confirms
+DI=0xFFFFFEA0 etc. were correct. Reverted.)*
+
+**Open frontier — the boot is RUNNING THE GAME (interrupt-driven main loop + per-frame
+render); verify the rendered frames + wire real video-out.** The main loop now: DI fires
+each frame → sets flag `@0x1086760` → loop advances → calls the per-frame render `ffeaefc0`
+→ clears flag → waits. ~114 frames over the 6M-cyc window, clean, PC stays in ROM. NEXT:
+(1) dump VRAM+palette at a stable frame and render (`tb_yunit_frame` → `render_frame.py`);
+diff vs a MAME `-seconds_to_run` screenshot — the game should be drawing attract. (2) Wire
+`yunit_video` into the system path for real streaming RGB (§5.4 below) instead of offline
+dumps; apply the palette `&0x0FFF` fold (§5.3). (3) Then Phase 4 (inputs/CMOS → coins up),
+Phase 5 (CVSD sound), Phase 6 (emu/SDRAM/MRA), Phase 7 (DE10 HW). Tooling:
+`sim/tb_yunit_intstate.sv` (interrupt/frame counters + derail catch), `tb_yunit_frame.sv`,
+`sim/make_ffwd_hex.py`. Everything below is for a fresh pickup.
 
 ---
 
 ## 1. What was fixed
 
-**Nine** real **birdybro-core** bugs (P0003–P0011, found by the MAME-diff method, §3) + **P0012** (display-interrupt *integration*, not a bug) + three **wrapper** fixes (VRAM single-pixel, gfx window, DMA 32-bit reg write). All core patches are documented in `rtl/tms34010/PATCHES.md` and committed on core branch **`yunit-local-patches`** (core `main` stays at birdybro base `39c7aaf`).
+**Nine** real **birdybro-core** bugs (P0003–P0011+P0013, found by the MAME-diff method, §3) + **P0012** (display-interrupt *integration*) + three **wrapper** fixes (VRAM single-pixel, gfx window, DMA 32-bit reg write). All core patches are documented in `rtl/tms34010/PATCHES.md` and committed on core branch **`yunit-local-patches`** (core `main` stays at birdybro base `39c7aaf`).
 
 | ID | Where | Bug (one line) |
 |---|---|---|
@@ -69,7 +78,8 @@ driven). `sim/make_ffwd_hex.py` = fast-forward. Everything below is for a fresh 
 | **P0009** | core `tms34010_core.sv` (CORE_PBLT write-ack) | **PIXBLT leaves SADDR short by (pitch−width)** — final-row advance was gated `!pblt_done`; now advances to next row start (fixed B0). |
 | **P0010** | core `tms34010_core.sv` (`rf_wr_data`, `INSTR_PIXBLT_LL`) | **PIXBLT XY-dest writes DADDR back linear, not XY** — now writes `{ystart+DY, xstart}` (fixed B2). |
 | **P0011** | core `tms34010_core.sv` (mm iterator ~1003-1030, read port ~1180); `decode.sv` | **MMTM register-list mask is REVERSED vs MMFM** (MMTM bit N = R(15−N); MMFM bit N = R(N)). birdybro mapped both identically → MMTM pushed the mirror-image regs → MMFM popped a code addr into A0 → the boot derail. Unified iterator to highest-bit-first + `mm_reg_idx=15−iter` for MMTM. |
-| **P0012** | core `tms34010_io_regs.sv` (video instance + INTPEND set) | **Display-interrupt source wired** (integration, was upstream Task 0097). Instantiated `tms34010_video`; set `INTPEND.DI` on `dpyint_pulse` (gated on `VTOTAL!=0`). Unblocks Smash T.V.'s frame-synced main loop → CPU takes DI, renders ~18 frames. Exposed the interrupt-RETI derail frontier. |
+| **P0012** | core `tms34010_io_regs.sv` (video instance + INTPEND set) | **Display-interrupt source wired** (integration, was upstream Task 0097). Instantiated `tms34010_video`; set `INTPEND.DI` on `dpyint_pulse` (gated on `VTOTAL!=0`). Unblocks Smash T.V.'s frame-synced main loop → CPU takes DI, renders frames. Exposed the interrupt-RETI derail (→ P0013). |
+| **P0013** | core `tms34010_core.sv` (`fetch_inflight_q`, CORE_FETCH gate) | **Interrupt taken mid-fetch aborted the fetch** → the aborted read's ack was misattributed to the interrupt's PC push → PC push dropped → RETI to 0 → derail. Fix: don't honour `int_take` while a fetch is in flight; take the interrupt at the next boundary. Now main loop runs interrupt-driven, no derail through 6M cyc (advances==renders). |
 | **VRAM fix** | wrapper `rtl/yunit/yunit_mem.sv:244-252` | Single-pixel (8-bit) VRAM write corrupted the neighbour pixel → garbled text. Now writes exactly ONE `vram[]` index selected by `boff[3]`. Solid fills hid it; text exposed it. |
 | **gfx window** | wrapper `rtl/yunit/yunit_mem.sv` (`R_GFX` in `read_word`) | CPU reads of the gfx ROM window `@0x02000000` returned 0; now serve MAME `gfxrom_r` packing from a real unpacked gfx array (`GFX_HEX`, `sim/make_gfx_hex.py`). |
 | **DMA 32-bit reg write** | wrapper `rtl/yunit/yunit_memsys.sv` (DMA FSM) | A >16-bit field write to a DMA reg now writes reg N (low) AND reg N+1 (high). Old 16-bit-only FSM dropped HEIGHT (WIDTH+HEIGHT set via one 32-bit `MOVE`) → blit no-op. |
@@ -87,7 +97,7 @@ Verify all core markers survive after any core pull: `grep -rn "P00\(0[1-9]\|1[0
 - Branch **`yunit-local-patches`** (currently checked out) holds the patches:
   - `815423b` P0001–P0003 · `0a1c90b` P0004+P0005 · `3a3ebe4` P0006 · `15029cd` P0007
     · `1154319` P0008 · `fd41e32` P0009+P0010 · `5abae9d` **P0011 (MMTM/MMFM mask reversed)**
-    · `a29b93d` **P0012 (display-interrupt source wired)**.
+    · `a29b93d` **P0012 (display-interrupt source wired)** · `25fa34b` **P0013 (fetch/interrupt handshake)**.
 - Working tree clean (build dirs `work_*` are throwaway).
 
 **Wrapper** (`D:/deck/fpga/smash tv/Arcade-SmashTV_MiSTer`), branch `main`, 8 commits, oldest→newest:
