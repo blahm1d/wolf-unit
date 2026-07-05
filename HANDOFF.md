@@ -23,16 +23,24 @@ and committed on the core branch `yunit-local-patches`:
 - **P0004** — `JRP` condition code `0001` is P (`~N&~Z`), was mislabeled `CC_LO`/`st_c`.
 - **P0005** — `SRL/SRA` **K-form** encodes count as `32-K` (2's-comp); core passed raw `k5`.
 - **P0006** — `PIXBLT` with `ΔX=0`/`ΔY=0` must no-op; core underflowed → 65536-row hang (blank tiles).
+- **P0007** — `MOVK`/`ADDK`/`SUBK` constant field 0 encodes **32** (was treated as 0). `SUBK 20h`
+  (subtract 32) in the char→glyph lookup subtracted 0 → wrong glyph index → garbled text.
+  **After P0007 the attract text renders correctly** (legible U-number ROM labels, glyph SADDR
+  matches MAME's `fff55ab8`).
 
-**Method that found each:** run the fast-forwarded boot in Questa → hit a hang → disasm the
-loop (unidasm) → trace the same code in MAME with `tracelog` register annotations → diff
-our sim's regs against MAME's golden values → the divergent instruction is the bug. Repeat.
+**Method that found each:** run the fast-forwarded boot in Questa → hit a hang/wrong output →
+disasm the loop (unidasm) → trace the same code in MAME with `tracelog` register annotations →
+diff our sim's regs against MAME's golden values → the divergent instruction is the bug. Repeat.
 
-**Open follow-ups before a clean Phase-3 gate:**
-1. **Text glyphs differ** from MAME (layout/boxes/colors match). Likely the fast-forward
-   skipped the POST that populates the ROM-check screen's labels, or a residual char-source
-   detail — compare against a MAME frame taken at the *same* game state (run our sim without
-   fast-forward, or fast-forward MAME too).
+**Open follow-ups:**
+1. **`CUSTOM CHIP U33 BAD` next gate.** With text fixed, our rendered self-test screen reads
+   `CUSTOM CHIP U33 BAD` where MAME (real POST) shows `CHECKING ROMS`. U33 = the Williams custom
+   DMA/video chip; the game's self-test exercises it and our blitter/DMA emulation doesn't pass
+   (or the fast-forward's faked POST leaves inconsistent state). The game then (`fff48ee0`) checks
+   SP and, if OK, `JA FFE0F8A0h` → **proceeds to the main code** (`fff48fd0` reads inputs
+   `@0x01C00000`). NEXT: diagnose the custom-chip check vs MAME (MAME-diff method) — likely a
+   blitter-output detail or a fast-forward artifact — then run past the delay loops (they're
+   `MOVI big,B6; DSJS B6` — patchable like the POST fast-forward) to reach attract/gameplay.
 2. **Palette fold:** MAME addresses palette pens as `(write_offset & 0x0FFF)` (4096 pens);
    `yunit_mem` stores the palette **unfolded** (0x2000 words), so the game's writes to
    `0x01810000+` (offset `0x1000`) don't alias to pens 0+. `render_frame.py` folds in
