@@ -47,23 +47,39 @@ Verified: NO derail through 6M cyc, **frame-advances (114) now track render-call
 derail first looked like a wrong DI vector — it isn't; MAME `check_interrupt` confirms
 DI=0xFFFFFEA0 etc. were correct. Reverted.)*
 
-**Open frontier — the boot is RUNNING THE GAME (interrupt-driven main loop + per-frame
-render); verify the rendered frames + wire real video-out.** The main loop now: DI fires
-each frame → sets flag `@0x1086760` → loop advances → calls the per-frame render `ffeaefc0`
-→ clears flag → waits. ~114 frames over the 6M-cyc window, clean, PC stays in ROM. NEXT:
-(1) dump VRAM+palette at a stable frame and render (`tb_yunit_frame` → `render_frame.py`);
-diff vs a MAME `-seconds_to_run` screenshot — the game should be drawing attract. (2) Wire
-`yunit_video` into the system path for real streaming RGB (§5.4 below) instead of offline
-dumps; apply the palette `&0x0FFF` fold (§5.3). (3) Then Phase 4 (inputs/CMOS → coins up),
-Phase 5 (CVSD sound), Phase 6 (emu/SDRAM/MRA), Phase 7 (DE10 HW). Tooling:
-`sim/tb_yunit_intstate.sv` (interrupt/frame counters + derail catch), `tb_yunit_frame.sv`,
-`sim/make_ffwd_hex.py`. Everything below is for a fresh pickup.
+**Frontier update 4 (2026-07-05, Phase 4): THE GAME COINS UP (P0014 + P0015).** Wiring
+real inputs put the game on its true attract path and surfaced the LAST two missing MOVE
+forms: **P0014** `MOVE @SAddr,@DAddr` (0x05C0; DI handler palette copy at `ffe0e480`) and
+**P0015** `MOVE *Rs(SOff),*Rd(DOff)` (0xB800; THE COIN HANDLER at `ffe60ff0`). Key
+discovery: the game reads coins as the upper half of ONE 32-bit read at `0x01C00000`
+spanning {IN1,IN0} — there is no absolute IN1 reference (inputs are table-driven via the
+descriptor table at `ffeed480`); the sole `0x01C00010` ref (`ffeafcb0`) is a service-menu
+button wait, NOT the coin routine (false lead, killed). Also: the `CMPI C8h` frame-flag
+check at `ffe0e9c0` is a **software watchdog** (`JANC FFE0F5C0` = self-reboot if the main
+loop stalls 200 frames), not a boot gate; and blank CMOS is fine (the game writes its own
+defaults, incl. the high-score table — the early ~107 CMOS writes). **Measured
+(tb_yunit_state, 30M cyc): coin at 24M → coin-sound latches (0xFD50/0xFF50 at
+`ffe61220/ffe612b0`) → NO illegal opcode → CMOS credit/audit records (Williams
+value+complement format: `@01400090<=1`, `@01401100<=1`, `@014010e0<=1` + 0xff/0xffff/0xfe
+complements) → game continues clean (post-coin execution shifts to `ffe07870` ≈ press-start
+wait).** Game-state map (`@10865A0`, writers found by MOVI back-scan): 0x30=boot/title
+(cold-init `ffe0d930`), 0x40=service menu, 0x10/0x18/0x50=attract/game states.
+
+**Open frontier — confirm game START, then Phase 5 (sound).** A coin+START1 run is in
+flight (`tb_yunit_state` now presses IN1 bit2 at 26M; gate = `@10865A0` leaves 0x30 for a
+game state 0x10/0x18). Then: (1) Phase 5 CVSD sound — the sound-latch writes are measured
+live (coin sound 0xFD50/0xFF50), so wiring `williams_cvsd_board` gives audible
+verification; (2) rendered-frame diff vs MAME + wire `yunit_video` for real RGB (§5.3/5.4);
+(3) Phase 6 emu/SDRAM/MRA (the big pre-silicon lift), Phase 7 DE10. Tooling:
+`sim/tb_yunit_state.sv` (game-state tracker + coin/START injection + credit watch),
+`tb_yunit_coin.sv`, `tb_yunit_inputs.sv`, `tb_yunit_intstate.sv`. Everything below is for
+a fresh pickup.
 
 ---
 
 ## 1. What was fixed
 
-**Nine** real **birdybro-core** bugs (P0003–P0011+P0013, found by the MAME-diff method, §3) + **P0012** (display-interrupt *integration*) + three **wrapper** fixes (VRAM single-pixel, gfx window, DMA 32-bit reg write). All core patches are documented in `rtl/tms34010/PATCHES.md` and committed on core branch **`yunit-local-patches`** (core `main` stays at birdybro base `39c7aaf`).
+**Eleven** real **birdybro-core** bugs (P0003–P0011, P0013–P0015, found by the MAME-diff method, §3) + **P0012** (display-interrupt *integration*) + three **wrapper** fixes (VRAM single-pixel, gfx window, DMA 32-bit reg write). All core patches are documented in `rtl/tms34010/PATCHES.md` and committed on core branch **`yunit-local-patches`** (core `main` stays at birdybro base `39c7aaf`).
 
 | ID | Where | Bug (one line) |
 |---|---|---|
@@ -80,6 +96,8 @@ Phase 5 (CVSD sound), Phase 6 (emu/SDRAM/MRA), Phase 7 (DE10 HW). Tooling:
 | **P0011** | core `tms34010_core.sv` (mm iterator ~1003-1030, read port ~1180); `decode.sv` | **MMTM register-list mask is REVERSED vs MMFM** (MMTM bit N = R(15−N); MMFM bit N = R(N)). birdybro mapped both identically → MMTM pushed the mirror-image regs → MMFM popped a code addr into A0 → the boot derail. Unified iterator to highest-bit-first + `mm_reg_idx=15−iter` for MMTM. |
 | **P0012** | core `tms34010_io_regs.sv` (video instance + INTPEND set) | **Display-interrupt source wired** (integration, was upstream Task 0097). Instantiated `tms34010_video`; set `INTPEND.DI` on `dpyint_pulse` (gated on `VTOTAL!=0`). Unblocks Smash T.V.'s frame-synced main loop → CPU takes DI, renders frames. Exposed the interrupt-RETI derail (→ P0013). |
 | **P0013** | core `tms34010_core.sv` (`fetch_inflight_q`, CORE_FETCH gate) | **Interrupt taken mid-fetch aborted the fetch** → the aborted read's ack was misattributed to the interrupt's PC push → PC push dropped → RETI to 0 → derail. Fix: don't honour `int_take` while a fetch is in flight; take the interrupt at the next boundary. Now main loop runs interrupt-driven, no derail through 6M cyc (advances==renders). |
+| **P0014** | core `pkg` + `decode.sv` + `core.sv` (IMM2 states) | **`MOVE @SAddr,@DAddr` (0x05C0) missing** — abs-to-abs mem-to-mem field move (5-word). Used by the DI handler's per-frame palette copy (`ffe0e480`); hit once real inputs put the game on its true attract path. New iclass + second 32-bit immediate fetch + 2-step read/write. |
+| **P0015** | core `pkg` + `decode.sv` + `core.sv` (reuses IMM2) | **`MOVE *Rs(SOff),*Rd(DOff)` (0xB800) missing** — offset mem-to-mem field move (3-word). **Used by the COIN HANDLER** (`ffe60ff0`); the coin fired sound then derailed here. Post-fix: coin → sound → CMOS credit records → game continues. **COIN-UP GATE PASSED.** |
 | **VRAM fix** | wrapper `rtl/yunit/yunit_mem.sv:244-252` | Single-pixel (8-bit) VRAM write corrupted the neighbour pixel → garbled text. Now writes exactly ONE `vram[]` index selected by `boff[3]`. Solid fills hid it; text exposed it. |
 | **gfx window** | wrapper `rtl/yunit/yunit_mem.sv` (`R_GFX` in `read_word`) | CPU reads of the gfx ROM window `@0x02000000` returned 0; now serve MAME `gfxrom_r` packing from a real unpacked gfx array (`GFX_HEX`, `sim/make_gfx_hex.py`). |
 | **DMA 32-bit reg write** | wrapper `rtl/yunit/yunit_memsys.sv` (DMA FSM) | A >16-bit field write to a DMA reg now writes reg N (low) AND reg N+1 (high). Old 16-bit-only FSM dropped HEIGHT (WIDTH+HEIGHT set via one 32-bit `MOVE`) → blit no-op. |
@@ -97,7 +115,8 @@ Verify all core markers survive after any core pull: `grep -rn "P00\(0[1-9]\|1[0
 - Branch **`yunit-local-patches`** (currently checked out) holds the patches:
   - `815423b` P0001–P0003 · `0a1c90b` P0004+P0005 · `3a3ebe4` P0006 · `15029cd` P0007
     · `1154319` P0008 · `fd41e32` P0009+P0010 · `5abae9d` **P0011 (MMTM/MMFM mask reversed)**
-    · `a29b93d` **P0012 (display-interrupt source wired)** · `25fa34b` **P0013 (fetch/interrupt handshake)**.
+    · `a29b93d` **P0012 (display-interrupt source wired)** · `25fa34b` **P0013 (fetch/interrupt handshake)**
+    · `849a463` **P0014 (MOVE @,@)** · `840c4e3` **P0015 (MOVE *Rs(o),*Rd(o)) — COIN-UP**.
 - Working tree clean (build dirs `work_*` are throwaway).
 
 **Wrapper** (`D:/deck/fpga/smash tv/Arcade-SmashTV_MiSTer`), branch `main`, 8 commits, oldest→newest:
