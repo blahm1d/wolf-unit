@@ -34,7 +34,9 @@ module sdram_model #(
   integer      cnt;
   logic [AW-1:0] a_l; logic [15:0] d_l; logic [1:0] be_l; logic wr_l;
 
-  always_ff @(posedge clk) begin
+  // plain always (not always_ff): `mem` is also written by the `initial` preload above,
+  // which always_ff forbids (Questa vopt-7061). Same reason as yunit_mem's arrays.
+  always @(posedge clk) begin
     if (rst) begin
       busy <= 1'b0; ack <= 1'b0; reqd <= 1'b0; cnt <= 0;
     end else begin

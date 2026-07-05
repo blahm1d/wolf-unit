@@ -71,21 +71,27 @@ module vram_sdram #(
   wire [2:0] nwrite = we_l ? (szl<=6'd8 ? 3'd1 : szl<=6'd16 ? 3'd2 : 3'd4) : 3'd0;
   wire is8 = we_l & (szl<=6'd8);
 
-  // read/write address + validity by index (0..3)
+  // read/write address + validity by index (0..3). case (not chained ternary — the
+  // spaceless `i==2'd0?e0` form trips Questa's lexer, though iverilog tolerated it).
   function automatic logic [17:0] raddr(input [1:0] i);
-    raddr = is8 ? ea : (i==2'd0?e0 : i==2'd1?e1 : i==2'd2?e2 : e3);
+    if (is8) raddr = ea;
+    else case (i) 2'd0: raddr=e0; 2'd1: raddr=e1; 2'd2: raddr=e2; default: raddr=e3; endcase
   endfunction
   function automatic logic rvalid(input [1:0] i);
-    rvalid = is8 ? vea_v : ((i<2'd2) ? v01 : v23);
+    if (is8) rvalid = vea_v;
+    else rvalid = (i < 2'd2) ? v01 : v23;
   endfunction
   function automatic logic [17:0] waddr(input [1:0] i);
-    waddr = is8 ? ea : (i==2'd0?e0 : i==2'd1?e1 : i==2'd2?e2 : e3);
+    if (is8) waddr = ea;
+    else case (i) 2'd0: waddr=e0; 2'd1: waddr=e1; 2'd2: waddr=e2; default: waddr=e3; endcase
   endfunction
   function automatic logic [15:0] wdata(input [1:0] i);
-    wdata = is8 ? vnewea : (i==2'd0?vnew0 : i==2'd1?vnew1 : i==2'd2?vnew2 : vnew3);
+    if (is8) wdata = vnewea;
+    else case (i) 2'd0: wdata=vnew0; 2'd1: wdata=vnew1; 2'd2: wdata=vnew2; default: wdata=vnew3; endcase
   endfunction
   function automatic logic wvalid(input [1:0] i);
-    wvalid = is8 ? vea_v : ((i<2'd2) ? v01 : v23);
+    if (is8) wvalid = vea_v;
+    else wvalid = (i < 2'd2) ? v01 : v23;
   endfunction
 
   typedef enum logic [1:0] { S_IDLE, S_RD, S_WR, S_FIN } st_t;

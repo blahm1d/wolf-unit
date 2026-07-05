@@ -208,13 +208,6 @@ module yunit_mem
 `ifndef USE_SDRAM_VRAM
   assign erase_busy = er_run;            // (SDRAM path: vram_sdram_top drives erase_busy)
 `endif
-  // VRAM is a HW backend region (both USE_HW_VRAM BRAM and USE_SDRAM_VRAM): the M_ACK
-  // FSM diverts R_VRAM accesses to the selected engine instead of the functional path.
-`ifdef YM_VRAM_HW
-  wire is_hwvram = (region == R_VRAM);
-`else
-  wire is_hwvram = 1'b0;
-`endif
   (* ramstyle = "no_rw_check" *) logic [15:0] nvram [0:CMOS_WORDS-1]; // battery NVRAM
 `ifndef SYNTHESIS
   // sim-only preload; in synthesis the arrays init to 0 (BRAM) and ROMs load via
@@ -297,6 +290,15 @@ module yunit_mem
       default:                     region = R_NONE;
     endcase
   end
+
+  // VRAM is a HW backend region (USE_HW_VRAM BRAM or USE_SDRAM_VRAM): the M_ACK FSM diverts
+  // R_VRAM accesses to the selected engine. (Declared AFTER `region` — Questa requires
+  // declaration-before-use for the continuous-assign reference.)
+`ifdef YM_VRAM_HW
+  wire is_hwvram = (region == R_VRAM);
+`else
+  wire is_hwvram = 1'b0;
+`endif
 
   // Read one word from the selected region at global word index gw (backed
   // regions only; others / OOB return 0). Function form (continuous-assign

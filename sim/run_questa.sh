@@ -59,6 +59,8 @@ rm -rf work; "$VLIB" work >/dev/null
 SRC=( "$CORE/rtl/tms34010_pkg.sv" )
 while IFS= read -r f; do SRC+=( "$f" ); done < <(find "$CORE/rtl" -name '*.sv' ! -name 'tms34010_pkg.sv' | sort)
 SRC+=( "$ROOT/rtl/pkg/yunit_pkg.sv" "$ROOT/rtl/yunit/yunit_mem.sv" "$ROOT/rtl/yunit/yunit_dma.sv" "$ROOT/rtl/yunit/yunit_memsys.sv" )
+# Phase-6 SDRAM-VRAM modules (only instantiated under +define+USE_SDRAM_VRAM; harmless otherwise)
+SRC+=( "$ROOT/rtl/yunit/vram_sdram.sv" "$ROOT/rtl/yunit/vram_sdram_top.sv" "$ROOT/sim/sdram_model.sv" )
 SRC+=( "$ROOT/sim/$TB.sv" )
 
 echo "compiling ${#SRC[@]} files..."

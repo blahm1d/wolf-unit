@@ -49,6 +49,8 @@ module vram_sdram_top #(
   input  logic [15:0]  sd_dout,
   input  logic         sd_ack
 );
+  // per-requester ack routing (declared up-front — Questa requires declaration-before-use).
+  logic c_ack_i, f_ack_i, ae_ack_i;
   // ---- CPU field engine ----
   logic [SD_AW-1:0] c_addr; logic [15:0] c_din; logic [1:0] c_be; logic c_rd, c_wr, c_active;
   vram_sdram #(.VRAMW(VRAMW), .SD_AW(SD_AW), .VRAM_BASE(VRAM_BASE)) u_cpu (
@@ -85,7 +87,6 @@ module vram_sdram_top #(
   wire ae_skip = (er_row == 9'd510) || (er_row == 9'd511);
   wire ae_rd_req = (ae == AE_RD) & ~ae_skip;
   wire ae_wr_req = (ae == AE_WR);
-  logic ae_ack_i;
   assign erase_busy = er_run;
   always_ff @(posedge clk) begin
     if (rst) begin ae <= AE_IDLE; er_run <= 1'b0; end
@@ -138,7 +139,6 @@ module vram_sdram_top #(
   end
 
   // ---- route the granted requester to the shared SDRAM port; ack back to it only ----
-  logic c_ack_i, f_ack_i;
   always_comb begin
     sd_addr = '0; sd_din = 16'h0; sd_be = 2'b00; sd_rd = 1'b0; sd_wr = 1'b0;
     c_ack_i = 1'b0; f_ack_i = 1'b0; ae_ack_i = 1'b0; scan_ack = 1'b0;
