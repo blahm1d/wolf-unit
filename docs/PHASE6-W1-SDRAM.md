@@ -98,9 +98,19 @@ genuinely 4Mbit (MAME midyunit_v.cpp:47 `0x80000/2` uint16; 6-bit pen uses both 
 DEDICATED SDRAM not shared DDR3 (the vector cores proved RMW-over-DDR drops ~75% of
 pixels). RAM/PAL/CMOS STAY BRAM (fit; templates infer). No RAM right-size needed.
 
-**Target: the 128 MB SDRAM module (standard MiSTer).** The vendored darfpga sdram.sv is
-8-bit-write → replace with a 16-bit-word SDRAM controller (standard jotego/darfpga
-`sdram.v`: 16-bit `din/dout`, `addr` word, `req`/`ack` or `rd`/`we`+ready, ~CAS2, banks).
+**Target: the 128 MB SDRAM module (standard MiSTer; user confirmed standard setup).**
+
+**Controller: adapt srg320/Saturn_MiSTer `rtl/sdram1.sv` (studied — the reference for a
+demanding CPU+video-shared SDRAM).** It's a MULTI-CHANNEL, time-sliced 16-bit controller
+with arbitration BUILT INTO the state machine (a free-running `st_num` 16-cycle super-frame,
+2 banks, RASCAS=2, CAS=2/3, 128 MHz) — NOT the vendored darfpga 8-bit sdram.sv (too coarse).
+Its `ch2` port — `addr[21:1] / din[15:0] / wr[1:0] / rd / dout[15:0] / rdy` with a READY
+handshake (`rdy = ~(rd_pend|wr_pend)`; requester waits) — is the exact clean 16-bit word
+interface for my VRAM/CPU field access; the a/b banked-burst ports model row-burst scanout.
+srg320's core is open (GPL) → adapt with attribution (fits this anti-paywall core).
+KEY VALIDATION: srg320 keeps his SMALLER VDP1 framebuffer (352×256×16 = 1.44 Mbit) in BRAM
+because it fits; the big VDP VRAM goes to SDRAM. My 4 Mbit VRAM is over the BRAM line → SDRAM,
+exactly his big-memory→SDRAM / small→BRAM partition.
 
 **SDRAM contents:** gfx (1.5MB, RO) + program ROM (256KB, RO) + VRAM (512KB, R/W). ~2.25MB
 of the 128MB. Byte map: gfx@0, ROM@0x180000, VRAM@0x1C0000 (all word-addressable).
