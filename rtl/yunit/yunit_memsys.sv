@@ -20,6 +20,28 @@
 
 `default_nettype none
 
+// Mirror yunit_mem's synthesis auto-defines so the guarded ports/wiring here match
+// (macros defined in yunit_mem.sv also persist in a single compile, but be explicit).
+`ifdef SYNTHESIS
+  `ifndef USE_EXT_GFX
+    `define USE_EXT_GFX
+  `endif
+  `ifndef USE_EXT_ROM
+    `define USE_EXT_ROM
+  `endif
+  `ifndef USE_SDRAM_VRAM
+    `define USE_SDRAM_VRAM
+  `endif
+`endif
+`ifdef USE_EXT_GFX
+  `define YM_EXT_RD
+`endif
+`ifdef USE_EXT_ROM
+  `ifndef YM_EXT_RD
+    `define YM_EXT_RD
+  `endif
+`endif
+
 module yunit_memsys
   import yunit_pkg::*;
 #(
@@ -69,6 +91,27 @@ module yunit_memsys
 
   // Observability
   output logic        blit_busy
+`ifdef YM_EXT_RD
+  // CPU read-only external port (gfx/ROM in SDRAM) — exposed to the top controller.
+  , output logic        cpu_gfx_rd
+  , output logic [23:0] cpu_gfx_raddr
+  , input  logic [7:0]  cpu_gfx_rdata
+  , input  logic        cpu_gfx_rack
+`endif
+`ifdef USE_SDRAM_VRAM
+  // VRAM SDRAM channel + video scanout read port — exposed to the top controller/video.
+  , input  logic        scan_req
+  , input  logic [17:0] scan_addr
+  , output logic [15:0] scan_data
+  , output logic        scan_ack
+  , output logic [24:0] vsd_addr
+  , output logic [15:0] vsd_din
+  , output logic [1:0]  vsd_be
+  , output logic        vsd_rd
+  , output logic        vsd_wr
+  , input  logic [15:0] vsd_dout
+  , input  logic        vsd_ack
+`endif
 );
 
   // ---- DMA-region detect (0x01A00000 and its 0x080000 mirror) -----------
@@ -89,6 +132,14 @@ module yunit_memsys
   logic [15:0] dma_fb_wdata;
   logic [15:0] dma_palette;
 
+  // blitter fb write completion: SDRAM path drives it from yunit_mem; BRAM path = 1-cycle.
+`ifdef USE_SDRAM_VRAM
+  logic mem_fb_ack;
+  wire  dma_fb_ack = mem_fb_ack;
+`else
+  wire  dma_fb_ack = 1'b1;
+`endif
+
   yunit_mem #(.ROM_HEX(ROM_HEX)) u_mem (
     .clk(clk), .rst(rst),
     .mem_req(mem_req_m), .mem_we(mem_we), .mem_addr(mem_addr),
@@ -100,6 +151,16 @@ module yunit_memsys
     .snd_select(snd_select), .snd_trig(snd_trig), .snd_reset(snd_reset),
     .erase_start(erase_start), .erase_row0(erase_row0),
     .erase_lines(erase_lines), .erase_busy(erase_busy)
+`ifdef YM_EXT_RD
+    , .gfx_rd(cpu_gfx_rd), .gfx_raddr(cpu_gfx_raddr),
+      .gfx_rdata(cpu_gfx_rdata), .gfx_rack(cpu_gfx_rack)
+`endif
+`ifdef USE_SDRAM_VRAM
+    , .fb_ack(mem_fb_ack)
+    , .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack)
+    , .vsd_addr(vsd_addr), .vsd_din(vsd_din), .vsd_be(vsd_be), .vsd_rd(vsd_rd), .vsd_wr(vsd_wr)
+    , .vsd_dout(vsd_dout), .vsd_ack(vsd_ack)
+`endif
   );
 
   yunit_dma u_dma (
@@ -108,7 +169,7 @@ module yunit_memsys
     .reg_wdata(dma_reg_wdata), .reg_rdata(dma_reg_rdata),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
     .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
-    .fb_ack(1'b1),   // BRAM VRAM write is 1-cycle -> no blitter wait (SDRAM path drives real ack)
+    .fb_ack(dma_fb_ack),   // SDRAM: yunit_mem.fb_ack (blitter self-paces); BRAM: 1'b1
     .busy(blit_busy), .blit_irq(int1), .dma_palette(dma_palette)   // P0016: -> LINT1
   );
 
