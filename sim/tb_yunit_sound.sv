@@ -6,7 +6,7 @@
 // build/snd_e2e.csv. Gate: non-silent audio correlated with the coin.
 `timescale 1ns/1ps
 module tb_yunit_sound;
-  int MAX_CYCLES = 29000000;
+  int MAX_CYCLES = 58000000;
   logic clk=0, rst=1; always #41.666 clk=~clk;   // "12 MHz"
   logic mem_req, mem_we; logic [31:0] mem_addr;
   logic [5:0] mem_size; logic [31:0] mem_wdata, mem_rdata; logic mem_ack;
@@ -47,6 +47,17 @@ module tb_yunit_sound;
 
   int cyc=0; logic coined=0;
   always @(posedge clk) if(!rst) cyc<=cyc+1;
+  // sound-board 6809 timeline: pc + a re-arm counter (YM 0x14=0x15 write) to see
+  // boot delay loop -> self-test (ints masked) -> operational ($82DD) transitions.
+  wire [15:0] snd_pc = u_board.main_cpu.pc;
+  int snd_rearm=0; logic [15:0] ym_a_p=16'h0;
+  always @(posedge clk) if(!rst) begin
+    // count writes to YM data port 0x2001 (proxy for re-arm/heartbeat activity)
+    if (snd_dbg[15:0]==16'h2001 && ym_a_p!=16'h2001) snd_rearm<=snd_rearm+1;
+    ym_a_p<=snd_dbg[15:0];
+    if (cyc%2000000==1999999)
+      $display("[SNDPC cyc=%0d] snd_pc=%04x rearm=%0d", cyc, snd_pc, snd_rearm);
+  end
   // 6809 diagnostics: trace the first fetches after the FINAL reset release,
   // and a region histogram after the coin (is the 6809 alive? does it touch
   // the PIA/CVSD/page after the command?).
@@ -73,7 +84,7 @@ module tb_yunit_sound;
       endcase
     end
     a_p<=snd_dbg[15:0];
-    if (cyc>23900000) begin
+    if (cyc>43900000) begin
       hwin<=hwin+1;
       if (hwin==120000) begin
         hwin<=0;
@@ -90,8 +101,8 @@ module tb_yunit_sound;
     if (snd_select!==sel_p || snd_trig!==trig_p)
       $display("[LATCH cyc=%0d] select=%02x trig=%0b", cyc, snd_select, snd_trig);
     snd_reset_p<=snd_reset; sel_p<=snd_select; trig_p<=snd_trig;
-    if (cyc==24000000) begin in1[0]<=1'b0; coined<=1; $display("[cyc=%0d] >>> COIN", cyc); end
-    if (cyc==24300000) in1[0]<=1'b1;
+    if (cyc==50000000) begin in1[0]<=1'b0; coined<=1; $display("[cyc=%0d] >>> COIN", cyc); end
+    if (cyc==50300000) in1[0]<=1'b1;
     if (cyc%3000000==2999999) $display("[SAMPLE cyc=%0d] pc=%08x", cyc, pc_w);
   end
   // audio capture 22M..29M at 50 kHz (every 240 clk)
