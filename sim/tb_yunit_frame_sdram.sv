@@ -4,6 +4,9 @@
 // byte-identical to build/vram_dump.hex (the functional baseline) at the same frame.
 // Compile with +define+USE_SDRAM_VRAM. Real TMS34010 core -> needs Questa.
 `timescale 1ns/1ps
+`ifndef VRAM_LAT
+ `define VRAM_LAT 4
+`endif
 module tb_yunit_frame_sdram;
   import tms34010_pkg::*;
   int MAX_CYCLES = 22000000;                 // SDRAM VRAM is multi-cycle -> more cycles/frame
@@ -24,7 +27,7 @@ module tb_yunit_frame_sdram;
 
   // VRAM SDRAM channel (word-addressed, LATENCY set to a realistic multi-cycle value)
   logic [24:0] vsd_addr; logic [15:0] vsd_din, vsd_dout; logic [1:0] vsd_be; logic vsd_rd, vsd_wr, vsd_ack;
-  sdram_model #(.AW(18), .LATENCY(4)) u_vram (
+  sdram_model #(.AW(18), .LATENCY(`VRAM_LAT)) u_vram (
     .clk(clk), .rst(rst), .addr(vsd_addr[17:0]), .din(vsd_din), .be(vsd_be),
     .rd(vsd_rd), .wr(vsd_wr), .dout(vsd_dout), .ack(vsd_ack));
 
@@ -39,16 +42,27 @@ module tb_yunit_frame_sdram;
     .vsd_addr(vsd_addr), .vsd_din(vsd_din), .vsd_be(vsd_be), .vsd_rd(vsd_rd), .vsd_wr(vsd_wr),
     .vsd_dout(vsd_dout), .vsd_ack(vsd_ack));
 
-  int cyc=0;
+  // Dump at the FRAMEN-th frame boundary (counted from reset) — frame COUNT is memory-speed
+  // independent, so this matches the default baseline's Nth frame exactly (unlike a cycle-
+  // based BASE, which lands on different frames when SDRAM slows the CPU).
+  // Drawing is an ASYNC blit queue pumped by the INT1 ISR (DMA-done chains the next blit),
+  // so pc==0xFFE0A480 is where blits are QUEUED, not drained -- VRAM keeps filling after.
+  // Sample when the queue is DRAINED: reach frame FRAMEN, then wait for the blitter to be
+  // idle DRAIN_WIN cycles. Frame count + drained = a complete, timing-invariant frame that
+  // must byte-match the baseline (frame count is memory-speed independent).
+  int cyc=0, fcnt=0, idlecnt=0, FRAMEN=25, DRAIN_WIN=6000;
+  initial begin void'($value$plusargs("FRAMEN=%d", FRAMEN)); void'($value$plusargs("DRAIN_WIN=%d", DRAIN_WIN)); end
   logic dumped=0; core_state_t sp;
   always @(posedge clk) if(!rst) begin
     sp<=state_w;
-    if (!dumped && cyc>BASE && pc_w==32'hFFE0A480 && state_w==CORE_FETCH && sp!=CORE_FETCH) begin
+    if (pc_w==32'hFFE0A480 && state_w==CORE_FETCH && sp!=CORE_FETCH) fcnt<=fcnt+1;
+    idlecnt <= blit_busy ? 0 : (idlecnt + 1);
+    if (!dumped && fcnt>=FRAMEN && idlecnt>=DRAIN_WIN) begin
       dumped<=1;
       $writememh("build/vram_dump_sdram.hex", u_vram.mem);
       $writememh("build/pal_dump_sdram.hex",  u_sys.u_mem.pal);
       begin int nz; nz=0; for (int i=0;i<32'h40000;i++) if (u_vram.mem[i]!==16'h0) nz++;
-        $display("SDRAM FRAME DUMP: cyc=%0d pc=%08x VRAM_nonzero=%0d -> build/vram_dump_sdram.hex", cyc, pc_w, nz); end
+        $display("SDRAM FRAME DUMP: frame=%0d cyc=%0d drained VRAM_nonzero=%0d -> vram_dump_sdram.hex", fcnt, cyc, nz); end
       $finish;
     end
   end
