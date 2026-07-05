@@ -15,6 +15,6 @@ module smashtv_snd_rom #(
     for (int i = 0; i < 65536; i++) mem[i] = 8'h00;
     $readmemh(HEX, mem);
   end
-  always @(posedge clk) data <= mem[addr];
+  always @(*) data = mem[addr];
 endmodule
 `default_nettype wire
