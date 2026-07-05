@@ -24,17 +24,22 @@ and committed on the core branch `yunit-local-patches`:
 - **P0005** — `SRL/SRA` **K-form** encodes count as `32-K` (2's-comp); core passed raw `k5`.
 - **P0006** — `PIXBLT` with `ΔX=0`/`ΔY=0` must no-op; core underflowed → 65536-row hang (blank tiles).
 - **P0007** — `MOVK`/`ADDK`/`SUBK` constant field 0 encodes **32** (was treated as 0). `SUBK 20h`
-  (subtract 32) in the char→glyph lookup subtracted 0 → wrong glyph index → garbled text.
-  **After P0007 the attract text renders correctly** (legible U-number ROM labels, glyph SADDR
-  matches MAME's `fff55ab8`).
+  (subtract 32) in the char→glyph lookup subtracted 0 → wrong glyph index. Fixed the glyph
+  *lookup* (SADDR matches MAME's `fff55ab8`).
+- **yunit_mem VRAM write fix (wrapper, not core)** — the R_VRAM write always wrote a full 2-pixel
+  34010 word, ignoring the field bit-offset/size. The PIXBLT binary color-expand writes ONE 8-bit
+  pixel per mem op (psize=8), so it corrupted the neighbouring pixel (rendered ≈ `src[N] | src[N+1]`).
+  Solid fills (boxes) hid it; text was garbled. Fixed: `sz<=8` writes only the addressed pixel.
+  **After P0007 + this fix the attract text renders CRISPLY and matches MAME's font/layout exactly.**
 
 **Method that found each:** run the fast-forwarded boot in Questa → hit a hang/wrong output →
 disasm the loop (unidasm) → trace the same code in MAME with `tracelog` register annotations →
 diff our sim's regs against MAME's golden values → the divergent instruction is the bug. Repeat.
 
 **Open follow-ups:**
-1. **`CUSTOM CHIP U33 BAD` next gate.** With text fixed, our rendered self-test screen reads
-   `CUSTOM CHIP U33 BAD` where MAME (real POST) shows `CHECKING ROMS`. U33 = the Williams custom
+1. **`CUSTOM CHIP U99 BAD` next gate** — TEXT IS NOW CORRECT (P0007 + the yunit_mem VRAM fix);
+   this is the LAST delta from MAME and it's game-state, not rendering. Our self-test reads
+   `CUSTOM CHIP U99 BAD` where MAME (real POST) shows `CHECKING ROMS`. U99/U33 = the Williams custom
    DMA/video chip; the game's self-test exercises it and our blitter/DMA emulation doesn't pass
    (or the fast-forward's faked POST leaves inconsistent state). The game then (`fff48ee0`) checks
    SP and, if OK, `JA FFE0F8A0h` → **proceeds to the main code** (`fff48fd0` reads inputs
