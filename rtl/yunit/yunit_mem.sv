@@ -40,8 +40,8 @@
   `ifndef USE_HW_RAM
     `define USE_HW_RAM
   `endif
-  `ifndef USE_HW_VRAM
-    `define USE_HW_VRAM
+  `ifndef USE_SDRAM_VRAM
+    `define USE_SDRAM_VRAM
   `endif
 `endif
 `ifdef USE_EXT_GFX
@@ -50,6 +50,19 @@
 `ifdef USE_EXT_ROM
   `ifndef YM_EXT_RD
     `define YM_EXT_RD
+  `endif
+`endif
+// VRAM has two synthesizable backends: USE_HW_VRAM (2-port BRAM — the sim-testable
+// intermediate) and USE_SDRAM_VRAM (vram_sdram_top — the real DE10 path; SYNTHESIS picks
+// this since 4Mbit VRAM won't fit BRAM). YM_VRAM_HW = either -> the functional VRAM
+// accessors (read_word R_VRAM, the R_VRAM write case, blitter fb_we, autoerase) are
+// guarded out and handled by the selected backend.
+`ifdef USE_HW_VRAM
+  `define YM_VRAM_HW
+`endif
+`ifdef USE_SDRAM_VRAM
+  `ifndef YM_VRAM_HW
+    `define YM_VRAM_HW
   `endif
 `endif
 
@@ -133,6 +146,22 @@ module yunit_mem
   , input  logic [7:0]  gfx_rdata   // read byte
   , input  logic        gfx_rack    // data-valid strobe
 `endif
+`ifdef USE_SDRAM_VRAM
+  // Phase 6 W1f: VRAM lives in SDRAM (4Mbit won't fit BRAM). vram_sdram_top multiplexes
+  // CPU field RMW + blitter fb writes + autoerase + scanout onto ONE 16-bit SDRAM channel.
+  , output logic        fb_ack      // blitter write accepted (self-paces the blitter)
+  , input  logic        scan_req    // video scanout read request (held until scan_ack)
+  , input  logic [17:0] scan_addr   // VRAM entry to read
+  , output logic [15:0] scan_data   // scanout read data (valid at scan_ack)
+  , output logic        scan_ack
+  , output logic [24:0] vsd_addr    // VRAM SDRAM word address (channel out)
+  , output logic [15:0] vsd_din
+  , output logic [1:0]  vsd_be
+  , output logic        vsd_rd
+  , output logic        vsd_wr
+  , input  logic [15:0] vsd_dout
+  , input  logic        vsd_ack
+`endif
 );
 
   // ---- Region encoding --------------------------------------------------
@@ -158,7 +187,9 @@ module yunit_mem
   // engine never reads+writes the same entry in one cycle). Required for Quartus
   // 17.0 to infer these as block RAM instead of register-exploding.
   (* ramstyle = "no_rw_check" *) logic [15:0] ram  [0:RAM_WORDS-1];
+`ifndef USE_SDRAM_VRAM
   (* ramstyle = "no_rw_check" *) logic [15:0] vram [0:VRAM_WORDS-1]; // 512x512 {palette_hi, pixel_lo}
+`endif
   (* ramstyle = "no_rw_check" *) logic [15:0] pal  [0:PAL_WORDS-1];  // palette RAM (xRGB1555)
 `ifndef USE_EXT_GFX
   logic  [7:0] gfx  [0:GFX_PIXELS-1];    // unpacked gfx ROM (1 byte/pixel, 6bpp); CPU window @0x02000000
@@ -174,7 +205,16 @@ module yunit_mem
   logic  [8:0] er_row;                   // current target row (mod 512)
   logic  [8:0] er_x;                     // column within the row
   logic  [9:0] er_left;                  // rows remaining (incl. current)
-  assign erase_busy = er_run;
+`ifndef USE_SDRAM_VRAM
+  assign erase_busy = er_run;            // (SDRAM path: vram_sdram_top drives erase_busy)
+`endif
+  // VRAM is a HW backend region (both USE_HW_VRAM BRAM and USE_SDRAM_VRAM): the M_ACK
+  // FSM diverts R_VRAM accesses to the selected engine instead of the functional path.
+`ifdef YM_VRAM_HW
+  wire is_hwvram = (region == R_VRAM);
+`else
+  wire is_hwvram = 1'b0;
+`endif
   (* ramstyle = "no_rw_check" *) logic [15:0] nvram [0:CMOS_WORDS-1]; // battery NVRAM
 `ifndef SYNTHESIS
   // sim-only preload; in synthesis the arrays init to 0 (BRAM) and ROMs load via
@@ -186,7 +226,9 @@ module yunit_mem
     // X — matching sim_memory_model. (Uninitialized X in an unread window word
     // otherwise X-propagates through the shift/mask under Icarus.)
     for (int i = 0; i < RAM_WORDS;  i++) ram[i]  = 16'h0000;
+`ifndef USE_SDRAM_VRAM
     for (int i = 0; i < VRAM_WORDS; i++) vram[i] = 16'h0000;
+`endif
     for (int i = 0; i < PAL_WORDS;  i++) pal[i]  = 16'h0000;
     for (int i = 0; i < CMOS_WORDS; i++) nvram[i] = 16'h0000;
 `ifndef USE_EXT_ROM
@@ -206,8 +248,10 @@ module yunit_mem
   //                      for the CPU field engine (USE_HW_RAM / USE_HW_VRAM).
   localparam logic [3:0] M_IDLE=4'd0, M_ACK=4'd1, M_GFX=4'd2,
                          M_HR1=4'd3, M_HR2=4'd4, M_HFIN=4'd5, M_HW2=4'd6,
-                         // VRAM clocked engine (USE_HW_VRAM)
-                         M_VRD=4'd7, M_VWR0=4'd8, M_VWR1=4'd9, M_VWW0=4'd10, M_VWW1=4'd11;
+                         // VRAM clocked BRAM engine (USE_HW_VRAM)
+                         M_VRD=4'd7, M_VWR0=4'd8, M_VWR1=4'd9, M_VWW0=4'd10, M_VWW1=4'd11,
+                         // VRAM SDRAM engine (USE_SDRAM_VRAM): pulse req -> wait done
+                         M_VSD=4'd12;
   logic [3:0] state;
 `ifdef YM_EXT_RD
   logic [23:0] gfx_base;      // byte addr of the 3-word (6-byte) window
@@ -283,7 +327,7 @@ module yunit_mem
         rel = gw - WB_RAM;   if (rel < RAMW)  read_word = ram[rel];
 `endif
       end else if (rgn == R_VRAM) begin
-`ifndef USE_HW_VRAM
+`ifndef YM_VRAM_HW
         // MAME vram_r: each 34010 word offset -> 2 pixels; byte-lane per videobank.
         rel = gw - WB_VRAM;                        // 34010 VRAM word offset
         if (((rel << 1) + 28'd1) < VRAMW) begin
@@ -462,7 +506,7 @@ module yunit_mem
   // in practice — the CPU polls, not draws, during blits; autoerase is post-
   // scanout; verified by the byte-identical frame gate). Reads never straddle
   // (measured) -> 1 word = 2 entries. Video scanout (W3) will add a read port.
-  wire is_hwvram = (region == R_VRAM);
+  // (is_hwvram is defined once above, shared by both HW backends.)
   logic [17:0] va_addr, vb_addr;  logic va_we, vb_we;  logic [15:0] va_wd, vb_wd, va_q, vb_q;
 
   // CPU VRAM entry geometry (WB_VRAM=0). e0/e1 = word widx; e2/e3 = word widx+1.
@@ -530,8 +574,25 @@ module yunit_mem
   // one block per port (see RAM note above)
   always @(posedge clk) begin if (va_we) vram[va_addr] <= va_wd;  va_q <= vram[va_addr];  end
   always @(posedge clk) begin if (vb_we) vram[vb_addr] <= vb_wd;  vb_q <= vram[vb_addr];  end
-`else
-  wire is_hwvram = 1'b0;
+`endif  // USE_HW_VRAM (2-port BRAM engine; is_hwvram defined once above for both backends)
+
+`ifdef USE_SDRAM_VRAM
+  // ---- Phase 6 W1f: VRAM in SDRAM (vram_sdram_top) ----------------------------
+  // All four VRAM accessors (CPU field RMW + blitter fb writes + autoerase + scanout)
+  // multiplexed onto one 16-bit SDRAM channel. The CPU field access is driven from the
+  // M_ACK FSM: pulse vsd_req, M_VSD waits for vsd_done. VRAM_BASE = VRAM's word offset in
+  // SDRAM (0 here — a dedicated sim model; the unified controller sets the real base).
+  logic        vsd_req; logic vsd_done; logic [31:0] vsd_rdata;
+  vram_sdram_top #(.VRAMW(VRAM_WORDS), .SD_AW(25), .VRAM_BASE(25'd0)) u_vram_sdram (
+    .clk(clk), .rst(rst),
+    .req(vsd_req), .we(we_q), .widx(widx), .boff(boff), .sz(sz_q), .wd(wd_q),
+    .videobank(videobank), .dma_palette(dma_palette), .rdata(vsd_rdata), .done(vsd_done),
+    .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(fb_ack),
+    .erase_start(erase_start), .erase_row0(erase_row0), .erase_lines(erase_lines),
+    .erase_busy(erase_busy),
+    .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
+    .sd_addr(vsd_addr), .sd_din(vsd_din), .sd_be(vsd_be), .sd_rd(vsd_rd), .sd_wr(vsd_wr),
+    .sd_dout(vsd_dout), .sd_ack(vsd_ack));
 `endif
 
   // The 48-bit window and merged write value are computed SEQUENTIALLY inside
@@ -601,12 +662,15 @@ module yunit_mem
 `ifdef USE_HW_VRAM
       er_ph      <= 2'd0;
 `endif
+`ifdef USE_SDRAM_VRAM
+      vsd_req    <= 1'b0;
+`endif
     end else begin
       // Blitter VRAM write (independent of the CPU access FSM). The blitter
       // never writes the same pixel the CPU is mid-accessing (the CPU polls
       // the blitter and leaves VRAM alone while a blit runs), so a plain
       // per-index store is safe in this functional model.
-`ifndef USE_HW_VRAM
+`ifndef YM_VRAM_HW
       if (fb_we) vram[fb_addr] <= fb_wdata;
 `endif
 
@@ -638,7 +702,7 @@ module yunit_mem
       // controller will burst. Ordered AFTER the blitter fb_we store so a
       // same-cycle collision resolves to the erase (MAME's erase timer also
       // runs after the blit that raced it).
-`ifndef USE_HW_VRAM
+`ifndef YM_VRAM_HW
       if (er_run) begin
         if (er_row != 9'd510 && er_row != 9'd511)     // never erase the erase-pattern rows
           vram[{er_row, er_x}] <= vram[{8'hFF, er_row[0], er_x}]; // src row = 510 | parity
@@ -722,10 +786,16 @@ module yunit_mem
             mem_ack <= 1'b0;
             state   <= M_HR1;
           end else if (is_hwvram) begin
+            mem_ack <= 1'b0;
+`ifdef USE_SDRAM_VRAM
+            // VRAM -> SDRAM engine (vram_sdram_top). Pulse req; M_VSD waits for done.
+            vsd_req <= 1'b1;
+            state   <= M_VSD;
+`else
             // VRAM -> clocked 2-port BRAM engine. M_ACK issues the e0/e1 read (via
             // the arbiter); reads go to M_VRD, writes to M_VWR0 (read-modify-write).
-            mem_ack <= 1'b0;
             state   <= we_q ? M_VWR0 : M_VRD;
+`endif
           end else begin
           mem_ack <= 1'b1;
           // Sample the 3-word window FRESH from committed memory this cycle.
@@ -761,7 +831,7 @@ module yunit_mem
                 if (lastb >= 6'd32 && (wrel+2) < RAMW)  ram[wrel + 2] <= merged_s[47:32];
               end
 `endif
-`ifndef USE_HW_VRAM
+`ifndef YM_VRAM_HW
               R_VRAM: begin
                 // MAME vram_w byte-lane: each 34010 word offset -> 2 pixels
                 // (offset*2, +1); videobank picks pixel vs palette-base plane.
@@ -930,6 +1000,16 @@ module yunit_mem
           state   <= M_IDLE;
         end
 `endif  // USE_HW_VRAM
+`ifdef USE_SDRAM_VRAM
+        M_VSD: begin                              // VRAM access via vram_sdram_top
+          vsd_req <= 1'b0;                        // req was a 1-cycle pulse (latched)
+          if (vsd_done) begin
+            mem_rdata <= vsd_rdata;               // read result (ignored for writes)
+            mem_ack   <= 1'b1;
+            state     <= M_IDLE;
+          end
+        end
+`endif
         default: begin
           state   <= M_IDLE;
           mem_ack <= 1'b0;
