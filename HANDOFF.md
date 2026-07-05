@@ -17,8 +17,17 @@ to the right offsets? the boot used mostly contiguous masks, so a non-contiguous
 may expose an ordering bug); (2) OR A0 was already `0xFFEA57B0` *before* the push —
 trace back where A0 gets a code address. This is the same register-diff method that
 found P0008/P0009/P0010; the start-state now matches MAME so the diff is clean.
-`tb_yunit_derail.sv` has the tooling (`PCSEQ` logger on `CORE_FETCH`, A0/B0 write
-rings, full-regfile dump, first-illegal pinpoint). Fast-forwards: `sim/make_ffwd_hex.py`.
+**Strong lead — MMTM/MMFM absolute stack layout:** the vendored core's own comment
+(`core.sv:989-991`) says birdybro's MMTM/MMFM TB only checks the push→pop **round
+trip** (registers restored), NOT that the absolute stack LAYOUT matches HW. A
+wrong-but-self-consistent order passes that TB (exactly the blind spot that hid
+P0003/P0008) yet diverges from MAME whenever code touches the stack directly, or
+`CALL`/`RETS` interleaves with an `MMTM`/`MMFM` (as here: `ffea8f40` does `MMTM`,
+then `CALLR ffeaa130`, then `MMFM SP,A0,A4,A6,A7`). Verify the core's MMTM push
+order + Rp seeding (`core.sv:960-1035`, mm-iterator) against the TMS34010 UG and a
+MAME stack dump for a known non-contiguous mask. `tb_yunit_derail.sv` has the tooling
+(`PCSEQ` logger on `CORE_FETCH`, A0/B0 write rings, full-regfile dump, first-illegal
+pinpoint). Fast-forwards: `sim/make_ffwd_hex.py`.
 Everything below is written for a fresh instance to pick up from here.
 
 ---
