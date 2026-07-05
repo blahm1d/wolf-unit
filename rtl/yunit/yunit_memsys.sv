@@ -12,10 +12,11 @@
 // 0x02000000, used only by the boot checksum, are still handled by yunit_mem
 // and currently return 0 — wired when the boot checksum path is exercised.)
 //
-// Measured rationale (2026-07-04 MAME session): Smash T.V. drives the whole
-// game loop through this blitter and polls DMA_COMMAND bit15 for done; it uses
-// no CPU interrupts. So this subsystem — not any DPYINT/LINT1 wiring — is what
-// makes the game render. yunit_dma.blit_irq is left unconnected (game ignores it).
+// Interrupts (P0016, corrects the 2026-07-04 "poll-driven only" misread): the
+// POST/self-test polls DMA_COMMAND bit15, but the GAME's per-frame draw uses a
+// blit QUEUE pumped by the INT1 ISR (vector -> ffe00000): DMA-done ASSERTS
+// LINT1 (MAME dma_callback), any COMMAND write CLEARS it (MAME dma_w). That is
+// yunit_dma.blit_irq -> the int1 output -> tms34010_core.lint1_in.
 
 `default_nettype none
 
@@ -45,6 +46,12 @@ module yunit_memsys
   // Player inputs (Phase 4): packed {DSW, IN2, IN1, IN0}, active-low.
   input  logic [63:0] inputs,
 
+  // P0016: DMA-done interrupt line -> TMS34010 LINT1. yunit_dma.blit_irq
+  // already implements the MAME semantics (dma_callback ASSERTs on blit
+  // completion; any DMA COMMAND write CLEARs — midyunit_v.cpp:370-374/433).
+  // The game's blit-queue pump ISR (INT1 vector -> ffe00000) depends on it.
+  output logic        int1,
+
   // Observability
   output logic        blit_busy
 );
@@ -66,7 +73,6 @@ module yunit_memsys
   logic [FB_ADDR_W-1:0] dma_fb_addr;
   logic [15:0] dma_fb_wdata;
   logic [15:0] dma_palette;
-  logic        dma_blit_irq_unused;
 
   yunit_mem #(.ROM_HEX(ROM_HEX)) u_mem (
     .clk(clk), .rst(rst),
@@ -84,7 +90,7 @@ module yunit_memsys
     .reg_wdata(dma_reg_wdata), .reg_rdata(dma_reg_rdata),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
     .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
-    .busy(blit_busy), .blit_irq(dma_blit_irq_unused), .dma_palette(dma_palette)
+    .busy(blit_busy), .blit_irq(int1), .dma_palette(dma_palette)   // P0016: -> LINT1
   );
 
   // ---- DMA register access FSM ------------------------------------------

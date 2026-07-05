@@ -65,15 +65,33 @@ complements) → game continues clean (post-coin execution shifts to `ffe07870` 
 wait).** Game-state map (`@10865A0`, writers found by MOVI back-scan): 0x30=boot/title
 (cold-init `ffe0d930`), 0x40=service menu, 0x10/0x18/0x50=attract/game states.
 
-**Open frontier — confirm game START, then Phase 5 (sound).** A coin+START1 run is in
-flight (`tb_yunit_state` now presses IN1 bit2 at 26M; gate = `@10865A0` leaves 0x30 for a
-game state 0x10/0x18). Then: (1) Phase 5 CVSD sound — the sound-latch writes are measured
-live (coin sound 0xFD50/0xFF50), so wiring `williams_cvsd_board` gives audible
-verification; (2) rendered-frame diff vs MAME + wire `yunit_video` for real RGB (§5.3/5.4);
-(3) Phase 6 emu/SDRAM/MRA (the big pre-silicon lift), Phase 7 DE10. Tooling:
-`sim/tb_yunit_state.sv` (game-state tracker + coin/START injection + credit watch),
-`tb_yunit_coin.sv`, `tb_yunit_inputs.sv`, `tb_yunit_intstate.sv`. Everything below is for
-a fresh pickup.
+**Frontier update 5 (2026-07-05, P0016): PHASE 4 COMPLETE — THE GAME PLAYS.** The
+post-coin static screen was the missing **external LINT1 pin**: the game's drawing is a
+blit QUEUE pumped by the INT1 ISR (`ffe00000`) — DMA-done asserts LINT1 (MAME
+`dma_callback` → `set_input_line(0, ASSERT_LINE)`), any COMMAND write clears it (`dma_w`).
+`yunit_dma.blit_irq` implemented exactly this since Phase 0 but was never connected (the
+2026-07-04 "poll-driven / no interrupts" measurement was true only of the POST). **P0016**:
+blit_irq → `yunit_memsys.int1` → new core pin `lint1_in` → INTPEND.X1P live mirror
+(`=== 1'b1` X/Z-guard keeps ~99 legacy core TBs working unconnected). Detective chain that
+got here: frame diffs proved the screen pixel-static → walker probe proved the scheduler
+HEALTHY (both boot tasks dispatch; the workflow's "walker never dispatches" synthesis was
+measured FALSE) → the title task drew exactly ONE blit (the orange version-box top strip —
+identified by the cabinet owner) then yielded forever → MAME `dma_callback` named the pin.
+**VERIFIED (tb_yunit_state, 32M cyc): screens advance; coin → sound + credit; START →
+`@10865A0` 0x30→0x10→0x18 (GAME); post-START frame = REAL GAMEPLAY (player sprite,
+HUD/score panels matching MAME's arena, icons). No illegal opcodes; all TBs PASS.**
+
+**Open frontier — Phase 5 (CVSD sound) + visual polish, then Phase 6.** (1) **Phase 5:**
+wire the vendored `williams_cvsd_board` (rtl/sound/) to the sound latch @0x01E00000 —
+the game is live-writing it (coin sound 0xFD50/0xFF50 measured), so hookup gives instant
+audible verification; adapt ROM banking to the Smash TV CVSD ROMs (sl2 u4/u19/u20).
+(2) Visual: longer gameplay run + frame-by-frame diff vs MAME (arena should fill in);
+palette &0x0FFF fold (§5.3); wire `yunit_video` for streaming RGB (§5.4); autoerase
+(control bit4) is now relevant in-game — implement per MAME scanline autoerase.
+(3) Phase 6 emu/SDRAM/MRA/Quartus (the big pre-silicon lift), Phase 7 DE10. Tooling:
+`sim/tb_yunit_state.sv` (state tracker + coin/START + frame dumps), `tb_yunit_walker.sv`
+(TCB/scheduler probe), `tb_yunit_dislice.sv` (DI slices), `tb_yunit_draw.sv` (blit/VRAM
+counters). Everything below is for a fresh pickup.
 
 ---
 

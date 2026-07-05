@@ -6,12 +6,12 @@
 `timescale 1ns/1ps
 module tb_yunit_state;
   import tms34010_pkg::*;
-  int MAX_CYCLES = 30000000;
+  int MAX_CYCLES = 32000000;
   logic clk=0, rst=1; always #5 clk=~clk;
   logic mem_req, mem_we; logic [ADDR_WIDTH-1:0] mem_addr;
   logic [FIELD_SIZE_WIDTH-1:0] mem_size; logic [DATA_WIDTH-1:0] mem_wdata, mem_rdata; logic mem_ack;
   core_state_t state_w; logic [ADDR_WIDTH-1:0] pc_w; instr_word_t instr_w; logic illegal_w;
-  logic src_req; logic [23:0] src_addr; logic [7:0] src_data; logic src_ack; logic blit_busy;
+  logic src_req; logic [23:0] src_addr; logic [7:0] src_data; logic src_ack; logic blit_busy, blit_int1;
   localparam int GFXN = 32'h180000;
   logic [7:0] gfxsrc [0:GFXN-1];
   initial begin for (int i=0;i<GFXN;i++) gfxsrc[i]=8'h00; $readmemh("build/smashtv_gfx.hex", gfxsrc); end
@@ -19,11 +19,11 @@ module tb_yunit_state;
   logic [15:0] in0=16'hFFFF, in1=16'hFFFF, in2=16'hFFFF, dsw=16'hFFFF;
   tms34010_core u_core (.clk(clk), .rst(rst), .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
     .mem_size(mem_size), .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
-    .state_o(state_w), .pc_o(pc_w), .instr_word_o(instr_w), .illegal_opcode_o(illegal_w));
+    .state_o(state_w), .pc_o(pc_w), .instr_word_o(instr_w), .illegal_opcode_o(illegal_w), .lint1_in(blit_int1));
   yunit_memsys #(.ROM_HEX("build/smashtv_maindata_ffwd.hex")) u_sys (.clk(clk), .rst(rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size), .mem_wdata(mem_wdata),
     .mem_rdata(mem_rdata), .mem_ack(mem_ack), .src_req(src_req), .src_addr(src_addr),
-    .src_data(src_data), .src_ack(src_ack), .inputs({dsw,in2,in1,in0}), .blit_busy(blit_busy));
+    .src_data(src_data), .src_ack(src_ack), .inputs({dsw,in2,in1,in0}), .blit_busy(blit_busy), .int1(blit_int1));
 
   int cyc=0; logic coined=0, ill_caught=0, in1_seen=0;
   int n_in1=0, n_snd_post=0;
@@ -69,6 +69,16 @@ module tb_yunit_state;
     // START1 (IN1 bit 2) at 26M, hold ~6 frames — game should start (gstate leaves 0x30)
     if (cyc==26000000) begin in1[2]<=1'b0; $display("[cyc=%0d] >>> START1 pressed", cyc); end
     if (cyc==26450000) in1[2]<=1'b1;
+    // frame dumps: pre-coin title, post-coin (credits shown?), post-START (game?)
+    if (cyc==23500000) begin
+      $writememh("build/vram_precoin.hex", u_sys.u_mem.vram); $writememh("build/pal_precoin.hex", u_sys.u_mem.pal);
+      $display("[cyc=%0d] frame dump: precoin", cyc); end
+    if (cyc==25500000) begin
+      $writememh("build/vram_postcoin.hex", u_sys.u_mem.vram); $writememh("build/pal_postcoin.hex", u_sys.u_mem.pal);
+      $display("[cyc=%0d] frame dump: postcoin", cyc); end
+    if (cyc==31000000) begin
+      $writememh("build/vram_poststart.hex", u_sys.u_mem.vram); $writememh("build/pal_poststart.hex", u_sys.u_mem.pal);
+      $display("[cyc=%0d] frame dump: poststart", cyc); end
     if (cyc%3000000==2999999)
       $display("[SAMPLE cyc=%0d] pc=%08x gstate=%04x fcnt=%04x in1_reads=%0d", cyc, pc_w, gstate, fcnt, n_in1);
   end
