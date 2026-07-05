@@ -31,6 +31,7 @@ module vram_sdram #(
   input  logic [15:0]  dma_palette,           // blitter palette reg (folded into writes)
   output logic [31:0]  rdata,                 // read result (valid at done)
   output logic         done,                  // 1-cycle completion strobe
+  output logic         active,                // 1 while an access is in progress (for arbitration)
   // single-word SDRAM channel (req held until ack)
   output logic [SD_AW-1:0] sd_addr,
   output logic [15:0]  sd_din,
@@ -89,6 +90,7 @@ module vram_sdram #(
 
   typedef enum logic [1:0] { S_IDLE, S_RD, S_WR, S_FIN } st_t;
   st_t st; logic [2:0] idx;    // 0..4 (nread/nwrite can be 4) — MUST be 3-bit to exit the loop
+  assign active = (st != S_IDLE);
 
   always_ff @(posedge clk) begin
     if (rst) begin
