@@ -37,6 +37,9 @@
   `ifndef USE_EXT_ROM
     `define USE_EXT_ROM
   `endif
+  `ifndef USE_HW_RAM
+    `define USE_HW_RAM
+  `endif
 `endif
 `ifdef USE_EXT_GFX
   `define YM_EXT_RD
@@ -191,17 +194,20 @@ module yunit_mem
 `endif
 
   // ---- Request latch / FSM ---------------------------------------------
+  // FSM states (plain localparams so guarded extra states compose cleanly):
+  //  M_IDLE/M_ACK    : always. M_GFX : external gfx/rom fetch (YM_EXT_RD).
+  //  M_HR1/M_HR2/M_HW2 : clocked-BRAM window read / 3rd-word / 3rd-word-write
+  //                      for the CPU field engine (USE_HW_RAM / USE_HW_VRAM).
+  localparam logic [2:0] M_IDLE=3'd0, M_ACK=3'd1, M_GFX=3'd2,
+                         M_HR1=3'd3, M_HR2=3'd4, M_HFIN=3'd5, M_HW2=3'd6;
+  logic [2:0] state;
 `ifdef YM_EXT_RD
-  typedef enum logic [1:0] { M_IDLE, M_ACK, M_GFX } mstate_t;
   logic [23:0] gfx_base;      // byte addr of the 3-word (6-byte) window
   logic [2:0]  gfx_cnt;       // 0..5 fetch counter
   logic [7:0]  gfx_buf [0:4]; // bytes 0..4 (byte 5 = gfx_rdata on the last cycle)
   // SDRAM byte layout: gfx region @ 0, program ROM region @ SDRAM_ROMB.
   localparam logic [23:0] SDRAM_ROMB = 24'(GFX_PIXELS);   // = gfx byte size (0x180000)
-`else
-  typedef enum logic [0:0] { M_IDLE, M_ACK } mstate_t;
 `endif
-  mstate_t state;
 
   logic [31:0] a_q;
   logic        we_q;
@@ -265,7 +271,9 @@ module yunit_mem
         // USE_EXT_ROM: in-range R_ROM reads are served by the M_GFX external fetch;
         // out-of-range reads fall here and return 0 (matches the internal array).
       end else if (rgn == R_RAM) begin
+`ifndef USE_HW_RAM
         rel = gw - WB_RAM;   if (rel < RAMW)  read_word = ram[rel];
+`endif
       end else if (rgn == R_VRAM) begin
         // MAME vram_r: each 34010 word offset -> 2 pixels; byte-lane per videobank.
         rel = gw - WB_VRAM;                        // 34010 VRAM word offset
@@ -276,10 +284,14 @@ module yunit_mem
             read_word = {vram[(rel<<1)+1][15:8], vram[rel<<1][15:8]};
         end
       end else if (rgn == R_PAL) begin
+`ifndef USE_HW_RAM
         rel = gw - WB_PAL;   if (rel < PALW)  read_word = pal[rel];
+`endif
       end else if (rgn == R_CMOS) begin
+`ifndef USE_HW_RAM
         // CMOS/NVRAM, paged: index = cmos_page*0x1000 + (offset within page).
         rel = gw - WB_CMOS;  if (rel < CMOSW) read_word = nvram[{cmos_page, rel[11:0]}];
+`endif
       end else if (rgn == R_INPUT) begin
         // MAME input_r: offset 0=IN0, 1=IN1, 2=IN2, 3=DSW (all active-low).
         rel = gw - WB_INPUT;
@@ -338,6 +350,97 @@ module yunit_mem
     end
   `endif
   end
+`endif
+
+`ifdef USE_HW_RAM
+  // ---- Phase 6 W1c: clocked BRAM field engine for RAM / PAL / CMOS -----------
+  // The functional model reads a combinational 3-word window (3+ async reads per
+  // access) — un-inferrable as BRAM (register-explodes: yunit_mem alone >18 GB in
+  // quartus_map). Here RAM/PAL/CMOS become true-dual-port synchronous BRAMs, and
+  // the CPU field access runs a multi-cycle window RMW over the two ports. The
+  // field MATH is unchanged (same win/merge as read_word/merged_s) — only how the
+  // window is FILLED changes (combinational -> clocked). Reads: 3 wait cycles;
+  // writes: 3-4. The req/ack handshake absorbs the latency. VRAM is separate
+  // (USE_HW_VRAM). Access distribution measured in tb_yunit_frame (MEASURE_ACCESS).
+  logic is_hwram;                     // region uses this engine (RAM/PAL/CMOS)
+  logic [1:0]  hsel;                  // 0=ram 1=pal 2=cmos (routes ports/q)
+  logic [17:0] hidx [0:2];            // per-window-word array index (region-relative/paged)
+  logic        hval [0:2];            // per-word in-range validity
+  logic [27:0] hr;                    // per-word region-relative index (comb temp)
+  always_comb begin
+    is_hwram = 1'b0; hsel = 2'd0; hr = 28'd0;
+    for (int j=0;j<3;j++) begin hidx[j]=18'd0; hval[j]=1'b0; end
+    if (region==R_RAM) begin
+      is_hwram=1'b1; hsel=2'd0;
+      for (int j=0;j<3;j++) begin
+        hr = (widx + j[27:0]) - WB_RAM;
+        hidx[j]=hr[17:0]; hval[j]=(hr < RAMW);
+      end
+    end else if (region==R_PAL) begin
+      is_hwram=1'b1; hsel=2'd1;
+      for (int j=0;j<3;j++) begin
+        hr = (widx + j[27:0]) - WB_PAL;
+        hidx[j]=hr[17:0]; hval[j]=(hr < PALW);
+      end
+    end else if (region==R_CMOS) begin
+      is_hwram=1'b1; hsel=2'd2;
+      for (int j=0;j<3;j++) begin
+        hr = (widx + j[27:0]) - WB_CMOS;
+        hidx[j]={4'd0, cmos_page, hr[11:0]};     // paged index, zero-extended to 18b
+        hval[j]=(hr < CMOSW);
+      end
+    end
+  end
+
+  // captured window words + combinational window/merge (rd* are registered).
+  logic [15:0] rd0, rd1, rd2;
+  wire  [47:0] hwin    = {hval[2]?rd2:16'h0, hval[1]?rd1:16'h0, hval[0]?rd0:16'h0};
+  wire  [47:0] hmerged = (hwin & ~smask) | (({16'h0, wd_q} << boff) & smask);
+
+  // shared engine ports (routed to the active array by hsel below).
+  logic [17:0] eng_aa, eng_ba;  logic eng_awe, eng_bwe;  logic [15:0] eng_awd, eng_bwd;
+  logic [15:0] eng_aq, eng_bq;
+  // combinational engine port control by state (1-cycle BRAM read latency).
+  always_comb begin
+    eng_aa=hidx[0]; eng_ba=hidx[1]; eng_awe=1'b0; eng_bwe=1'b0;
+    eng_awd=hmerged[15:0]; eng_bwd=hmerged[31:16];
+    case (state)
+      M_HR1: eng_aa=hidx[2];                          // pre-issue w2 read
+      M_HFIN: if (we_q) begin                         // write-back w0,w1
+               eng_aa=hidx[0]; eng_awe=hval[0];
+               eng_ba=hidx[1]; eng_bwe=(lastb>=6'd16)&hval[1];
+             end
+      M_HW2: begin eng_aa=hidx[2]; eng_awe=(lastb>=6'd32)&hval[2]; eng_awd=hmerged[47:32]; end
+      default: ;                                      // M_ACK/M_HR2: read w0,w1 (defaults)
+    endcase
+  end
+
+  // true-dual-port BRAMs (Quartus infers M10K). Plain always @posedge so the sim
+  // `initial` preload can also drive the arrays (same reason as the functional path).
+  logic [16:0] ram_aa,ram_ba; logic ram_awe,ram_bwe; logic [15:0] ram_awd,ram_bwd,ram_aq,ram_bq;
+  logic [12:0] pal_aa,pal_ba; logic pal_awe,pal_bwe; logic [15:0] pal_awd,pal_bwd,pal_aq,pal_bq;
+  logic [14:0] nv_aa, nv_ba;  logic nv_awe, nv_bwe;  logic [15:0] nv_awd, nv_bwd, nv_aq, nv_bq;
+  always_comb begin
+    // route shared engine ports to the selected array; deselected arrays idle.
+    ram_aa=eng_aa[16:0]; ram_ba=eng_ba[16:0]; ram_awd=eng_awd; ram_bwd=eng_bwd;
+    pal_aa=eng_aa[12:0]; pal_ba=eng_ba[12:0]; pal_awd=eng_awd; pal_bwd=eng_bwd;
+    nv_aa =eng_aa[14:0]; nv_ba =eng_ba[14:0]; nv_awd =eng_awd; nv_bwd =eng_bwd;
+    ram_awe=(hsel==2'd0)&eng_awe; ram_bwe=(hsel==2'd0)&eng_bwe;
+    pal_awe=(hsel==2'd1)&eng_awe; pal_bwe=(hsel==2'd1)&eng_bwe;
+    nv_awe =(hsel==2'd2)&eng_awe; nv_bwe =(hsel==2'd2)&eng_bwe;
+    eng_aq = (hsel==2'd0)?ram_aq : (hsel==2'd1)?pal_aq : nv_aq;
+    eng_bq = (hsel==2'd0)?ram_bq : (hsel==2'd1)?pal_bq : nv_bq;
+  end
+  always @(posedge clk) begin
+    if (ram_awe) ram[ram_aa]  <= ram_awd;   ram_aq <= ram[ram_aa];
+    if (ram_bwe) ram[ram_ba]  <= ram_bwd;   ram_bq <= ram[ram_ba];
+    if (pal_awe) pal[pal_aa]  <= pal_awd;   pal_aq <= pal[pal_aa];
+    if (pal_bwe) pal[pal_ba]  <= pal_bwd;   pal_bq <= pal[pal_ba];
+    if (nv_awe)  nvram[nv_aa] <= nv_awd;    nv_aq  <= nvram[nv_aa];
+    if (nv_bwe)  nvram[nv_ba] <= nv_bwd;    nv_bq  <= nvram[nv_ba];
+  end
+`else
+  wire is_hwram = 1'b0;   // engine disabled: all regions use the functional path
 `endif
 
   // The 48-bit window and merged write value are computed SEQUENTIALLY inside
@@ -484,6 +587,13 @@ module yunit_mem
             state    <= M_GFX;
           end else begin
 `endif
+          if (is_hwram) begin
+            // RAM/PAL/CMOS -> clocked BRAM window engine (multi-cycle). The read
+            // of w0/w1 is issued combinationally (eng ports) this cycle; captured
+            // in M_HR1. Field math unchanged (hwin/hmerged mirror win_s/merged_s).
+            mem_ack <= 1'b0;
+            state   <= M_HR1;
+          end else begin
           mem_ack <= 1'b1;
           // Sample the 3-word window FRESH from committed memory this cycle.
           win_s    = {read_word(region, widx + 28'd2),
@@ -510,12 +620,14 @@ module yunit_mem
             // register regions (DMA/INPUT/CTRL/SOUND/PROT) are routed elsewhere
             // (Phase 3) and dropped here. 3-word straddle RMW per region.
             unique case (region)
+`ifndef USE_HW_RAM
               R_RAM: begin
                 wrel = widx - WB_RAM;
                 if (wrel < RAMW)                        ram[wrel]     <= merged_s[15:0];
                 if (lastb >= 6'd16 && (wrel+1) < RAMW)  ram[wrel + 1] <= merged_s[31:16];
                 if (lastb >= 6'd32 && (wrel+2) < RAMW)  ram[wrel + 2] <= merged_s[47:32];
               end
+`endif
               R_VRAM: begin
                 // MAME vram_w byte-lane: each 34010 word offset -> 2 pixels
                 // (offset*2, +1); videobank picks pixel vs palette-base plane.
@@ -556,12 +668,15 @@ module yunit_mem
                 end
                 end // sz > 8 (2/4-pixel word write)
               end
+`ifndef USE_HW_RAM
               R_PAL: begin
                 wrel = widx - WB_PAL;
                 if (wrel < PALW)                        pal[wrel]     <= merged_s[15:0];
                 if (lastb >= 6'd16 && (wrel+1) < PALW)  pal[wrel + 1] <= merged_s[31:16];
                 if (lastb >= 6'd32 && (wrel+2) < PALW)  pal[wrel + 2] <= merged_s[47:32];
               end
+`endif
+`ifndef USE_HW_RAM
               R_CMOS: begin
                 // Paged: index = cmos_page*0x1000 + (offset within page). MAME's
                 // cmos_w is ungated (it does not check the cmos_w_enable latch).
@@ -570,7 +685,8 @@ module yunit_mem
                 if (lastb >= 6'd16 && (wrel+1) < CMOSW) nvram[{cmos_page, wrel[11:0]} + 14'd1] <= merged_s[31:16];
                 if (lastb >= 6'd32 && (wrel+2) < CMOSW) nvram[{cmos_page, wrel[11:0]} + 14'd2] <= merged_s[47:32];
               end
-              default: ; // ROM / register regions: drop
+`endif
+              default: ; // ROM / register regions: drop (+ HW_RAM regions, handled by engine)
             endcase
             // CONTROL register write (0x01F00000, MAME control_w): videobank
             // (bit 5, VRAM byte-lane plane), CMOS page (bits 7:6 × 0x1000), and
@@ -593,6 +709,7 @@ module yunit_mem
             mem_rdata <= 32'((win_s >> boff) & rmask);
           end
           state <= M_IDLE;
+          end  // else (functional single-cycle path for non-BRAM regions)
 `ifdef YM_EXT_RD
           end  // else (non-external / write path)
 `endif
@@ -619,6 +736,39 @@ module yunit_mem
           end
         end
 `endif  // YM_EXT_RD
+`ifdef USE_HW_RAM
+        // Clocked BRAM window engine (RAM/PAL/CMOS). eng ports are driven
+        // combinationally by `state` above; here we capture q and sequence.
+        M_HR1: begin
+          rd0   <= eng_aq;            // ram[hidx0] (issued in M_ACK) valid now
+          rd1   <= eng_bq;            // ram[hidx1]
+          state <= M_HR2;             // M_HR1 combinationally pre-issued hidx2 read
+        end
+        M_HR2: begin
+          rd2   <= eng_aq;            // ram[hidx2] valid now (masked by hval2 in hwin)
+          state <= M_HFIN;
+        end
+        M_HFIN: begin
+          // rd0/rd1/rd2 all captured -> hwin/hmerged valid.
+          if (we_q) begin
+            // write-back w0,w1 issued combinationally this cycle (eng_awe/bwe).
+            if (lastb >= 6'd32 && hval[2]) begin
+              state <= M_HW2;         // need a 3rd write (only 2 ports)
+            end else begin
+              mem_ack <= 1'b1;
+              state   <= M_IDLE;
+            end
+          end else begin
+            mem_rdata <= 32'((hwin >> boff) & rmask);   // extract field
+            mem_ack   <= 1'b1;
+            state     <= M_IDLE;
+          end
+        end
+        M_HW2: begin                  // 3rd-word write (eng_awe drives hidx2)
+          mem_ack <= 1'b1;
+          state   <= M_IDLE;
+        end
+`endif  // USE_HW_RAM
         default: begin
           state   <= M_IDLE;
           mem_ack <= 1'b0;
