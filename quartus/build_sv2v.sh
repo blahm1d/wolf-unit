@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# build_sv2v.sh — Phase 6: down-convert all SystemVerilog to Quartus-17-friendly
+# plain Verilog via sv2v, then Quartus synthesizes the .v output.
+#
+# WHY: Quartus Prime 17.0 Lite (the MiSTer-pinned version for Cyclone V) has a weak
+# SystemVerilog front-end — it rejects size-casts `N'(...)`, header package-imports,
+# and other constructs the vendored birdybro TMS34010 core + the Y-unit wrapper use
+# (Questa/Icarus accept them). sv2v (github.com/zachjs/sv2v) resolves packages,
+# params, and casts into Verilog-2005 that Quartus swallows cleanly — so the
+# vendored core stays PRISTINE and we don't hand-patch casts. `-DSYNTHESIS` reuses
+# the `ifndef SYNTHESIS` guard so the sim-only $readmemh/array-init loops are skipped.
+#
+# Usage:  SV2V=/path/to/sv2v.exe ./build_sv2v.sh   (default sv2v in /c/tools/sv2v)
+set -e
+SV2V="${SV2V:-/c/tools/sv2v/sv2v-Windows/sv2v.exe}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="$ROOT/build_syn/smashtv_core.v"
+mkdir -p "$ROOT/build_syn"
+
+# SV set in dependency order: packages FIRST, then core, wrapper, sound-side SV.
+SV=( "$ROOT/rtl/pkg/yunit_pkg.sv" "$ROOT/rtl/tms34010/rtl/tms34010_pkg.sv" )
+while IFS= read -r f; do SV+=("$f"); done \
+  < <(find "$ROOT/rtl/tms34010/rtl" -name '*.sv' ! -name 'tms34010_pkg.sv' | sort)
+SV+=( "$ROOT/rtl/yunit/yunit_mem.sv" "$ROOT/rtl/yunit/yunit_dma.sv" \
+      "$ROOT/rtl/yunit/yunit_memsys.sv" "$ROOT/rtl/yunit/yunit_video.sv" \
+      "$ROOT/rtl/sound/smashtv_snd_rom.sv" )
+# (add $ROOT/emu.sv here once the emu wrapper exists — W2)
+
+echo "sv2v: ${#SV[@]} SV files -> $OUT"
+"$SV2V" -DSYNTHESIS "${SV[@]}" > "$OUT"
+echo "  $(wc -l < "$OUT") lines; size-casts remaining: $(grep -cE "[0-9A-Za-z_]+'\(" "$OUT")"
+echo "Quartus reads build_syn/smashtv_core.v (Verilog) + the VHDL sound board + jt51/mc6809/pia (Verilog/VHDL)."

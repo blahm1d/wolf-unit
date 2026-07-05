@@ -130,6 +130,10 @@ module yunit_mem
   logic  [9:0] er_left;                  // rows remaining (incl. current)
   assign erase_busy = er_run;
   logic [15:0] nvram [0:CMOS_WORDS-1];   // battery NVRAM ('cmos' is a Verilog gate-primitive keyword)
+`ifndef SYNTHESIS
+  // sim-only preload; in synthesis the arrays init to 0 (BRAM) and ROMs load via
+  // the framework ioctl download (Phase 6 W5). Quartus can't run the big for-loops
+  // (>5000 iters) or $readmemh with sim paths, so guard the whole block out.
   initial begin
     // sim-only preload; ROM_HEX is generated from the user's ROM (see sim/).
     // Zero the writable stores so words the TB hasn't written read back as 0, not
@@ -143,6 +147,7 @@ module yunit_mem
     $readmemh(ROM_HEX, rom);
     $readmemh(GFX_HEX, gfx);   // unpacked gfx ROM; harmless no-op if the file is absent
   end
+`endif
 
   // ---- Request latch / FSM ---------------------------------------------
   typedef enum logic [0:0] { M_IDLE, M_ACK } mstate_t;

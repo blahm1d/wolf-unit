@@ -19,14 +19,19 @@
 module yunit_video
   import yunit_pkg::*;
 #(
-  parameter int H_ACT   = 512,   // active pixels per line (VRAM is 512 cols wide)
-  parameter int H_FP    = 16,
-  parameter int H_SYNC  = 48,
-  parameter int H_BP    = 40,
-  parameter int V_ACT   = 256,   // active lines (stdres visible height)
-  parameter int V_FP    = 8,
+  // Timing reconciled to MAME 0.280 `smashtv` set_raw (measured via -listxml):
+  //   pixclock 8 MHz, htotal 506, hbend 90, hbstart 500, vtotal 289, vbend 20,
+  //   vbstart 276, width 410, height 256, refresh 54.706840 Hz, rotate 0.
+  //   => active 410x256; H_TOTAL 506, V_TOTAL 289; 8e6/(506*289)=54.71 Hz. ✓
+  // (Phase 6 W3: was 512/616 x 256/288 = 616x288 which gave the wrong refresh.)
+  parameter int H_ACT   = 410,   // visible pixels (MAME width; VRAM is 512 cols, cols 0..409 shown)
+  parameter int H_FP    = 6,     // 506 - 410 active = 96 blank
+  parameter int H_SYNC  = 40,
+  parameter int H_BP    = 50,
+  parameter int V_ACT   = 256,   // visible lines
+  parameter int V_FP    = 13,    // 289 - 256 active = 33 blank
   parameter int V_SYNC  = 8,
-  parameter int V_BP    = 16,
+  parameter int V_BP    = 12,
   parameter int DISP_ROW0 = 0    // first displayed VRAM row (DPYSTRT)
 )(
   input  logic        clk,
