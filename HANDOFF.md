@@ -185,6 +185,25 @@ So the real Phase 2/3, in order:
   fast-forward (run the test on tiny regions instead of skipping) and see if A0.X comes out sane.
   This is the gate before "first frame": once the game draws correctly, wire `yunit_video`'s
   VRAM+palette reads to `yunit_mem` and dump a frame vs a MAME attract screenshot.
+  - **REFINED root cause (strong lead): A0 is read from a ROM coord table via MIXED field
+    sizes.** MAME's line-setup caller (`fff4dbb0`): `MOVI FFF50620h,A9` then
+    `MOVE *A9+,A2,0` (FS0=**16-bit** → A2=`0x0202`, A9+=16), `MOVE *A9+,A0,1` (FS1=**32-bit**
+    → A0=`0x000F0005`, A9+=32), `MOVE *A9+,A1,1` (FS1=32 → A1=`0x000F0186`). The ROM table
+    @`0xFFF50620` (verified: words `0202 0005 000f 0186 000f ...`) is correct and shared, and
+    A1 reads right in our sim — but A0.X is garbage. So the suspect is the **16-bit A2 read's
+    pointer post-increment or the FS0/FS1 field size** (if A9 advances by the wrong amount
+    after the FS0=16 read, the FS1=32 A0 read lands at the wrong bit offset → wrong low-16).
+    This is the SAME field-size family as the ANDI bug (P0003) — the `*Rs+,Rd,F` field-load
+    pointer step is `A0005` (STATUS.md high-risk #2). **BUT one clue complicates the simple
+    pointer-step theory: A1 reads CORRECTLY (`0x000F0186`) from the table, and A0.X=`0xFDBC`
+    is NOT any value in that ROM region** (`0202 0005 000f 0186 000f 0202 0186 000f`). So A0's
+    low-16 comes from a *different* source — either our sim reaches the line-setup via a
+    different path/caller than MAME's `fff4dbb0`, or A0 is a stale/miscomputed value. **Next
+    (working probe): confirm whether our sim even fetches `fff4dbb0`/`fff4dc00`; if yes, dump
+    A9+mem_size+mem_rdata for the three table reads and diff vs MAME (16@..620, 32@..630,
+    32@..650); if no, trace where our A0 actually gets `0x...FDBC`.** (Scratch probe TBs
+    `tb_yunit_ffwd2`/`tb_yunit_tblread` had a finicky inject that printed nothing — the
+    heartbeat not firing suggests the injected always-block was malformed; re-do cleanly.)
 
 3. Inputs (`0x01C00000` `input_r`) / CMOS (`0x01400000`), then **sound**:
    `rtl/sound/williams_cvsd/williams_cvsd_board.vhd` (6809+jt51+hc55564+PIA; map == Y-unit)
