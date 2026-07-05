@@ -63,6 +63,19 @@ module yunit_top
   output logic [31:0] pc_dbg,
   output logic        illegal_dbg
 );
+  // Hold the CPU / memory / video in reset until the SDRAM controller has finished
+  // its power-up init (the real MiSTer pattern: the core waits for SDRAM ready +
+  // ROM load). Without this the CPU's first fetch rises DURING init and the phy's
+  // rising-edge accept misses it -> the held request deadlocks. The SDRAM phy +
+  // arbiter run on the raw `rst` so init can proceed while the core is held.
+  // Sticky + X-safe: latch 1 once the phy asserts ready; if(X) doesn't take.
+  logic sdram_phy_ready, sdram_ready;
+  always_ff @(posedge clk) begin
+    if (rst) sdram_ready <= 1'b0;
+    else if (sdram_phy_ready) sdram_ready <= 1'b1;
+  end
+  wire  core_rst = rst | ~sdram_ready;
+
   // ---- CPU <-> memory interface ----------------------------------------------
   logic mem_req, mem_we;
   logic [ADDR_WIDTH-1:0]       mem_addr;
@@ -72,7 +85,7 @@ module yunit_top
   core_state_t state_w; instr_word_t instr_w;
 
   tms34010_core u_core (
-    .clk(clk), .rst(rst),
+    .clk(clk), .rst(core_rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size),
     .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .state_o(state_w), .pc_o(pc_dbg), .instr_word_o(instr_w),
@@ -94,7 +107,7 @@ module yunit_top
   logic vblank_irq;
 
   yunit_memsys #(.ROM_HEX(ROM_HEX)) u_sys (
-    .clk(clk), .rst(rst),
+    .clk(clk), .rst(core_rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size),
     .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
@@ -119,7 +132,7 @@ module yunit_top
     .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP),
     .DISP_ROW0(DISP_ROW0), .NCOL(512)
   ) u_video (
-    .clk(clk), .rst(rst), .ce_pix(ce_pix),
+    .clk(clk), .rst(core_rst), .ce_pix(ce_pix),
     .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
     .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
@@ -128,7 +141,7 @@ module yunit_top
 
   // ---- palette mirror (video read port) --------------------------------------
   yunit_palram #(.AW(13)) u_pal (
-    .clk(clk), .rst(rst),
+    .clk(clk), .rst(core_rst),
     .we_a(palv_we_a), .aa(palv_aa), .awd(palv_awd),
     .we_b(palv_we_b), .ba(palv_ba), .bwd(palv_bwd),
     .raddr({1'b0, pal_raddr}), .rdata(pal_rdata));
@@ -158,6 +171,7 @@ module yunit_top
   sdram_phy #(.CAS(2), .RASCAS(3), .TRP(3), .TRFC(9), .REFRESH_IV(780)) u_phy (
     .clk(clk), .init(sd_init),
     .addr(sd_addr), .din(sd_din), .be(sd_be), .rd(sd_rd), .wr(sd_wr), .dout(sd_dout), .ack(sd_ack),
+    .ready(sdram_phy_ready),
     .SDRAM_DQ(SDRAM_DQ), .SDRAM_A(SDRAM_A), .SDRAM_BA(SDRAM_BA),
     .SDRAM_DQML(SDRAM_DQML), .SDRAM_DQMH(SDRAM_DQMH),
     .SDRAM_nCS(SDRAM_nCS), .SDRAM_nRAS(SDRAM_nRAS), .SDRAM_nCAS(SDRAM_nCAS),

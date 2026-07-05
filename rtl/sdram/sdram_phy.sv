@@ -25,6 +25,7 @@ module sdram_phy #(
   input  logic         wr,
   output logic [15:0]  dout,
   output logic         ack,
+  output logic         ready,             // high once power-up init completes (safe to issue)
   // MT48LC16M16 pins
   inout  wire  [15:0]  SDRAM_DQ,
   output logic [12:0]  SDRAM_A,
@@ -52,7 +53,7 @@ module sdram_phy #(
   logic [3:0]  istep;              // init micro-step: PRE, REF, REF, LOADMODE
   logic [3:0]  wait_cnt;
   logic [15:0] ref_cnt;
-  logic        reqd;                // for edge-accept
+  logic        served;             // serve-once-per-assertion (survives refresh preemption)
   logic        is_wr;
   logic [24:0] a_l; logic [15:0] d_l; logic [1:0] be_l;
   logic [3:0]  cmd;
@@ -69,12 +70,12 @@ module sdram_phy #(
     dq_oe   <= 1'b0;
     ack     <= 1'b0;
     SDRAM_A <= 13'd0; SDRAM_BA <= 2'd0; SDRAM_DQML <= 1'b0; SDRAM_DQMH <= 1'b0;
-    reqd    <= (rd | wr);
+    if (!(rd | wr)) served <= 1'b0;   // rearm when the requester drops its line (per contract)
     init_d  <= init;
     if (ref_cnt != 0) ref_cnt <= ref_cnt - 1'b1;
 
     if (init & ~init_d) begin                     // rising edge of init -> power-up
-      st <= S_PWR; pwr_cnt <= 16'd20000;          // ~100us+ @100MHz
+      st <= S_PWR; pwr_cnt <= 16'd20000; ready <= 1'b0;   // ~100us+ @100MHz
     end else case (st)
       // -------- power-up wait, then the init command sequence --------
       S_PWR: if (pwr_cnt != 0) pwr_cnt <= pwr_cnt - 1'b1;
@@ -87,14 +88,15 @@ module sdram_phy #(
           4'd1: begin cmd<=CMD_REFRESH;                     wait_cnt<=TRFC[3:0]; istep<=4'd2; end
           4'd2: begin cmd<=CMD_REFRESH;                     wait_cnt<=TRFC[3:0]; istep<=4'd3; end
           4'd3: begin cmd<=CMD_LOADMODE; SDRAM_A<=MODE; SDRAM_BA<=2'd0; wait_cnt<=4'd3; istep<=4'd4; end
-          default: begin ref_cnt<=REFRESH_IV[15:0]; st<=S_IDLE; end
+          default: begin ref_cnt<=REFRESH_IV[15:0]; st<=S_IDLE; ready<=1'b1; end  // init done
         endcase
       end
       // -------- idle: refresh has priority, then a pending access --------
       S_IDLE: begin
         if (ref_cnt == 0) begin
           cmd <= CMD_REFRESH; wait_cnt <= TRFC[3:0]; ref_cnt <= REFRESH_IV[15:0]; st <= S_REF;
-        end else if ((rd | wr) & ~reqd) begin        // edge-accept a new access
+        end else if ((rd | wr) & ~served) begin      // accept a not-yet-served access (held or pulsed)
+          served <= 1'b1;                             // (survives a refresh preempting the accept)
           a_l <= addr; d_l <= din; be_l <= be; is_wr <= wr;
           cmd <= CMD_ACTIVE; SDRAM_A <= a_row; SDRAM_BA <= a_bank;
           wait_cnt <= RASCAS[3:0] - 4'd1; st <= S_ACT;
