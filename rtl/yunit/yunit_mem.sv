@@ -94,6 +94,16 @@ module yunit_mem
   input  logic [8:0]            erase_row0,    // first DISPLAYED VRAM row
   input  logic [9:0]            erase_lines,   // visible scanline count
   output logic                  erase_busy
+`ifdef USE_EXT_GFX
+  // Phase 6 W1: external gfx read (SDRAM-backed). The unpacked gfx array is 1.5 MB
+  // and OOMs Quartus as on-chip RAM, so the CPU gfx-window read (R_GFX; boot ROM-
+  // checksum only — the blitter already reads gfx via yunit_dma.src_*) is fetched
+  // byte-by-byte through the arbiter/SDRAM instead. Same byte address space as src_*.
+  , output logic        gfx_rd      // read request (held until gfx_rack)
+  , output logic [23:0] gfx_raddr   // gfx byte address
+  , input  logic [7:0]  gfx_rdata   // gfx byte
+  , input  logic        gfx_rack    // data-valid strobe
+`endif
 );
 
   // ---- Region encoding --------------------------------------------------
@@ -116,7 +126,9 @@ module yunit_mem
   logic [15:0] ram  [0:RAM_WORDS-1];
   logic [15:0] vram [0:VRAM_WORDS-1];    // local_videoram: 512x512 pixels, {palette_hi, pixel_lo}
   logic [15:0] pal  [0:PAL_WORDS-1];     // palette RAM (xRGB1555)
+`ifndef USE_EXT_GFX
   logic  [7:0] gfx  [0:GFX_PIXELS-1];    // unpacked gfx ROM (1 byte/pixel, 6bpp); CPU window @0x02000000
+`endif
 
   // Y-unit VRAM planar access state (MAME midyunit_v.cpp control_w / vram_r/w).
   logic        videobank = 1'b0;         // CONTROL bit 5: 1 = pixel plane, 0 = palette-base plane
@@ -143,14 +155,23 @@ module yunit_mem
     for (int i = 0; i < VRAM_WORDS; i++) vram[i] = 16'h0000;
     for (int i = 0; i < PAL_WORDS;  i++) pal[i]  = 16'h0000;
     for (int i = 0; i < CMOS_WORDS; i++) nvram[i] = 16'h0000;
-    for (int i = 0; i < GFX_PIXELS; i++) gfx[i]  = 8'h00;
     $readmemh(ROM_HEX, rom);
+`ifndef USE_EXT_GFX
+    for (int i = 0; i < GFX_PIXELS; i++) gfx[i]  = 8'h00;
     $readmemh(GFX_HEX, gfx);   // unpacked gfx ROM; harmless no-op if the file is absent
+`endif
   end
 `endif
 
   // ---- Request latch / FSM ---------------------------------------------
+`ifdef USE_EXT_GFX
+  typedef enum logic [1:0] { M_IDLE, M_ACK, M_GFX } mstate_t;
+  logic [23:0] gfx_base;      // byte addr of the 3-word (6-byte) window
+  logic [2:0]  gfx_cnt;       // 0..5 fetch counter
+  logic [7:0]  gfx_buf [0:4]; // bytes 0..4 (byte 5 = gfx_rdata on the last cycle)
+`else
   typedef enum logic [0:0] { M_IDLE, M_ACK } mstate_t;
+`endif
   mstate_t state;
 
   logic [31:0] a_q;
@@ -243,8 +264,12 @@ module yunit_mem
         // MAME gfxrom_r (midyunit_v.cpp:116): offset*=2 (word->byte-pair);
         // return gfx[2*rel] | gfx[2*rel+1]<<8. Unpacked 1 byte/pixel.
         rel = gw - WB_GFX;
+`ifndef USE_EXT_GFX
         if (((rel << 1) + 28'd1) < GFXPIXW)
           read_word = {gfx[(rel << 1) + 28'd1], gfx[rel << 1]};
+`endif
+        // USE_EXT_GFX: R_GFX reads are served by the M_GFX external fetch (below),
+        // not read_word — this returns 0 and is never used for R_GFX.
       end
     end
   endfunction
@@ -253,6 +278,9 @@ module yunit_mem
   wire [47:0] rmask = (48'd1 << sz) - 48'd1;         // sz low bits
   wire [47:0] smask = rmask << boff;                 // field in place
   wire [5:0]  lastb = boff + sz - 6'd1;              // top bit (<=46)
+`ifdef USE_EXT_GFX
+  assign gfx_raddr = gfx_base + 24'(gfx_cnt);        // current fetch byte address
+`endif
 
   // The 48-bit window and merged write value are computed SEQUENTIALLY inside
   // M_ACK (below), NOT as continuous assigns: a continuous assign that reads a
@@ -278,6 +306,9 @@ module yunit_mem
       snd_reset  <= 1'b1;   // board held in reset until the game's first
                             // latch write with D[8]=1 releases it (MAME model)
       er_run     <= 1'b0;
+`ifdef USE_EXT_GFX
+      gfx_rd     <= 1'b0;
+`endif
     end else begin
       // Blitter VRAM write (independent of the CPU access FSM). The blitter
       // never writes the same pixel the CPU is mid-accessing (the CPU polls
@@ -344,6 +375,18 @@ module yunit_mem
           end
         end
         M_ACK: begin
+`ifdef USE_EXT_GFX
+          // External gfx read (R_GFX, read only): fetch the 6 window bytes
+          // (words widx..widx+2 -> consecutive gfx bytes) over gfx_rd/gfx_rack,
+          // then complete. All other regions/writes take the normal path below.
+          if (region == R_GFX && !we_q) begin
+            mem_ack  <= 1'b0;                          // hold ack until fetched
+            gfx_base <= 24'((widx - WB_GFX) << 1);     // byte addr of word0 low byte
+            gfx_cnt  <= 3'd0;
+            gfx_rd   <= 1'b1;
+            state    <= M_GFX;
+          end else begin
+`endif
           mem_ack <= 1'b1;
           // Sample the 3-word window FRESH from committed memory this cycle.
           win_s    = {read_word(region, widx + 28'd2),
@@ -438,7 +481,32 @@ module yunit_mem
             mem_rdata <= 32'((win_s >> boff) & rmask);
           end
           state <= M_IDLE;
+`ifdef USE_EXT_GFX
+          end  // else (non-gfx / write path)
+`endif
         end
+`ifdef USE_EXT_GFX
+        M_GFX: begin
+          // Fetch 6 consecutive gfx bytes; assemble the 48-bit window (word N =
+          // {hi=byte[2N+1], lo=byte[2N]}), then extract the field. gfx_raddr is
+          // driven combinationally (= gfx_base+gfx_cnt); req/ack with a 1-cycle gap
+          // (deassert gfx_rd on ack) so ANY SDRAM read latency works, not just 0.
+          if (gfx_rack) begin
+            gfx_rd <= 1'b0;                            // consumed -> gap before next req
+            if (gfx_cnt == 3'd5) begin
+              mem_ack   <= 1'b1;
+              mem_rdata <= 32'((({gfx_rdata, gfx_buf[4], gfx_buf[3],
+                                  gfx_buf[2], gfx_buf[1], gfx_buf[0]} >> boff) & rmask));
+              state     <= M_IDLE;
+            end else begin
+              gfx_buf[gfx_cnt] <= gfx_rdata;
+              gfx_cnt          <= gfx_cnt + 3'd1;
+            end
+          end else if (!gfx_rd) begin
+            gfx_rd <= 1'b1;                            // (re)issue request for gfx_cnt
+          end
+        end
+`endif
         default: begin
           state   <= M_IDLE;
           mem_ack <= 1'b0;
