@@ -16,6 +16,7 @@ case "$TB" in
   tb_yunit_dma) SRC+=( "$ROOT/rtl/yunit/yunit_dma.sv" ) ;;
   tb_yunit_dma_matrix) SRC+=( "$ROOT/rtl/yunit/yunit_dma.sv" ) ;;
   tb_yunit_mem) SRC+=( "$ROOT/rtl/yunit/yunit_mem.sv" ) ;;
+  tb_yunit_autoerase) SRC+=( "$ROOT/rtl/yunit/yunit_mem.sv" ) ;;
   tb_yunit_memsys) SRC+=( "$ROOT/rtl/yunit/yunit_mem.sv" "$ROOT/rtl/yunit/yunit_dma.sv" \
                           "$ROOT/rtl/yunit/yunit_memsys.sv" ) ;;
 esac
