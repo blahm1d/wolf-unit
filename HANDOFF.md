@@ -2,7 +2,24 @@
 
 **Frontier (2026-07-05 PM):** The **custom-chip self-test (`FFF4E570`) PASSES, matching MAME** and the boot **runs into MAIN CODE (`FFE0F8A0`) with ALL 31 registers matching MAME exactly** (`sim/tb_yunit_derail.sv` full-regfile diff). Six fixes this session: real gfx-ROM wired to the CPU window `@0x02000000` + blit source (`sim/make_gfx_hex.py`); `yunit_memsys` DMA FSM splits a 32-bit field write across two regs (WIDTH+HEIGHT); **P0008** (SUBI/CMPI one's-complement immediate); **P0009** (PIXBLT leaves SADDR short by pitch−width — fixed B0); **P0010** (PIXBLT XY-dest writes DADDR back linear instead of XY — fixed B2). **NOW the derail is a pure MAIN-CODE divergence, decoupled from register state:** our main-code PC sequence matches MAME **exactly for 1453 instructions** from `FFE0F8A0`, then splits at **`ffea9090: JRLS FFEA90C0h`** (after `CMP A10,A0`) — MAME takes it, we fall through → eventually a bad `MMFM`/`RETS` at `ffeaa6b0` → derail (`fff0a78a`, cyc 1745583, constant across all reg fixes). The split is driven by **A0**: in a string/counter routine (`ffea95c0` loop → `ffea9620 MOVE A10,A0` → `ffea9630` down-count loop calling `ffea8fa0`→`ffea9080`), A0 ends up wrong vs MAME. **Methodology note (hard-won): do NOT blind-skip routines to fast-forward** — a naive `EXGPC B5` skip of the whole ROM-checksum left registers/stack in a state that *looked* like a core bug (register-diff at `FFE0F8A0` proved it an artifact); the fast-forward must preserve the routine's side-effects (descriptor walk + display) and short-circuit only the slow inner loop, then be verified with a register-diff at the next checkpoint.
 
-**Open frontier (main-code A0 divergence → derail):** All 31 regs match MAME at `FFE0F8A0`, so this is either a 4th core-instruction bug or a MEMORY divergence (a string/RAM/CMOS location the fast-forward left different). NEXT (register-diff method, now CLEAN since start-state matches): trace both our sim and MAME from `FFE0F8A0` and find where **A0** first diverges (our `sim/tb_yunit_derail.sv` already logs the main-code PC sequence via `PCSEQ` on `CORE_FETCH` entry, and an A0-write ring; MAME golden = `dbg_seq.txt`/`dbg_jrls.txt` recipes → `maincode.tr`). The nested call tree to inspect is `ffea8f40`/`ffea8df0`/`ffeaa130`/`ffeaa5d0` (the string routine that feeds A0). If A0 is read from memory (`MOVB *A6`), check whether the source string/RAM differs (fast-forward/POST-skip artifact) vs a computed value (core bug). Fast-forwards live in `sim/make_ffwd_hex.py` (POST + state-faithful ROM-checksum + post-test delay-loop). Everything below is written for a fresh instance to pick up from here.
+**Open frontier (A0 = a code address popped from the stack → derail):** All 31 regs
+match MAME at `FFE0F8A0`. The main-code PC sequence matches MAME for 1453 instrs,
+then at `ffea9090: JRLS` our **A0 = `0xFFEA57B0` (a CODE address) where MAME has a
+small count (≤0x0a)**, so `A0 > A10` → JRLS falls through → derail. **A0's bad value
+is POPPED from the stack** by `MMFM SP,A0,A4,A6,A7` at `ffea8f70` (measured via the
+A0-write ring in `tb_yunit_derail.sv`: last write is at the `MMFM`/`RETS`). The SAME
+`0xFFEA57B0` is popped in the final derail `MMFM` at `ffeaa6b0`. So A0's saved stack
+SLOT holds a code/return address instead of the count — a **stack-layout / MMFM-MMTM
+corruption**, not the string data. NEXT: (1) find the matching `MMTM` prologue that
+pushed A0 for this routine (`ffea8f40` family) and check the core's MMTM/MMFM
+register-mask **order + count** (does a non-contiguous mask like `A0,A4,A6,A7` push/pop
+to the right offsets? the boot used mostly contiguous masks, so a non-contiguous one
+may expose an ordering bug); (2) OR A0 was already `0xFFEA57B0` *before* the push —
+trace back where A0 gets a code address. This is the same register-diff method that
+found P0008/P0009/P0010; the start-state now matches MAME so the diff is clean.
+`tb_yunit_derail.sv` has the tooling (`PCSEQ` logger on `CORE_FETCH`, A0/B0 write
+rings, full-regfile dump, first-illegal pinpoint). Fast-forwards: `sim/make_ffwd_hex.py`.
+Everything below is written for a fresh instance to pick up from here.
 
 ---
 

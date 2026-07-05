@@ -64,10 +64,13 @@ module tb_yunit_derail;
   // one-shot capture at the JRLS divergence (ffea9090) after CMP A10,A0
   logic jrls_cap=0;
   always @(posedge clk) if(!rst && !done && seq_on) begin
-    if (pc_w==32'hFFEA9080 && !jrls_cap && state_w==CORE_FETCH) begin
+    // capture the DIVERGENT JRLS: the ffea9090 that FALLS THROUGH (C|Z==0 -> A0>A10)
+    if (pc_w==32'hFFEA9090 && !jrls_cap && state_w==CORE_FETCH
+        && !(u_core.u_status_reg.c_o | u_core.u_status_reg.z_o)) begin
       jrls_cap <= 1'b1;
-      $display("== ffea9080 (first hit): A0=%08x A10=%08x  (MAME A0=00000000 A10=0000000a)",
-        u_core.u_regfile.a_regs[0], u_core.u_regfile.a_regs[10]);
+      $display("== DIVERGENT JRLS@ffea9090 (falls through): A0=%08x A10=%08x N=%0b C=%0b Z=%0b",
+        u_core.u_regfile.a_regs[0], u_core.u_regfile.a_regs[10],
+        u_core.u_status_reg.n_o, u_core.u_status_reg.c_o, u_core.u_status_reg.z_o);
       $display("-- last 16 A0 writes (pc -> value), oldest->newest --");
       for (int i=0;i<16;i++)
         if (a0ring_v[(a0rp+i)%16]!==32'h0 || a0ring_pc[(a0rp+i)%16]!==32'h0)
