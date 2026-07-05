@@ -12,18 +12,18 @@ module sdram_chip #(parameter int CAS = 2)(
   input  logic        nCS, nRAS, nCAS, nWE, CKE,
   input  logic        clk
 );
-  logic [15:0] mem [0:(1<<16)-1];
+  logic [15:0] mem [0:(1<<21)-1];      // bank 0, rows 0..0xFFF (covers the arbiter's word map)
   logic [12:0] openrow [0:3];
   integer i;
   logic [15:0] rlatch; logic [3:0] rcnt;   // read data + drive window (generous; HW does exact CAS)
   assign DQ = (rcnt != 0) ? rlatch : 16'hZZZZ;
 
   wire [3:0] cmd = {nCS, nRAS, nCAS, nWE};
-  function automatic logic [15:0] lin(input logic [1:0] ba, input logic [8:0] col);
-    lin = {openrow[ba][6:0], col};      // small linear addr (low rows) for the test model
+  function automatic logic [20:0] lin(input logic [1:0] ba, input logic [8:0] col);
+    lin = {openrow[ba][11:0], col};     // {row[11:0], col[8:0]} (bank folded into rows for the model)
   endfunction
 
-  initial begin for (i=0;i<(1<<16);i++) mem[i]=16'h0000; rcnt=4'd0; end
+  initial begin for (i=0;i<(1<<21);i++) mem[i]=16'h0000; rcnt=4'd0; end
 
   always @(posedge clk) begin
     if (rcnt != 0) rcnt <= rcnt - 1'b1;
