@@ -90,8 +90,48 @@ look scary are per-RUN not per-frame (MEASURE ran 5.5 M cyc ≈ 7.5 frames). Lik
 40 MHz (34010 effective ~6 MHz); if the frame/timing gate shows a budget problem, optimise
 (single-word RAM-read shortcut, 1–2 cyc autoerase pipeline, or faster memory clock).
 
-**REMAINING W1:** wire the real `sdram.sv` + a 2-reader arbiter (yunit_mem ext port +
-blitter src port) + ioctl loader + a behavioral SDRAM model; run the integrated
-tb_yunit_frame with all four HW guards → byte-identical VRAM/pal dump vs baseline (the
-ultimate W1 gate). Then full-core `quartus_map` + real resource numbers + right-size
-RAM/CMOS if over 5.53 Mbit M10K.
+## W1f/W1d CONCRETE DESIGN (2026-07-05, research-validated — VRAM→SDRAM)
+
+**Confirmed the way** (see the research conclusion in the memory topic file): VRAM is
+genuinely 4Mbit (MAME midyunit_v.cpp:47 `0x80000/2` uint16; 6-bit pen uses both bytes),
+848 M10K > 553 measured, and this repo's own roadmap always planned VRAM→SDRAM. Use
+DEDICATED SDRAM not shared DDR3 (the vector cores proved RMW-over-DDR drops ~75% of
+pixels). RAM/PAL/CMOS STAY BRAM (fit; templates infer). No RAM right-size needed.
+
+**Target: the 128 MB SDRAM module (standard MiSTer).** The vendored darfpga sdram.sv is
+8-bit-write → replace with a 16-bit-word SDRAM controller (standard jotego/darfpga
+`sdram.v`: 16-bit `din/dout`, `addr` word, `req`/`ack` or `rd`/`we`+ready, ~CAS2, banks).
+
+**SDRAM contents:** gfx (1.5MB, RO) + program ROM (256KB, RO) + VRAM (512KB, R/W). ~2.25MB
+of the 128MB. Byte map: gfx@0, ROM@0x180000, VRAM@0x1C0000 (all word-addressable).
+
+**Arbiter — 4 requesters onto 1 SDRAM port** (`rtl/sdram/yunit_sdram_arb.sv`, new):
+| ch | who | pattern | priority |
+|----|-----|---------|----------|
+| A | CPU field engine (yunit_mem ext port) | R_GFX/R_ROM read + VRAM RMW read/write, random, 16-bit | med |
+| B | blitter src read (yunit_memsys src_*) | gfx read, streaming | med |
+| C | video scanout | **ROW BURST** read (MAME:173 shift-reg: whole row 512-1024 words at once) → BRAM line-buffer, shift out per-pixel | HIGH (guaranteed slot, real-time) |
+| D | ioctl loader | boot-time write of gfx+ROM (VRAM starts cleared) | boot-only |
+2-FF sync across clk domains (CPU ~40MHz / SDRAM ~100MHz / video pixel-clk).
+
+**VRAM engine change (USE_HW_VRAM):** keep the byte-lane FIELD MATH + FSM SHAPE, but the
+backing 2-port BRAM → SDRAM req/ack (latency-tolerant, like the proven gfx M_GFX fetch).
+The current engine assumes 1-cyc 2-port BRAM (reads e0+e1 same cycle); SDRAM is 1-port
+multi-cycle → SERIALIZE the 2 entry reads + WAIT on ack (adopt the gfx req/ack-with-gap
+so ANY latency works). Scanout moves from per-pixel to ROW-BURST + line-buffer (matches
+the 34010 shift register — burst-friendly, hides latency).
+
+**Build order (each sim-gated byte-identical before the next):**
+1. `sim/sdram_model.sv` — behavioral 16-bit SDRAM (word array, req/ack, param LATENCY) +
+   `rtl/sdram/sdram16.v` (real controller, synth) sharing the same req/ack contract.
+2. `rtl/sdram/yunit_sdram_arb.sv` — the 4-channel arbiter; unit TB (contention, no starve).
+3. VRAM engine → SDRAM req/ack (serialized entry reads, latency-tolerant). Re-run
+   tb_yunit_hwvram + tb_yunit_autoerase against the behavioral model at LATENCY=1 AND
+   LATENCY=6 → both byte-identical (proves latency tolerance).
+4. Scanout row-burst line-buffer (`yunit_video` read side) → burst from arbiter ch C.
+5. Wire gfx/ROM external ports + blitter src through the arbiter (they already req/ack).
+6. Integrated tb_yunit_frame (all HW guards + behavioral SDRAM) → byte-identical VRAM/pal
+   dump vs the BRAM baseline = THE W1 gate. Then full-core quartus_map/fit/sta.
+
+**Reliability ladder note:** comparable cores fit on the same DE10 (Coin-Op Collection's
+paywalled Y/Z/T-unit) — external VRAM is a solved problem; this is the open version.
