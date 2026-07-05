@@ -23,8 +23,9 @@ def rgb(c):
     r5=(c>>10)&0x1F; g5=(c>>5)&0x1F; b5=c&0x1F; ex=lambda v:(v<<3)|(v>>2)
     return (ex(r5),ex(g5),ex(b5))
 d=sys.argv[1] if len(sys.argv)>1 else "sim/build"
-vram=read_memh(f"{d}/vram_dump.hex", 0x40000)
-pal =read_memh(f"{d}/pal_dump.hex",  0x2000)
+suf=sys.argv[2] if len(sys.argv)>2 else "dump"   # e.g. precoin/postcoin/poststart
+vram=read_memh(f"{d}/vram_{suf}.hex", 0x40000)
+pal =read_memh(f"{d}/pal_{suf}.hex",  0x2000)
 palf=[0]*4096
 for off in range(0x2000):
     if pal[off]: palf[off & 0xfff]=pal[off]   # fold to pens
@@ -34,5 +35,5 @@ for i,w in enumerate(vram):
     r,g,b=rgb(palf[pen6(w)&0xFFF]); o=i*3; buf[o]=r; buf[o+1]=g; buf[o+2]=b
 from PIL import Image
 img=Image.frombytes("RGB",(W,H),bytes(buf))
-img.crop((0,10,512,258)).save(f"{d}/frame.png")     # stdres visible-ish crop
-print(f"wrote {d}/frame.png")
+img.crop((0,10,512,258)).save(f"{d}/frame_{suf}.png")   # stdres visible-ish crop
+print(f"wrote {d}/frame_{suf}.png")

@@ -18,7 +18,7 @@ module tb_snd_board;
   logic [31:0] dbg;
 
   williams_cvsd_board u_board (
-    .clock_12(clk), .reset(rst),
+    .clock_12(clk), .reset(rst), .reset_pon(rst),
     .sound_select(snd_select), .sound_trig(snd_trig),
     .pia_audio(pia_audio), .speech_out(speech_out),
     .ym2151_left(ym_l), .ym2151_right(ym_r),
@@ -88,14 +88,17 @@ module tb_snd_board;
     $display("[cmd 0x%02x sent @%0t]", cmd, $time);
   endtask
 
+  int CMD_AT_MS = 60;
   initial begin
     if ($value$plusargs("RUN_MS=%d", RUN_MS)) ;
+    if ($value$plusargs("CMD_AT_MS=%d", CMD_AT_MS)) ;
     // power-on: hold board reset 10 us, then release and let the 6809 boot
     repeat (120) @(posedge clk);
     rst = 1'b0;
     $display("[reset released]");
-    // 6809 init: give it 60 ms (~120k instructions at 2 MHz)
-    repeat (720000) @(posedge clk);
+    // idle before the command (default 60 ms; +CMD_AT_MS=1900 mimics the e2e's
+    // ~1.9 s idle to test whether the timebase dies with age)
+    repeat (CMD_AT_MS*12000) @(posedge clk);
     $display("[sending COIN command 0x50]");
     latch_cmd(8'h50);
     // let it play

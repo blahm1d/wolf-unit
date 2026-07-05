@@ -34,9 +34,11 @@ module tb_yunit_sound;
   // The sound board: reset = system reset OR the game-controlled latch reset.
   logic [7:0]  pia_audio; logic [15:0] speech_out;
   logic signed [15:0] ym_l, ym_r; logic [31:0] snd_dbg;
-  wire board_reset = rst | snd_reset;
+  // MAME-faithful: the game's latch reset (bit8) halts only the 6809+bank;
+  // the system power-on reset initializes the whole board once.
+  wire board_reset = rst | snd_reset;   // (kept for the BRST log)
   williams_cvsd_board u_board (
-    .clock_12(clk), .reset(board_reset),
+    .clock_12(clk), .reset(snd_reset), .reset_pon(rst),
     .sound_select(snd_select), .sound_trig(snd_trig),
     .pia_audio(pia_audio), .speech_out(speech_out),
     .ym2151_left(ym_l), .ym2151_right(ym_r),
@@ -45,6 +47,42 @@ module tb_yunit_sound;
 
   int cyc=0; logic coined=0;
   always @(posedge clk) if(!rst) cyc<=cyc+1;
+  // 6809 diagnostics: trace the first fetches after the FINAL reset release,
+  // and a region histogram after the coin (is the 6809 alive? does it touch
+  // the PIA/CVSD/page after the command?).
+  logic [15:0] a_p=16'h0; int n_alog=0; logic brst_p=1'b1;
+  int h_rom=0,h_ram=0,h_pia=0,h_ym=0,h_cvsd=0,h_page=0,h_dist=0, hwin=0;
+  always @(posedge clk) if(!rst) begin
+    if (board_reset!==brst_p) begin
+      $display("[BRST cyc=%0d] board_reset %0b -> %0b", cyc, brst_p, board_reset);
+      if (board_reset==1'b0) n_alog<=0;   // re-arm the fetch trace on release
+    end
+    brst_p<=board_reset;
+    if (!board_reset && snd_dbg[15:0]!==a_p) begin
+      if (n_alog<10) begin
+        $display("[6809 cyc=%0d addr=%04x di=%02x]", cyc, snd_dbg[15:0], snd_dbg[23:16]);
+        n_alog<=n_alog+1;
+      end
+      h_dist<=h_dist+1;
+      casez (snd_dbg[15:13])
+        3'b000: h_ram<=h_ram+1;
+        3'b001: h_ym<=h_ym+1;
+        3'b010: h_pia<=h_pia+1;
+        3'b011: begin if (snd_dbg[15:11]==5'b01111) h_page<=h_page+1; else h_cvsd<=h_cvsd+1; end
+        default: h_rom<=h_rom+1;
+      endcase
+    end
+    a_p<=snd_dbg[15:0];
+    if (cyc>23900000) begin
+      hwin<=hwin+1;
+      if (hwin==120000) begin
+        hwin<=0;
+        $display("[SNDHIST cyc=%0d] dist=%0d rom=%0d ram=%0d pia=%0d ym=%0d cvsd=%0d page=%0d",
+                 cyc, h_dist, h_rom, h_ram, h_pia, h_ym, h_cvsd, h_page);
+        h_rom=0;h_ram=0;h_pia=0;h_ym=0;h_cvsd=0;h_page=0;h_dist=0;
+      end
+    end
+  end
   // log latch activity + board reset transitions
   logic snd_reset_p=1'b1; logic [7:0] sel_p=8'h0; logic trig_p=1'b0;
   always @(posedge clk) if(!rst) begin

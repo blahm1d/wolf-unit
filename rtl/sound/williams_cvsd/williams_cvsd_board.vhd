@@ -51,7 +51,14 @@ use ieee.numeric_std.all;
 entity williams_cvsd_board is
 port(
  clock_12     : in std_logic;
+ -- MAME-faithful reset split (williamssound.cpp reset_write / device_reset):
+ -- the game-controlled sound-reset line halts ONLY the 6809 (+ returns the
+ -- bank register to 0). The YM2151 / PIA / CVSD are NOT on that line — they
+ -- reset only at power-on. Drive `reset` from the game latch (bit8) and
+ -- `reset_pon` from the system power-on reset. (Tie them together to get the
+ -- old whole-board behavior.)
  reset        : in std_logic;
+ reset_pon    : in std_logic;
  
  sound_select : in std_logic_vector(7 downto 0);
  sound_trig   : in std_logic;
@@ -209,11 +216,15 @@ begin
 	if rising_edge(clock_12) then 
 		dbg_out(15 downto 0) <= cpu_addr;
 		dbg_out(23 downto 16) <= cpu_di;
+		dbg_out(24) <= ym2151_irq_n;   -- YM timer IRQ (the sound engine's heartbeat)
+		dbg_out(25) <= cpu_firq_n;     -- FIRQ into the 6809 (PIA IRQA <- CA1 <- YM)
+		dbg_out(26) <= cpu_nmi_n;      -- NMI  into the 6809 (PIA IRQB <- CB1 latch)
+		dbg_out(27) <= pia_irqa;       -- raw PIA IRQA
 	end if;
 end process;
 
 -- 
-reset_n    <= not reset;
+reset_n    <= not (reset or reset_pon);  -- 6809 halts on either
 		
 -- make cpu clocks 2MHz (12MHz/6)
 -- in original hardware 2MHz from 8MHz/4
@@ -291,9 +302,9 @@ cpu_di <=
 	X"00";
 	
 -- page register, cvsd clock and data
-process (reset, clock_12)
+process (reset, reset_pon, clock_12)
 begin
-	if reset='1' then
+	if (reset or reset_pon)='1' then   -- MAME: reset_write also does bank_select_w(0)
 		page <= "0000";
 		cvsd_data <= '0';
 		cvsd_clk  <= '0';
@@ -407,7 +418,7 @@ pia : entity work.pia6821
 port map
 (	
 	clk       	=> pia_clock,           -- rising edge
-	rst       	=> reset,               -- active high
+	rst       	=> reset_pon,           -- power-on only (MAME: not on the sound-reset line)
 	cs        	=> pia_cs,
 	rw        	=> pia_we_n,            -- write low
 	addr      	=> cpu_addr(1 downto 0),
@@ -477,7 +488,7 @@ end process;
 jt51_if : jt51
 port map (
 
- rst    => reset,         -- reset
+ rst    => reset_pon,     -- power-on only (MAME: YM2151 not on the sound-reset line)
  clk    => clock_12,      -- main clock
  cen    => cen_3p57,      -- clock enable (* direct_enable *)
  cen_p1 => cen_1p78,      -- clock enable at half the speed (* direct_enable *)
