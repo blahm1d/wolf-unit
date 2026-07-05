@@ -57,6 +57,16 @@ module yunit_memsys
   output logic        snd_trig,
   output logic        snd_reset,
 
+  // Autoerase sweep (SQUAD CHARLIE): frame-paced trigger into yunit_mem's
+  // erase engine (MAME midyunit_v.cpp:534-560 semantics; see yunit_mem).
+  // System-level intent: pulse from yunit_video's vblank_irq with
+  // erase_row0 = DISP_ROW0 and erase_lines = V_ACT; Phase-6 form re-paces
+  // this per scanline off the live raster. Left unconnected in legacy TBs.
+  input  logic        erase_start,
+  input  logic [8:0]  erase_row0,
+  input  logic [9:0]  erase_lines,
+  output logic        erase_busy,
+
   // Observability
   output logic        blit_busy
 );
@@ -87,7 +97,9 @@ module yunit_memsys
     .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
     .dma_palette(dma_palette),
     .inputs(inputs),
-    .snd_select(snd_select), .snd_trig(snd_trig), .snd_reset(snd_reset)
+    .snd_select(snd_select), .snd_trig(snd_trig), .snd_reset(snd_reset),
+    .erase_start(erase_start), .erase_row0(erase_row0),
+    .erase_lines(erase_lines), .erase_busy(erase_busy)
   );
 
   yunit_dma u_dma (

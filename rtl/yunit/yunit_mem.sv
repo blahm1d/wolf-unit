@@ -71,7 +71,29 @@ module yunit_mem
   // sees select = D[7:0], CB1 trig = D[9], and reset asserted while D[8]=0.
   output logic [7:0]            snd_select,
   output logic                  snd_trig,
-  output logic                  snd_reset
+  output logic                  snd_reset,
+
+  // ---- Autoerase sweep trigger (MAME midyunit_v.cpp:534-560) -------------
+  // MAME erases each displayed VRAM row right after it is scanned (one row
+  // behind the beam: scanline_update:554 calls autoerase_line(rowaddr-1),
+  // and :558-559 erases the FINAL row via a timer one line later), filling
+  // it with the 512-word pattern the game keeps in VRAM row 510 (even target
+  // rows) / 511 (odd target rows) — autoerase_line:539. Gated on the CONTROL
+  // register /autoerase bit (control_w:235, active LOW, captured below).
+  //
+  // This port is the frame-paced form: pulse erase_start ONCE at the end of
+  // visible scanout with the displayed window (erase_row0 = the rowaddr of
+  // the first visible scanline, erase_lines = visible line count) and the
+  // engine sweeps rows (erase_row0-1) .. (erase_row0+erase_lines-1) mod 512,
+  // which is exactly MAME's per-frame erased set. The Phase-6 (HW-honest)
+  // form is scanline-paced: yunit_video pulses this once per scanline with
+  // erase_row0 = that line's rowaddr, erase_lines = 0 special-cased — or
+  // simply re-uses this engine with a 1-row window per hsync. Left unconnected
+  // (legacy TBs) erase_start floats z and the engine never starts.
+  input  logic                  erase_start,   // 1-clk pulse: run one sweep
+  input  logic [8:0]            erase_row0,    // first DISPLAYED VRAM row
+  input  logic [9:0]            erase_lines,   // visible scanline count
+  output logic                  erase_busy
 );
 
   // ---- Region encoding --------------------------------------------------
@@ -100,6 +122,13 @@ module yunit_mem
   logic        videobank = 1'b0;         // CONTROL bit 5: 1 = pixel plane, 0 = palette-base plane
   logic  [1:0] cmos_page = 2'd0;         // CONTROL bits 7:6: CMOS page (× 0x1000 words)
   logic        autoerase = 1'b0;         // CONTROL ~bit 4: per-frame VRAM auto-erase enable
+
+  // Autoerase engine state (see the erase engine block in the clocked process).
+  logic        er_run  = 1'b0;           // sweep in progress
+  logic  [8:0] er_row;                   // current target row (mod 512)
+  logic  [8:0] er_x;                     // column within the row
+  logic  [9:0] er_left;                  // rows remaining (incl. current)
+  assign erase_busy = er_run;
   logic [15:0] nvram [0:CMOS_WORDS-1];   // battery NVRAM ('cmos' is a Verilog gate-primitive keyword)
   initial begin
     // sim-only preload; ROM_HEX is generated from the user's ROM (see sim/).
@@ -243,12 +272,60 @@ module yunit_mem
       snd_trig   <= 1'b0;
       snd_reset  <= 1'b1;   // board held in reset until the game's first
                             // latch write with D[8]=1 releases it (MAME model)
+      er_run     <= 1'b0;
     end else begin
       // Blitter VRAM write (independent of the CPU access FSM). The blitter
       // never writes the same pixel the CPU is mid-accessing (the CPU polls
       // the blitter and leaves VRAM alone while a blit runs), so a plain
       // per-index store is safe in this functional model.
       if (fb_we) vram[fb_addr] <= fb_wdata;
+
+      // ---- Autoerase engine (MAME midyunit_v.cpp:534-560) ----------------
+      // Per frame, every DISPLAYED row is refilled with the erase pattern the
+      // game maintains in VRAM rows 510 (even rows) / 511 (odd rows):
+      //   autoerase_line (:534): if (m_autoerase_enable && 0 <= line < 510)
+      //     memcpy(&vram[512*line], &vram[512*(510 + (line & 1))], 512 words)
+      // scanline_update (:554) erases rowaddr-1 after each scanned line and
+      // (:558-559) the last visible rowaddr one line later, so the per-frame
+      // erased set = rows (first_rowaddr - 1) .. last_rowaddr = lines+1 rows.
+      // The full 16-bit {palette_hi, pixel_lo} word is copied (memcpy), NOT a
+      // solid fill — rows 510/511 are a game-authored per-column pattern.
+      //
+      // DIVERGENCE NOTE (documented, deliberate): MAME's <510 guard tests the
+      // RAW 34010 rowaddr (tms34010.cpp:1152 rowaddr = dpyadr >> 4, 12 bits)
+      // while the pixel fetch masks it to 9 bits (midyunit_v.cpp:545
+      // (rowaddr<<9) & 0x3fe00). We guard on the MASKED row (skip 510/511
+      // only), so a window that straddles the 512-row wrap (rows 480-511 +
+      // 0-31, seen on this game's boot screens) also erases the wrapped rows
+      // — which is what correct video needs; MAME's raw-value guard would
+      // leave them stale if the raw rowaddr ran past 511. Identical to MAME
+      // whenever the raw window stays within 0..511. The row0-1 = -1 first
+      // call MAME skips (line<0) maps here to masked row 511, which the
+      // 510/511 guard skips — equivalent by construction.
+      //
+      // One pixel per clock (512 clk/row, ~132k clk/frame at 256 lines): a
+      // paced read-copy loop, the same access shape the Phase-6 SDRAM
+      // controller will burst. Ordered AFTER the blitter fb_we store so a
+      // same-cycle collision resolves to the erase (MAME's erase timer also
+      // runs after the blit that raced it).
+      if (er_run) begin
+        if (er_row != 9'd510 && er_row != 9'd511)     // never erase the erase-pattern rows
+          vram[{er_row, er_x}] <= vram[{8'hFF, er_row[0], er_x}]; // src row = 510 | parity
+        if (er_x == 9'd511) begin
+          er_x   <= 9'd0;
+          er_row <= er_row + 9'd1;                    // mod-512 row advance
+          er_left <= er_left - 10'd1;
+          if (er_left <= 10'd1) er_run <= 1'b0;       // that was the last row
+        end else begin
+          er_x <= er_x + 9'd1;
+        end
+      end else if (erase_start === 1'b1 && autoerase && erase_lines != 10'd0) begin
+        // gated on the captured CONTROL /autoerase enable (control_w:235)
+        er_run  <= 1'b1;
+        er_row  <= erase_row0 - 9'd1;                 // one-behind first row (:554)
+        er_x    <= 9'd0;
+        er_left <= erase_lines + 10'd1;               // + the final-line timer row (:558)
+      end
 
       unique case (state)
         M_IDLE: begin
