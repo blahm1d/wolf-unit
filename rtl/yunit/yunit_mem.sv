@@ -257,7 +257,9 @@ module yunit_mem
                          // VRAM clocked BRAM engine (USE_HW_VRAM)
                          M_VRD=4'd7, M_VWR0=4'd8, M_VWR1=4'd9, M_VWW0=4'd10, M_VWW1=4'd11,
                          // VRAM SDRAM engine (USE_SDRAM_VRAM): pulse req -> wait done
-                         M_VSD=4'd12;
+                         M_VSD=4'd12,
+                         // field-engine merge/extract pipeline stage (timing closure @96 MHz)
+                         M_HFIN2=4'd13;
   logic [3:0] state;
 `ifdef YM_EXT_RD
   logic [23:0] gfx_base;      // byte addr of the 3-word (6-byte) window
@@ -466,20 +468,36 @@ module yunit_mem
   wire  [47:0] hwin    = {hval[2]?rd2:16'h0, hval[1]?rd1:16'h0, hval[0]?rd0:16'h0};
   wire  [47:0] hmerged = (hwin & ~smask) | (({16'h0, wd_q} << boff) & smask);
 
+  // ---- merge/extract PIPELINE (timing closure @96 MHz) ------------------------
+  // a_q -> region decode + hidx adder + hval compare + the boff/sz shifts (smask,
+  // wd_q<<boff) is ~12 ns combinational. The shifts are a_q/wd_q-derived and settle
+  // by M_ACK (3 cyc before use), but STA still sees a_q -> merge -> BRAM/mem_rdata/
+  // palv as ONE cycle. Register the settled a_q-derived masks + the read window, then
+  // do the merge/extract from registered values in a new M_HFIN2 stage. Same VALUES,
+  // one cycle later (the CPU is 24 MHz + latency-tolerant via yunit_mem_cdc).
+  logic [47:0] smask_q, rmask_q, wsh_q, hwin_q;   // wsh_q = {16'h0,wd_q} << boff
+  logic [3:0]  boff_q;
+  always @(posedge clk) begin
+    smask_q <= smask; rmask_q <= rmask; boff_q <= boff;
+    wsh_q   <= ({16'h0, wd_q} << boff);
+    hwin_q  <= hwin;                              // valid from M_HFIN (rd* captured by M_HR2)
+  end
+  wire  [47:0] hmerged2 = (hwin_q & ~smask_q) | (wsh_q & smask_q);
+
   // shared engine ports (routed to the active array by hsel below).
   logic [17:0] eng_aa, eng_ba;  logic eng_awe, eng_bwe;  logic [15:0] eng_awd, eng_bwd;
   logic [15:0] eng_aq, eng_bq;
   // combinational engine port control by state (1-cycle BRAM read latency).
   always_comb begin
     eng_aa=hidx[0]; eng_ba=hidx[1]; eng_awe=1'b0; eng_bwe=1'b0;
-    eng_awd=hmerged[15:0]; eng_bwd=hmerged[31:16];
+    eng_awd=hmerged2[15:0]; eng_bwd=hmerged2[31:16];   // pipelined merge
     case (state)
       M_HR1: eng_aa=hidx[2];                          // pre-issue w2 read
-      M_HFIN: if (we_q) begin                         // write-back w0,w1
+      M_HFIN2: if (we_q) begin                        // write-back w0,w1 (pipelined stage)
                eng_aa=hidx[0]; eng_awe=hval[0];
                eng_ba=hidx[1]; eng_bwe=(lastb>=6'd16)&hval[1];
              end
-      M_HW2: begin eng_aa=hidx[2]; eng_awe=(lastb>=6'd32)&hval[2]; eng_awd=hmerged[47:32]; end
+      M_HW2: begin eng_aa=hidx[2]; eng_awe=(lastb>=6'd32)&hval[2]; eng_awd=hmerged2[47:32]; end
       default: ;                                      // M_ACK/M_HR2: read w0,w1 (defaults)
     endcase
   end
@@ -979,10 +997,11 @@ module yunit_mem
           rd2   <= eng_aq;            // ram[hidx2] valid now (masked by hval2 in hwin)
           state <= M_HFIN;
         end
-        M_HFIN: begin
-          // rd0/rd1/rd2 all captured -> hwin/hmerged valid.
+        M_HFIN: state <= M_HFIN2;   // rd*/hwin captured -> hwin_q latches this edge; merge/extract next cycle
+        M_HFIN2: begin
+          // hwin_q + the registered a_q-derived masks are valid -> merge/extract from registers.
           if (we_q) begin
-            // write-back w0,w1 issued combinationally this cycle (eng_awe/bwe).
+            // write-back w0,w1 issued combinationally this cycle (eng_awe/bwe, hmerged2).
             if (lastb >= 6'd32 && hval[2]) begin
               state <= M_HW2;         // need a 3rd write (only 2 ports)
             end else begin
@@ -990,7 +1009,7 @@ module yunit_mem
               state   <= M_IDLE;
             end
           end else begin
-            mem_rdata <= 32'((hwin >> boff) & rmask);   // extract field
+            mem_rdata <= 32'((hwin_q >> boff_q) & rmask_q);   // extract field (pipelined)
             mem_ack   <= 1'b1;
             state     <= M_IDLE;
           end
