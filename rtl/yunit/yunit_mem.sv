@@ -259,7 +259,9 @@ module yunit_mem
                          // VRAM SDRAM engine (USE_SDRAM_VRAM): pulse req -> wait done
                          M_VSD=4'd12,
                          // field-engine merge/extract pipeline stage (timing closure @96 MHz)
-                         M_HFIN2=4'd13;
+                         M_HFIN2=4'd13,
+                         // non-BRAM (INPUT/PROT/CTRL) read extract pipeline stage
+                         M_RDLY=4'd14;
   logic [3:0] state;
 `ifdef YM_EXT_RD
   logic [23:0] gfx_base;      // byte addr of the 3-word (6-byte) window
@@ -645,6 +647,7 @@ module yunit_mem
   // read at the same word index as the previous access would return a stale
   // value. Sampling in the clocked block reads the committed memory each cycle.
   logic [47:0] win_s, merged_s;
+  logic [47:0] win_s_q;   // registered window for the pipelined non-BRAM read extract
   logic [27:0] wrel;                                  // region-relative write base
 
 `ifdef MEASURE_ACCESS
@@ -841,7 +844,6 @@ module yunit_mem
             state   <= we_q ? M_VWR0 : M_VRD;
 `endif
           end else begin
-          mem_ack <= 1'b1;
           // Sample the 3-word window FRESH from committed memory this cycle.
           win_s    = {read_word(region, widx + 28'd2),
                       read_word(region, widx + 28'd1),
@@ -954,10 +956,19 @@ module yunit_mem
               snd_reset  <= ~wd_q[8];
             end
             mem_rdata <= 32'h0;
+            mem_ack   <= 1'b1;         // writes/register-sets complete this cycle
+            state     <= M_IDLE;
           end else begin
-            mem_rdata <= 32'((win_s >> boff) & rmask);
+`ifdef USE_HW_RAM
+            win_s_q <= win_s;          // pipeline the extract (synth timing closure @96 MHz)
+            mem_ack <= 1'b0;
+            state   <= M_RDLY;
+`else
+            mem_rdata <= 32'((win_s >> boff) & rmask);   // functional: 1-cycle read
+            mem_ack   <= 1'b1;
+            state     <= M_IDLE;
+`endif
           end
-          state <= M_IDLE;
           end  // else (functional single-cycle path for non-BRAM regions)
 `ifdef YM_EXT_RD
           end  // else (non-external / write path)
@@ -1017,6 +1028,11 @@ module yunit_mem
         M_HW2: begin                  // 3rd-word write (eng_awe drives hidx2)
           mem_ack <= 1'b1;
           state   <= M_IDLE;
+        end
+        M_RDLY: begin                 // non-BRAM (INPUT/PROT/CTRL) read: extract from registered window
+          mem_rdata <= 32'((win_s_q >> boff_q) & rmask_q);
+          mem_ack   <= 1'b1;
+          state     <= M_IDLE;
         end
 `endif  // USE_HW_RAM
 `ifdef USE_HW_VRAM
