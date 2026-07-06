@@ -8,3 +8,11 @@ build_syn/
 /build_id.v
 /greybox_tmp/
 *.qws
+
+# Simulation libraries / logs (Questa/ModelSim), incl. vendored sub-cores
+work/
+transcript
+*.wlf
+*.qpg
+*.mti
+*.dbg

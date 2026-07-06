@@ -1,0 +1,5 @@
+div_v drav_inside_q drav_w_q fill_is_xy int_push_q io_control io_convdp io_convsp
+io_pmask io_psize is_div is_drav is_fill is_line is_mpy is_pblt line_aborted_q
+line_last_inside_q line_win_en mem_rdata_eff pair_wb_step pblt_array_hit pblt_w2_q
+pix_dest_q pix_xy_dst_linear pix_xy_xsh pixt_inside_q pixt_rmw pixt_xy_win
+rf_rs1_data rf_rs2_data rf_rs3_data wvp_set
