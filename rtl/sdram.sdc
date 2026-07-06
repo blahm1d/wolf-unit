@@ -31,3 +31,17 @@ set_clock_groups -asynchronous \
   -group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk emu|pll|pll_inst|altera_pll_i|general[1].gpll~PLL_OUTPUT_COUNTER|divclk}] \
   -group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[2].gpll~PLL_OUTPUT_COUNTER|divclk}] \
   -group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}]
+
+# yunit_mem field-engine (RAM/PAL/CMOS) BRAM writes are MULTICYCLE by the FSM: the
+# CPU address a_q is latched in M_IDLE and the write happens in M_HFIN, always 3
+# states later (M_ACK->M_HR1->M_HR2->M_HFIN), with a_q stable throughout. So the
+# a_q -> field-BRAM address/we combinational chain (region decode + hidx adder +
+# hval compare, ~12.5 ns) has >=2 whole clk_sys periods available, not 1. Scoped to
+# the ram/pal/nvram BRAM cells only (NOT mem_rdata, which is single-cycle). Safe:
+# a wrong -to pattern matches nothing and the violation simply persists.
+set_multicycle_path -setup -end 2 \
+  -from [get_registers {*u_sys|u_mem|a_q[*]}] \
+  -to   [get_registers {*u_sys|u_mem|ram_rtl_0* *u_sys|u_mem|pal_rtl_0* *u_sys|u_mem|nvram_rtl_0*}]
+set_multicycle_path -hold -end 1 \
+  -from [get_registers {*u_sys|u_mem|a_q[*]}] \
+  -to   [get_registers {*u_sys|u_mem|ram_rtl_0* *u_sys|u_mem|pal_rtl_0* *u_sys|u_mem|nvram_rtl_0*}]

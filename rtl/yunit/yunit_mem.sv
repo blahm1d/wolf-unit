@@ -511,8 +511,14 @@ module yunit_mem
 
   // W3: tap palette writes for the video scanout mirror (pal_awe/pal_bwe already
   // include the hsel==PAL select, so they pulse only on real palette writes).
-  assign palv_we_a = pal_awe;  assign palv_aa = pal_aa;  assign palv_awd = pal_awd;
-  assign palv_we_b = pal_bwe;  assign palv_ba = pal_ba;  assign palv_bwd = pal_bwd;
+  // REGISTERED (timing closure): the address-decode -> tap -> yunit_palram FIFO
+  // combinational chain missed 96 MHz; a 1-cycle pipeline breaks it. The mirror
+  // lags pal[] by one clk — invisible (palette writes are sparse; the video reads
+  // the mirror much later).
+  always @(posedge clk) begin
+    palv_we_a <= pal_awe;  palv_aa <= pal_aa;  palv_awd <= pal_awd;
+    palv_we_b <= pal_bwe;  palv_ba <= pal_ba;  palv_bwd <= pal_bwd;
+  end
 `else
   wire is_hwram = 1'b0;   // engine disabled: all regions use the functional path
 `endif
