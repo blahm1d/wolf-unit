@@ -12,18 +12,21 @@ module sdram_chip #(parameter int CAS = 2)(
   input  logic        nCS, nRAS, nCAS, nWE, CKE,
   input  logic        clk
 );
-  logic [15:0] mem [0:(1<<21)-1];      // bank 0, rows 0..0xFFF (covers the arbiter's word map)
+  logic [15:0] mem [0:(1<<22)-1];      // covers the stock controller's word-address reconstruction
   logic [12:0] openrow [0:3];
   integer i;
   logic [15:0] rlatch; logic [3:0] rcnt;   // read data + drive window (generous; HW does exact CAS)
   assign DQ = (rcnt != 0) ? rlatch : 16'hZZZZ;
 
   wire [3:0] cmd = {nCS, nRAS, nCAS, nWE};
-  function automatic logic [20:0] lin(input logic [1:0] ba, input logic [8:0] col);
-    lin = {openrow[ba][11:0], col};     // {row[11:0], col[8:0]} (bank folded into rows for the model)
+  // Stock Sorgelig mapping: row = byte_addr[13:1], col = byte_addr[22:14]; a WORD access
+  // (byte[0]=0) reconstructs to word = {col[8:0], row[12:0]} — a contiguous word address,
+  // so the tb's chip.mem[word] preload lands where the controller reads it back.
+  function automatic logic [21:0] lin(input logic [1:0] ba, input logic [8:0] col);
+    lin = {col, openrow[ba][12:0]};
   endfunction
 
-  initial begin for (i=0;i<(1<<21);i++) mem[i]=16'h0000; rcnt=4'd0; end
+  initial begin for (i=0;i<(1<<22);i++) mem[i]=16'h0000; rcnt=4'd0; end
 
   always @(posedge clk) begin
     if (rcnt != 0) rcnt <= rcnt - 1'b1;

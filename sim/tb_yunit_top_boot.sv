@@ -64,6 +64,18 @@ module tb_yunit_top_boot;
     $display("[preload] gfx=%0d bytes, rom=%0d words @word 0x%06x", GFXN, nrom, ROMW_BASE);
   end
 
+  // ---- RAM-allocation probe: max region-relative RAM word offset the CPU addresses.
+  // R_RAM (region==4'd2) spans 0x01000000-0x010FFFFF -> rel = widx-0x100000 in [0,0xFFFF]
+  // by decode. If the game ever needed >0xFFFF this would show it (it cannot, by decode).
+  int  max_ram_off = -1;  int n_ram_acc = 0;
+  always @(posedge clk) if (!rst) begin
+    if (dut.u_sys.u_mem.region == 4'd2) begin
+      n_ram_acc <= n_ram_acc + 1;
+      if (($signed(dut.u_sys.u_mem.widx) - 28'sh100000) > max_ram_off)
+        max_ram_off = $signed(dut.u_sys.u_mem.widx) - 28'sh100000;
+    end
+  end
+
   // ---- boot monitor ------------------------------------------------------------
   int MAXK = 900;                 // thousands of core clocks (override via +MAXK=)
   int cyc=0, hs_edges=0, distinct_pc=0, illn=0;
@@ -103,9 +115,9 @@ module tb_yunit_top_boot;
        dut.mem_addr, dut.cgfx_rd, dut.vsd_rd, dut.vsd_wr, dut.scan_req, dut.u_arb.gnt, dut.state_w);
     // narrow cycle-by-cycle handshake window (entry into the deadlock)
     if (cyc>=20000 && cyc<20140)
-      $display("[c=%0d] scan_req=%0b scan_ack=%0b | vsd_rd=%0b vsd_ack=%0b ognt=%0d | sd_rd=%0b sd_ack=%0b phy_st=%0d served=%0b ref=%0d",
+      $display("[c=%0d] scan_req=%0b scan_ack=%0b | vsd_rd=%0b vsd_ack=%0b ognt=%0d | sd_rd=%0b sd_ack=%0b adapt=%0d ctl_ready=%0b",
         cyc, dut.scan_req, dut.scan_ack, dut.vsd_rd, dut.vsd_ack, dut.u_arb.gnt,
-        dut.sd_rd, dut.sd_ack, dut.u_phy.st, dut.u_phy.served, dut.u_phy.ref_cnt);
+        dut.sd_rd, dut.sd_ack, dut.u_sdadapt.astate, dut.ctl_ready);
   end
 
   initial begin
@@ -116,6 +128,8 @@ module tb_yunit_top_boot;
     seen=0; for (int b=0;b<16;b++) if (pc_seen[b]) seen++;
     $display("== tb_yunit_top_boot: cyc=%0d hs_edges=%0d pc_buckets=%0d illegal=%0d final_pc=%08x",
              cyc, hs_edges, seen, illn, pc);
+    $display("[RAM-probe] RAM accesses=%0d  MAX region-rel word offset=0x%0x (array is 0..0xffff; >0xffff => shrink unsafe)",
+             n_ram_acc, max_ram_off);
     $display("[probes] memreq_rises=%0d first_addr=%08x mem_ack=%0d cgfx_ack=%0d sd_ack=%0d",
              n_memreq_rise, first_addr, n_memack, n_cgfxack, n_sdack);
     $display("[arb] vsd_ack=%0d gnt_cgfx_cyc=%0d gnt_vsd_cyc=%0d scanreq_cyc=%0d",

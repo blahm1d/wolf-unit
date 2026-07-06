@@ -39,21 +39,18 @@ module yunit_sdram_arb #(
   input  logic [23:0]  src_addr,       // BYTE address into gfx
   output logic [7:0]   src_data,
   output logic         src_ack,
-  // ioctl ROM load (word write; boot). iol_be selects the byte lane(s): 2'b11 for
-  // full-word (packed gfx planes), 2'b01/2'b10 for the byte-interleaved program ROM.
+  // boot SDRAM channel (word rd/wr): serves BOTH the ioctl ROM download (writes) AND the
+  // gfx-unpack pass (planar-scratch reads + flat-gfx writes) — they are disjoint in time
+  // (download THEN unpack), so yunit_top muxes them into this one channel. Folding them
+  // keeps the run-time sd_addr mux 4-way (VSD/CGFX/SRC/IOL) instead of 5, shortening the
+  // scan_req->SDRAM_A path. iol_be: 2'b11 full-word, 2'b01/2'b10 byte-interleaved ROM.
+  input  logic         iol_rd,
   input  logic         iol_wr,
   input  logic [SD_AW-1:0] iol_addr,   // word address (already mapped)
   input  logic [15:0]  iol_din,
   input  logic [1:0]   iol_be,
+  output logic [15:0]  iol_dout,
   output logic         iol_ack,
-  // gfx unpack (boot only, after download): planar-scratch read + flat-gfx write.
-  // A word master (rd XOR wr per grant); held-until-ack like the others.
-  input  logic         unp_rd,
-  input  logic         unp_wr,
-  input  logic [SD_AW-1:0] unp_addr,   // word address (already mapped)
-  input  logic [15:0]  unp_din,
-  output logic [15:0]  unp_dout,
-  output logic         unp_ack,
   // physical single-word SDRAM port
   output logic [SD_AW-1:0] sd_addr,
   output logic [15:0]  sd_din,
@@ -73,20 +70,18 @@ module yunit_sdram_arb #(
   wire [SD_AW-1:0] vsd_word  = VRAMW_BASE + vsd_addr;
 
   // grant-held arbiter with inter-command bubble (same contract vram_sdram_top proved).
-  // priority: ioctl (boot) > VRAM (real-time scanout) > gfx-unpack (boot) > CPU gfx/ROM
-  // > blitter src. Unpack sits below VRAM so the scanout stays alive during the boot
-  // pass (unpack fills the blanking gaps); it is above cgfx/src, which are idle at boot
-  // (CPU held) so it gets all the non-scanout bandwidth.
-  localparam logic [2:0] G_NONE=3'd0, G_IOL=3'd1, G_VSD=3'd2, G_CGFX=3'd3, G_SRC=3'd4, G_UNP=3'd5;
+  // priority: boot IOL (download/unpack) > VRAM (real-time scanout) > CPU gfx/ROM > blitter
+  // src. IOL is top priority but is only active at boot, when the CPU/video are held in
+  // reset (no VSD/CGFX/SRC traffic), so it never starves the scanout at run time.
+  localparam logic [2:0] G_NONE=3'd0, G_IOL=3'd1, G_VSD=3'd2, G_CGFX=3'd3, G_SRC=3'd4;
   wire vsd_req = vsd_rd | vsd_wr;
-  wire unp_req = unp_rd | unp_wr;
+  wire iol_req = iol_rd | iol_wr;
   logic [2:0] gnt; logic gnt_held; logic [2:0] gnt_r; logic bubble;
   always_comb begin
     if (gnt_held)     gnt = gnt_r;
     else if (bubble)  gnt = G_NONE;
-    else if (iol_wr)  gnt = G_IOL;
+    else if (iol_req) gnt = G_IOL;
     else if (vsd_req) gnt = G_VSD;
-    else if (unp_req) gnt = G_UNP;
     else if (cgfx_rd) gnt = G_CGFX;
     else if (src_rd)  gnt = G_SRC;
     else              gnt = G_NONE;
@@ -112,14 +107,13 @@ module yunit_sdram_arb #(
   end
   always_comb begin
     sd_addr='0; sd_din=16'h0; sd_be=2'b00; sd_rd=1'b0; sd_wr=1'b0;
-    vsd_ack=1'b0; cgfx_ack=1'b0; src_ack=1'b0; iol_ack=1'b0; unp_ack=1'b0;
-    vsd_dout=sd_dout; unp_dout=sd_dout;
+    vsd_ack=1'b0; cgfx_ack=1'b0; src_ack=1'b0; iol_ack=1'b0;
+    vsd_dout=sd_dout; iol_dout=sd_dout;
     cgfx_data = cgfx_bsel_q ? sd_dout[15:8] : sd_dout[7:0];
     src_data  = src_bsel_q  ? sd_dout[15:8] : sd_dout[7:0];
     case (gnt)
-      G_IOL:  begin sd_addr=iol_addr;  sd_din=iol_din; sd_be=iol_be; sd_wr=1'b1;      iol_ack=sd_ack; end
+      G_IOL:  begin sd_addr=iol_addr;  sd_din=iol_din; sd_be=iol_be; sd_rd=iol_rd; sd_wr=iol_wr; iol_ack=sd_ack; end
       G_VSD:  begin sd_addr=vsd_word;  sd_din=vsd_din; sd_be=vsd_be; sd_rd=vsd_rd; sd_wr=vsd_wr; vsd_ack=sd_ack; end
-      G_UNP:  begin sd_addr=unp_addr;  sd_din=unp_din; sd_be=2'b11; sd_rd=unp_rd; sd_wr=unp_wr; unp_ack=sd_ack; end
       G_CGFX: begin sd_addr=cgfx_word; sd_be=2'b00; sd_rd=1'b1;                      cgfx_ack=sd_ack; end
       G_SRC:  begin sd_addr=src_word;  sd_be=2'b00; sd_rd=1'b1;                       src_ack=sd_ack; end
       default: ;

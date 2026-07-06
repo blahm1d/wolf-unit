@@ -57,10 +57,4 @@
          [8]=Start, [9]=Coin. -->
     <buttons names="Fire Up,Fire Down,Fire Left,Fire Right,Start,Coin"
              default="Y,A,X,B,Start,Select" count="4"/>
-
-    <!-- DIP switches: default all-off (Williams factory). Bit meanings (coinage /
-         difficulty) to be labelled after a service-menu pass on hardware. -->
-    <switches default="ff,ff" page_id="1" page_name="Switches">
-        <dip name="Test switch" bits="0" ids="Off,On"/>
-    </switches>
 </misterromdescription>

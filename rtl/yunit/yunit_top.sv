@@ -27,7 +27,9 @@ module yunit_top
   parameter [24:0] GFXW_BASE = 25'h000000,
   parameter [24:0] ROMW_BASE = 25'h0C0000,
   parameter [24:0] VRAMW_BASE= 25'h0E0000,
-  parameter [23:0] GFX_BYTES = 24'h180000
+  parameter [23:0] GFX_BYTES = 24'h180000,
+  parameter [24:0] SCRATCH_WBASE = 25'h120000,   // raw gfx planes (boot scratch)
+  parameter [23:0] PLANE_WORDS   = 24'h30000     // words/plane (E2E sim overrides small)
 )(
   input  logic        clk,        // core clock (memory + SDRAM + video logic), ~96 MHz
   input  logic        clk_cpu,    // CPU clock, ~24 MHz (TMS34010 execute path maxes ~30 MHz)
@@ -60,6 +62,9 @@ module yunit_top
   output logic        SDRAM_DQML, SDRAM_DQMH,
   output logic        SDRAM_nCS, SDRAM_nRAS, SDRAM_nCAS, SDRAM_nWE,
   output logic        SDRAM_CKE,
+  // NOTE: SDRAM_CLK is NOT a port here — the emu forwards it from clk_sdram (outclk_1,
+  // -3515ps) directly to the pin, matching rtl/sdram.sdc (general[1]) and the proven
+  // tecmo/jtframe cores. Keeping it out of the core avoids double-driving the pin.
 
   // video out
   output logic [7:0]  vid_r, vid_g, vid_b,
@@ -70,24 +75,25 @@ module yunit_top
 
   // debug
   output logic [31:0] pc_dbg,
-  output logic        illegal_dbg
+  output logic        illegal_dbg,
+  // boot-instrument taps (observability only; read by the DIAG_BOOT overlay). Unconnected
+  // in the normal build — pure outputs, no behavioral effect.
+  output logic        dbg_core_rst,
+  output logic        dbg_sdram_ready,
+  output logic        dbg_unp_done,
+  output logic        dbg_cpu_req,
+  output logic        dbg_mem_ack
 );
   // Hold the CPU / memory / video in reset until the SDRAM controller has finished
   // its power-up init (the real MiSTer pattern: the core waits for SDRAM ready +
   // ROM load). Without this the CPU's first fetch rises DURING init and the phy's
   // rising-edge accept misses it -> the held request deadlocks. The SDRAM phy +
   // arbiter run on the raw `rst` so init can proceed while the core is held.
-  // Sticky + X-safe: latch 1 once the phy asserts ready; if(X) doesn't take.
-  logic sdram_phy_ready, sdram_ready;
-  always_ff @(posedge clk) begin
-    if (rst) sdram_ready <= 1'b0;
-    else if (sdram_phy_ready) sdram_ready <= 1'b1;
-  end
+  // sdram_ready is driven by the stock-SDRAM adapter (sticky: it latches the controller's
+  // first `ready` = power-up init complete). The adapter + sdram_stock run on raw `rst`.
+  logic sdram_ready;
   // Boot-time SDRAM scratch for the raw gfx planes (see yunit_gfx_unpack): plane0 @
-  // SCRATCH_WBASE, plane1 @ +PLANE_WORDS, plane2 @ +2*PLANE_WORDS. Placed just above
-  // VRAM (0xE0000 + 0x40000 = 0x120000); the flat unpacked gfx lands back @ GFXW_BASE.
-  localparam [24:0] SCRATCH_WBASE = 25'h120000;
-  localparam [23:0] PLANE_WORDS   = 24'h30000;   // 0x60000 bytes / plane
+  // SCRATCH_WBASE, plane1 @ +PLANE_WORDS, plane2 @ +2*PLANE_WORDS (module parameters).
   // unp_done: gfx unpack complete. 1 in sim (the tb preloads flat gfx directly);
   // in synth it rises only after the boot-time planar->flat pass finishes.
   logic unp_done;
@@ -203,11 +209,34 @@ module yunit_top
       iol_addr_r <= ioctl_addr; iol_din_r <= ioctl_dout; iol_be_r <= ioctl_be; iol_hold <= 1'b1;
     end else if (iol_hold && iol_ack) iol_hold <= 1'b0;
   end
+  // Backpressure the HPS while a ROM-download word is latched/outstanding: assert on the
+  // issue cycle (ioctl_wr) AND until the phy acks it (iol_hold). WITHOUT this, a fast HPS
+  // burst delivers the next word while iol_hold is still set for the previous one, and the
+  // `else if (ioctl_wr && !iol_hold)` guard above SILENTLY DROPS it -> Swiss-cheesed program
+  // ROM in SDRAM -> the CPU wedges on boot (black/silent). (Was tied to 1'b0 during bring-up
+  // on the false premise that "no loading boxes" meant a stuck wait — small ROMs simply never
+  // draw boxes; the wait was never stuck. Restored.)
   assign ioctl_wait = iol_hold | ioctl_wr;
 
-  // gfx-unpack arbiter channel (boot only)
+  // gfx-unpack master (boot only). unp_rd/wr/addr/din come FROM the unpack FSM; its
+  // dout/ack are driven from the shared boot iol channel below.
   logic        unp_rd, unp_wr, unp_ack;
   logic [24:0] unp_addr; logic [15:0] unp_din, unp_dout;
+
+  // Boot SDRAM channel = ioctl download (write, via the iol_hold latch) MUXED WITH the
+  // gfx-unpack (rd+wr) — disjoint in time (download drains, THEN unpack runs; the unpack
+  // start is gated on iol_hold==0 below). Folding them into the arbiter's single iol
+  // channel keeps the run-time sd_addr mux 4-way (was 5 with a separate unp channel),
+  // shortening the scan_req -> SDRAM_A address path.
+  wire        boot_unp   = unp_rd | unp_wr;
+  wire        b_iol_rd   = unp_rd;
+  wire        b_iol_wr   = boot_unp ? unp_wr   : iol_hold;
+  wire [24:0] b_iol_addr = boot_unp ? unp_addr : iol_addr_r;
+  wire [15:0] b_iol_din  = boot_unp ? unp_din  : iol_din_r;
+  wire [1:0]  b_iol_be   = boot_unp ? 2'b11    : iol_be_r;
+  wire [15:0] iol_dout;
+  assign unp_dout = iol_dout;
+  assign unp_ack  = iol_ack & boot_unp;
 
   yunit_sdram_arb #(
     .SD_AW(25), .GFXW_BASE(GFXW_BASE), .ROMW_BASE(ROMW_BASE),
@@ -218,9 +247,8 @@ module yunit_top
     .vsd_dout(vsd_dout), .vsd_ack(vsd_ack),
     .cgfx_rd(cgfx_rd), .cgfx_addr(cgfx_addr), .cgfx_data(cgfx_data), .cgfx_ack(cgfx_ack),
     .src_rd(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
-    .iol_wr(iol_hold), .iol_addr(iol_addr_r), .iol_din(iol_din_r), .iol_be(iol_be_r), .iol_ack(iol_ack),
-    .unp_rd(unp_rd), .unp_wr(unp_wr), .unp_addr(unp_addr), .unp_din(unp_din),
-    .unp_dout(unp_dout), .unp_ack(unp_ack),
+    .iol_rd(b_iol_rd), .iol_wr(b_iol_wr), .iol_addr(b_iol_addr), .iol_din(b_iol_din),
+    .iol_be(b_iol_be), .iol_dout(iol_dout), .iol_ack(iol_ack),
     .sd_addr(sd_addr), .sd_din(sd_din), .sd_be(sd_be), .sd_rd(sd_rd), .sd_wr(sd_wr),
     .sd_dout(sd_dout), .sd_ack(sd_ack));
 
@@ -229,12 +257,18 @@ module yunit_top
   // unp_done) until it completes. Sim: the tb preloads the flat gfx directly, so we
   // tie unp_done=1 and leave the unp channel idle (identical to the proven boot tb).
 `ifdef SYNTHESIS
-  logic dl_q, dl_seen, unp_start, unp_fsm_done;
+  logic dl_q, dl_seen, unp_pending, unp_start, unp_fsm_done;
   always_ff @(posedge clk) begin
     dl_q      <= ioctl_download;
-    unp_start <= dl_q & ~ioctl_download;      // 1-cycle pulse on download fall
-    if (rst)             dl_seen <= 1'b0;
-    else if (ioctl_download) dl_seen <= 1'b1; // a ROM download occurred this session
+    unp_start <= 1'b0;
+    if (rst) begin dl_seen <= 1'b0; unp_pending <= 1'b0; end
+    else begin
+      if (ioctl_download) dl_seen <= 1'b1;                 // a ROM download occurred
+      if (dl_q & ~ioctl_download)      unp_pending <= 1'b1; // download just ended
+      else if (unp_pending & ~iol_hold) begin              // last iol write drained ->
+        unp_pending <= 1'b0; unp_start <= 1'b1;             // fire the unpack (1-cyc pulse)
+      end
+    end
   end
   yunit_gfx_unpack #(
     .SD_AW(25), .SCRATCH_WBASE(SCRATCH_WBASE), .GFXW_BASE(GFXW_BASE),
@@ -252,14 +286,27 @@ module yunit_top
   assign unp_rd = 1'b0; assign unp_wr = 1'b0; assign unp_addr = 25'd0; assign unp_din = 16'd0;
 `endif
 
-  // SDRAM phy init pulse: one cycle after reset release.
-  logic rst_q, sd_init;
-  always_ff @(posedge clk) begin rst_q <= rst; sd_init <= (rst_q & ~rst); end
+  // ---- stock SDRAM controller (Sorgelig) + arbiter adapter ----------------------
+  // Replaces the hand-rolled sdram_phy. The stock controller forwards SDRAM_CLK via a DDIO
+  // I/O cell (not a fabric assign) and uses the DE10-proven CAS-latency read capture — the
+  // fix for reads landing in the wrong window on real silicon. The adapter bridges the
+  // arbiter's held sd_rd/sd_wr/ack handshake to the controller's edge we/rd + `ready` level.
+  // `init`=rst (level high during reset); the controller runs its power-up sequence when it
+  // drops. sdram_ready comes from the adapter (latches the controller's first ready).
+  logic [24:0] ctl_addr; logic [15:0] ctl_din, ctl_dout; logic [1:0] ctl_wtbt;
+  logic        ctl_rd, ctl_we, ctl_ready;
 
-  sdram_phy #(.CAS(2), .RASCAS(3), .TRP(3), .TRFC(9), .REFRESH_IV(780)) u_phy (
-    .clk(clk), .init(sd_init),
-    .addr(sd_addr), .din(sd_din), .be(sd_be), .rd(sd_rd), .wr(sd_wr), .dout(sd_dout), .ack(sd_ack),
-    .ready(sdram_phy_ready),
+  yunit_sdram_adapter u_sdadapt (
+    .clk(clk), .rst(rst),
+    .sd_addr(sd_addr), .sd_din(sd_din), .sd_be(sd_be), .sd_rd(sd_rd), .sd_wr(sd_wr),
+    .sd_dout(sd_dout), .sd_ack(sd_ack), .sdram_ready(sdram_ready),
+    .ctl_addr(ctl_addr), .ctl_din(ctl_din), .ctl_wtbt(ctl_wtbt),
+    .ctl_rd(ctl_rd), .ctl_we(ctl_we), .ctl_dout(ctl_dout), .ctl_ready(ctl_ready));
+
+  sdram_stock u_sdram (
+    .init(rst), .clk(clk),
+    .addr(ctl_addr), .din(ctl_din), .wtbt(ctl_wtbt), .we(ctl_we), .rd(ctl_rd),
+    .dout(ctl_dout), .ready(ctl_ready),
     .SDRAM_DQ(SDRAM_DQ), .SDRAM_A(SDRAM_A), .SDRAM_BA(SDRAM_BA),
     .SDRAM_DQML(SDRAM_DQML), .SDRAM_DQMH(SDRAM_DQMH),
     .SDRAM_nCS(SDRAM_nCS), .SDRAM_nRAS(SDRAM_nRAS), .SDRAM_nCAS(SDRAM_nCAS),
@@ -306,5 +353,12 @@ module yunit_top
     audio_l <= ym_l + (speech_s >>> 1) + (pia_s >>> 2);
     audio_r <= ym_r + (speech_s >>> 1) + (pia_s >>> 2);
   end
+
+  // ---- boot-instrument taps (DIAG_BOOT overlay reads these; harmless in normal build) ----
+  assign dbg_core_rst    = core_rst;
+  assign dbg_sdram_ready = sdram_ready;
+  assign dbg_unp_done    = unp_done;
+  assign dbg_cpu_req     = cpu_req;
+  assign dbg_mem_ack     = mem_ack;
 endmodule
 `default_nettype wire

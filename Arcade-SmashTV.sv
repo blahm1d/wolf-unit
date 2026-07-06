@@ -136,7 +136,13 @@ assign VIDEO_ARY = status[1] ? 12'd9  : 12'd3;
 assign AUDIO_S   = 1;              // yunit_top emits signed PCM
 assign AUDIO_MIX = 0;
 
-// yunit_top drives the SDRAM data/addr/control; the pin clock is the shifted PLL clock.
+// SDRAM_CLK is forwarded from the phase-shifted PLL output (clk_sdram = outclk_1, -3515ps)
+// straight to the pin, exactly like the proven tecmo/jtframe MiSTer cores on this DE10 —
+// and rtl/sdram.sdc sources the SDRAM_CLK generated clock from that same general[1] output,
+// so the fitter closes the read window against the REAL pin clock. (An earlier build drove
+// SDRAM_CLK from a DDIO on clk_sys, which did NOT match the SDC -> reads captured against a
+// phantom edge -> black screen on silicon. The stock controller keeps its proven CAS-latency
+// capture; only the clock forward reverts to this proven scheme.)
 assign SDRAM_CLK = clk_sdram;
 
 `include "build_id.v"
@@ -222,15 +228,28 @@ wire yt_ioctl_wait;
 wire [7:0] r, g, b;
 wire       hsync, vsync, hblank, vblank, de;
 
+// boot-instrument taps + overlay video (driven later by the core + smashtv_diag2_overlay)
+wire [31:0] dbg_pc; wire dbg_illegal, dbg_core_rst, dbg_sdram_ready, dbg_unp_done, dbg_cpu_req, dbg_mem_ack;
+wire [7:0] ov_r, ov_g, ov_b; wire ov_hs, ov_vs, ov_hb, ov_vb, ov_de;
+
+// arcade_video source: the boot overlay under +define+DIAG_BOOT, else the real core.
+`ifdef DIAG_BOOT
+wire [7:0] av_r = ov_r, av_g = ov_g, av_b = ov_b;
+wire       av_hs = ov_hs, av_vs = ov_vs, av_hb = ov_hb, av_vb = ov_vb;
+`else
+wire [7:0] av_r = r, av_g = g, av_b = b;
+wire       av_hs = hsync, av_vs = vsync, av_hb = hblank, av_vb = vblank;
+`endif
+
 arcade_video #(.WIDTH(512), .DW(24)) arcade_video
 (
 	.clk_video(clk_sys),
 	.ce_pix(ce_pix),
-	.RGB_in({r, g, b}),
-	.HBlank(hblank),
-	.VBlank(vblank),
-	.HSync(hsync),
-	.VSync(vsync),
+	.RGB_in({av_r, av_g, av_b}),
+	.HBlank(av_hb),
+	.VBlank(av_vb),
+	.HSync(av_hs),
+	.VSync(av_vs),
 
 	.CLK_VIDEO(CLK_VIDEO),
 	.CE_PIXEL(CE_PIXEL),
@@ -357,7 +376,15 @@ reg [7:0] sw[2];
 always @(posedge clk_sys)
 	if (ioctl_wr && (ioctl_index == 254) && !ioctl_addr[24:1]) sw[ioctl_addr[0]] <= ioctl_dout;
 
-yunit_top #(.ROM_HEX("")) yunit_top
+// Core-top selection: the real Y-unit core, or (with +define+DIAG_SDRAM) the self-contained
+// SDRAM loopback diagnostic (rtl/diag/smashtv_diag_top.sv) — same ports, so no rewiring. The
+// diagnostic discards the CPU and paints the SDRAM read/write self-test result to the screen.
+`ifdef DIAG_SDRAM
+ `define CORE_TOP smashtv_diag_top
+`else
+ `define CORE_TOP yunit_top
+`endif
+`CORE_TOP #(.ROM_HEX("")) yunit_top
 (
 	.clk(clk_sys),
 	.clk_cpu(clk_cpu),
@@ -395,7 +422,22 @@ yunit_top #(.ROM_HEX("")) yunit_top
 
 	.audio_l(AUDIO_L), .audio_r(AUDIO_R),
 
-	.pc_dbg(), .illegal_dbg()
+	.pc_dbg(dbg_pc), .illegal_dbg(dbg_illegal),
+	.dbg_core_rst(dbg_core_rst), .dbg_sdram_ready(dbg_sdram_ready), .dbg_unp_done(dbg_unp_done),
+	.dbg_cpu_req(dbg_cpu_req), .dbg_mem_ack(dbg_mem_ack)
 );
+
+// ---- boot-instrument overlay (+define+DIAG_BOOT): paints the real core's boot state ----
+`ifdef DIAG_BOOT
+smashtv_diag2_overlay u_diag2 (
+	.clk(clk_sys), .ce_pix(ce_pix), .rst(reset),
+	.core_rst(dbg_core_rst), .sdram_ready(dbg_sdram_ready), .unp_done(dbg_unp_done),
+	.ioctl_download(rom_download), .cpu_req(dbg_cpu_req), .mem_ack(dbg_mem_ack),
+	.pc(dbg_pc), .illegal(dbg_illegal),
+	.vid_r(ov_r), .vid_g(ov_g), .vid_b(ov_b),
+	.hsync(ov_hs), .vsync(ov_vs), .hblank(ov_hb), .vblank(ov_vb), .de(ov_de));
+`else
+assign {ov_r,ov_g,ov_b,ov_hs,ov_vs,ov_hb,ov_vb,ov_de} = '0;
+`endif
 
 endmodule

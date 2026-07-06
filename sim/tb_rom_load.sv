@@ -24,8 +24,8 @@ module tb_rom_load;
     .vsd_addr(25'd0), .vsd_din(16'd0), .vsd_be(2'b00), .vsd_rd(1'b0), .vsd_wr(1'b0), .vsd_dout(), .vsd_ack(),
     .cgfx_rd(1'b0), .cgfx_addr(24'd0), .cgfx_data(), .cgfx_ack(),
     .src_rd(1'b0), .src_addr(24'd0), .src_data(), .src_ack(),
-    .iol_wr(iol_wr), .iol_addr(iol_addr), .iol_din(iol_din), .iol_be(iol_be), .iol_ack(iol_ack),
-    .unp_rd(1'b0), .unp_wr(1'b0), .unp_addr(25'd0), .unp_din(16'd0), .unp_dout(), .unp_ack(),
+    .iol_rd(1'b0), .iol_wr(iol_wr), .iol_addr(iol_addr), .iol_din(iol_din), .iol_be(iol_be),
+    .iol_dout(), .iol_ack(iol_ack),
     .sd_addr(sd_addr), .sd_din(sd_din), .sd_be(sd_be), .sd_rd(sd_rd), .sd_wr(sd_wr),
     .sd_dout(sd_dout), .sd_ack(sd_ack));
 

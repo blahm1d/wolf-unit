@@ -30,9 +30,9 @@ module tb_gfx_unpack;
     .vsd_dout(), .vsd_ack(),
     .cgfx_rd(1'b0), .cgfx_addr(24'd0), .cgfx_data(), .cgfx_ack(),
     .src_rd(1'b0), .src_addr(24'd0), .src_data(), .src_ack(),
-    .iol_wr(1'b0), .iol_addr(25'd0), .iol_din(16'd0), .iol_be(2'b11), .iol_ack(),
-    .unp_rd(unp_rd), .unp_wr(unp_wr), .unp_addr(unp_addr), .unp_din(unp_din),
-    .unp_dout(unp_dout), .unp_ack(unp_ack),
+    // unpack FSM drives the (folded) boot iol channel directly
+    .iol_rd(unp_rd), .iol_wr(unp_wr), .iol_addr(unp_addr), .iol_din(unp_din), .iol_be(2'b11),
+    .iol_dout(unp_dout), .iol_ack(unp_ack),
     .sd_addr(sd_addr), .sd_din(sd_din), .sd_be(sd_be), .sd_rd(sd_rd), .sd_wr(sd_wr),
     .sd_dout(sd_dout), .sd_ack(sd_ack));
 
