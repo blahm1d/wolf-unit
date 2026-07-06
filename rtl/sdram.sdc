@@ -5,8 +5,9 @@ create_generated_clock -name SDRAM_CLK \
   -source [get_pins -compatibility_mode {emu|pll|pll_inst|altera_pll_i|general[1].gpll~PLL_OUTPUT_COUNTER|divclk}] \
   [get_ports {SDRAM_CLK}]
 
-# data access delay (tAC) plus a small margin to allow for propagation delay
-set_input_delay -clock SDRAM_CLK -max [expr 6.0 + 0.5] [get_ports {SDRAM_DQ[*]}]
+# data access delay (tAC): MT48LC16M16 CAS2 tAC = 6.0 ns (matches jtframe's proven
+# MiSTer/MiST SDRAM constraint; Tecmo's extra +0.5 was over-conservative).
+set_input_delay -clock SDRAM_CLK -max 6.0 [get_ports {SDRAM_DQ[*]}]
 
 # data output hold time (tOH)
 set_input_delay -clock SDRAM_CLK -min 2.5 [get_ports {SDRAM_DQ[*]}]
