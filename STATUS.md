@@ -6,6 +6,8 @@ Patreon paywall on TMS34010 arcade cores.
 
 **Date started:** 2026-07-03 · **Phase:** 0 — research complete, scaffold up, integration not begun.
 
+> **Shared private repo** (W-unit scoping snapshot): https://github.com/derpyder/Arcade-SmashTV_MiSTer — see [SHARED-SCOPING-REPO.md](SHARED-SCOPING-REPO.md) for what it contains + how to refresh it (no ROM data).
+
 ---
 
 ## TL;DR — the honest state

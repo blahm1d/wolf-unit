@@ -70,7 +70,13 @@ module yunit_mem
   import yunit_pkg::*;
 #(
   parameter int ROM_WORDS  = 32'h20000,  // 256 KB program (0x20000 x 16b)
-  parameter int RAM_WORDS  = 32'h20000,  // sim main RAM (mirrored)
+  parameter int RAM_WORDS  = 32'h10000,  // main RAM = MAME m_mainram 0x01000000-0x010FFFFF
+                                         // (0x100000 bit-addrs / 16 = 0x10000 words = 128KB, same
+                                         // /16 convention as PAL below). Was 0x20000 (2x over) —
+                                         // halving frees ~100 M10K so the CVSD sound ROMs fit in
+                                         // BRAM. Decode is subtract+compare (NOT masked) so addrs
+                                         // >= 0x10000 fall through to unmapped, matching MAME (no
+                                         // mirror on m_mainram). Boot smoke re-verified after.
   parameter int VRAM_WORDS = 32'h40000,  // frame buffer PIXELS (512x512): each 34010 VRAM
                                          // word maps to 2 pixels (MAME local_videoram, offset*2)
   parameter int PAL_WORDS  = 32'h2000,   // palette RAM: region 0x01800000-0x0181FFFF = 0x2000 words

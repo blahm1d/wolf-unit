@@ -69,7 +69,16 @@ port(
  ym2151_left  : out std_logic_vector(15 downto 0);
  ym2151_right : out std_logic_vector(15 downto 0);
   
- dbg_out : out std_logic_vector(31 downto 0)
+ dbg_out : out std_logic_vector(31 downto 0);
+
+ -- MRA sound-ROM ioctl load (clk_sys / ioctl domain, async to clock_12). The
+ -- 6809 is held in reset during the download, so the read side sees settled
+ -- contents. addr(17:16) = chip select (00=U4 01=U19 10=U20); addr(15:0) = byte
+ -- within the 64KB chip.
+ snd_dl_clk  : in std_logic;
+ snd_dl_addr : in std_logic_vector(17 downto 0);
+ snd_dl_data : in std_logic_vector( 7 downto 0);
+ snd_dl_we   : in std_logic
 
 );
 end williams_cvsd_board;
@@ -165,12 +174,21 @@ end component mc6809is;
  signal rom_bank_b_do   : std_logic_vector( 7 downto 0);
  signal rom_bank_c_do   : std_logic_vector( 7 downto 0);
 
+ -- per-chip ioctl write-enable (decoded from the download chip-select bits)
+ signal snd_we_a        : std_logic;
+ signal snd_we_b        : std_logic;
+ signal snd_we_c        : std_logic;
+
  component smashtv_snd_rom
   generic ( HEX : string );
   port (
-   clk  : in  std_logic;
-   addr : in  std_logic_vector(15 downto 0);
-   data : out std_logic_vector(7 downto 0)
+   clk   : in  std_logic;
+   addr  : in  std_logic_vector(15 downto 0);
+   data  : out std_logic_vector(7 downto 0);
+   wrclk : in  std_logic;
+   we    : in  std_logic;
+   waddr : in  std_logic_vector(15 downto 0);
+   wdata : in  std_logic_vector(7 downto 0)
   );
  end component;
 
@@ -375,31 +393,48 @@ port map (
 -- on 64KB parts). Chip select stays page(1:0) in the cpu_di mux below.
 rom_chip_addr <= page(2) & cpu_addr(14 downto 0);
 
+-- ioctl download chip-select decode (addr(17:16): 00=U4 01=U19 10=U20)
+snd_we_a <= snd_dl_we when snd_dl_addr(17 downto 16) = "00" else '0';
+snd_we_b <= snd_dl_we when snd_dl_addr(17 downto 16) = "01" else '0';
+snd_we_c <= snd_dl_we when snd_dl_addr(17 downto 16) = "10" else '0';
+
 -- rom0 IC_U4
 bank_a_rom : smashtv_snd_rom
 generic map ( HEX => "build/snd_u4.hex" )
 port map(
- clk  => clock_12,
- addr => rom_chip_addr,
- data => rom_bank_a_do
+ clk   => clock_12,
+ addr  => rom_chip_addr,
+ data  => rom_bank_a_do,
+ wrclk => snd_dl_clk,
+ we    => snd_we_a,
+ waddr => snd_dl_addr(15 downto 0),
+ wdata => snd_dl_data
 );
 
 -- rom1 IC_U19
 bank_b_rom : smashtv_snd_rom
 generic map ( HEX => "build/snd_u19.hex" )
 port map(
- clk  => clock_12,
- addr => rom_chip_addr,
- data => rom_bank_b_do
+ clk   => clock_12,
+ addr  => rom_chip_addr,
+ data  => rom_bank_b_do,
+ wrclk => snd_dl_clk,
+ we    => snd_we_b,
+ waddr => snd_dl_addr(15 downto 0),
+ wdata => snd_dl_data
 );
 
 -- rom2 IC_U20
 bank_c_rom : smashtv_snd_rom
 generic map ( HEX => "build/snd_u20.hex" )
 port map(
- clk  => clock_12,
- addr => rom_chip_addr,
- data => rom_bank_c_do
+ clk   => clock_12,
+ addr  => rom_chip_addr,
+ data  => rom_bank_c_do,
+ wrclk => snd_dl_clk,
+ we    => snd_we_c,
+ waddr => snd_dl_addr(15 downto 0),
+ wdata => snd_dl_data
 );
 
 -- sram IC U3

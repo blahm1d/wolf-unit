@@ -34,7 +34,9 @@ module tb_yunit_top_boot;
   yunit_top #(.ROM_HEX("build/smashtv_maindata_ffwd.hex")) dut (
     .clk(clk), .clk_cpu(clk_cpu), .ce_pix(ce_pix), .clk_snd(clk_snd), .rst(rst), .rst_pon(rst_pon),
     .inputs(inputs),
-    .ioctl_wr(ioctl_wr), .ioctl_addr(ioctl_addr), .ioctl_dout(ioctl_dout), .ioctl_wait(ioctl_wait),
+    .ioctl_download(ioctl_download),
+    .ioctl_wr(ioctl_wr), .ioctl_addr(ioctl_addr), .ioctl_dout(ioctl_dout), .ioctl_be(2'b11), .ioctl_wait(ioctl_wait),
+    .snd_dl_wr(1'b0), .snd_dl_addr(18'd0), .snd_dl_data(8'd0),
     .SDRAM_DQ(DQ), .SDRAM_A(A), .SDRAM_BA(BA), .SDRAM_DQML(DQML), .SDRAM_DQMH(DQMH),
     .SDRAM_nCS(nCS), .SDRAM_nRAS(nRAS), .SDRAM_nCAS(nCAS), .SDRAM_nWE(nWE), .SDRAM_CKE(CKE),
     .vid_r(vr), .vid_g(vg), .vid_b(vb), .hsync(hs), .vsync(vs), .hblank(hb), .vblank(vb_), .de(de),

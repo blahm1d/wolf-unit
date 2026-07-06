@@ -1,0 +1,66 @@
+<!--          Arcade-SmashTV (Williams Y-unit) — open TMS34010 MiSTer core
+
+              An open, anti-paywall implementation. This work does not endorse or
+              participate in illegal distribution of copyrighted material; use it
+              only with a legally obtained smashtv.zip (MAME 0.280 romset).
+
+              License GNU GPLv2: https://opensource.org/licenses/gpl-2.0.php
+-->
+
+<!-- ROM LAYOUT (raw parts; ALL packing/interleaving is done on-chip in Arcade-SmashTV.sv):
+       [0x000000, 0x120000)  gfx planes, MAME init_gfxrom order (3 x 0x60000):
+                              plane0 = u111 u112 u113, plane1 = u95 u96 u97,
+                              plane2 = u106 u107 u108. yunit_gfx_unpack expands these
+                              6bpp planes to the flat 1-byte/pixel gfx @ SDRAM word 0.
+       [0x120000, 0x140000)  u105  -> program-ROM LOW byte lane  (34010 D0-7)
+       [0x140000, 0x160000)  u89   -> program-ROM HIGH byte lane (34010 D8-15)
+                              (emu writes each 34010 word {u89,u105} via byte-enables;
+                               verified vs the golden maindata.hex — no MRA interleave.)
+       [0x160000, 0x190000)  CVSD sound ROMs: u4 u19 u20 (3 x 0x10000) -> board BRAMs.
+     Total download = 0x190000 bytes. -->
+
+<misterromdescription>
+    <about author="rejectedcoins"/>
+    <rotation>horizontal</rotation>
+    <name>Smash T.V. (rev 8.00)</name>
+    <setname>smashtv</setname>
+    <mameversion>0280</mameversion>
+    <year>1990</year>
+    <manufacturer>Williams</manufacturer>
+    <players>2</players>
+    <rbf>Arcade-SmashTV</rbf>
+    <joystick>8</joystick>
+    <region>World</region>
+
+    <rom index="0" zip="smashtv.zip" md5="None">
+        <!-- gfx planes @0x000000 (3 x 0x60000) — unpacked on-chip to flat gfx -->
+        <part name="la1_smash_tv_game_rom_u111.u111" crc="72f0ba84"/>
+        <part name="la1_smash_tv_game_rom_u112.u112" crc="436f0283"/>
+        <part name="la1_smash_tv_game_rom_u113.u113" crc="4a4b8110"/>
+        <part name="la1_smash_tv_game_rom_u95.u95"   crc="e864a44b"/>
+        <part name="la1_smash_tv_game_rom_u96.u96"   crc="15555ea7"/>
+        <part name="la1_smash_tv_game_rom_u97.u97"   crc="ccac9d9e"/>
+        <part name="la1_smash_tv_game_rom_u106.u106" crc="5c718361"/>
+        <part name="la1_smash_tv_game_rom_u107.u107" crc="0fba1e36"/>
+        <part name="la1_smash_tv_game_rom_u108.u108" crc="cb0a092f"/>
+        <!-- program ROM @0x120000: u105 (low lane) then u89 (high lane), raw -->
+        <part name="la8_smash_tv_game_rom_u105.u105" crc="48cd793f"/>
+        <part name="la8_smash_tv_game_rom_u89.u89"   crc="8e7fe463"/>
+        <!-- CVSD sound ROMs @0x160000: u4 u19 u20 (chip 0/1/2) -->
+        <part name="sl2_smash_tv_sound_rom_u4.u4"    crc="29d3f6c8"/>
+        <part name="sl2_smash_tv_sound_rom_u19.u19"  crc="ac5a402a"/>
+        <part name="sl2_smash_tv_sound_rom_u20.u20"  crc="875c66d9"/>
+    </rom>
+
+    <!-- Twin-stick: MOVE stick = the D-pad; FIRE stick = the 4 face buttons (U/D/L/R).
+         Matches Arcade-SmashTV.sv joystick map: [0..3]=move, [4..7]=fire U/D/L/R,
+         [8]=Start, [9]=Coin. -->
+    <buttons names="Fire Up,Fire Down,Fire Left,Fire Right,Start,Coin"
+             default="Y,A,X,B,Start,Select" count="4"/>
+
+    <!-- DIP switches: default all-off (Williams factory). Bit meanings (coinage /
+         difficulty) to be labelled after a service-menu pass on hardware. -->
+    <switches default="ff,ff" page_id="1" page_name="Switches">
+        <dip name="Test switch" bits="0" ids="Off,On"/>
+    </switches>
+</misterromdescription>

@@ -42,7 +42,9 @@ module tb_yunit_sound;
     .sound_select(snd_select), .sound_trig(snd_trig),
     .pia_audio(pia_audio), .speech_out(speech_out),
     .ym2151_left(ym_l), .ym2151_right(ym_r),
-    .dbg_out(snd_dbg)
+    .dbg_out(snd_dbg),
+    // sound ROMs come from hex here (non-SYNTHESIS); ioctl load port idle
+    .snd_dl_clk(1'b0), .snd_dl_addr(18'd0), .snd_dl_data(8'd0), .snd_dl_we(1'b0)
   );
 
   int cyc=0; logic coined=0;

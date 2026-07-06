@@ -207,12 +207,14 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 	.ioctl_addr(ioctl_addr),
 	.ioctl_dout(ioctl_dout),
 	.ioctl_wr(ioctl_wr),
+	.ioctl_wait(yt_ioctl_wait),      // SDRAM download backpressure (from yunit_top)
 	.ioctl_download(ioctl_download),
 	.ioctl_index(ioctl_index),
 
 	.joystick_0(joystick_0),
 	.joystick_1(joystick_1)
 );
+wire yt_ioctl_wait;
 
 ////////////////////////////////////////////////////////////////////////////////
 // VIDEO
@@ -246,25 +248,77 @@ arcade_video #(.WIDTH(512), .DW(24)) arcade_video
 );
 
 ////////////////////////////////////////////////////////////////////////////////
-// ROM DOWNLOAD — byte stream (hps_io) -> 16-bit SDRAM word writes
-//   MRA order: gfx first (byte 0..0x17FFFF) then program ROM, so the linear word
-//   offset == the SDRAM word map yunit_sdram_arb expects (gfx@0, ROM@0xC0000w).
+// ROM DOWNLOAD — one linear byte stream (hps_io) demultiplexed into 3 regions.
+//   The MRA concatenates, in order:
+//     [0x000000, 0x120000)  raw 6bpp gfx planes  -> SDRAM scratch @ SCRATCH_WBASE;
+//                            yunit_gfx_unpack expands them to flat gfx @ word 0.
+//     [0x120000, 0x160000)  program ROM (256KB)  -> SDRAM @ ROMW_BASE (0xC0000w)
+//     [0x160000, 0x190000)  CVSD sound ROMs      -> the 3 board BRAMs (byte, chip-sel)
+//   Planes/ROM pack 2 bytes -> one 16-bit SDRAM word (emit on the odd byte); sound
+//   writes each byte to the board's dual-clock ROM BRAMs (addr[17:16]=chip 0/1/2).
 ////////////////////////////////////////////////////////////////////////////////
-wire rom_download = ioctl_download & (ioctl_index == 0);
+localparam [24:0] DL_ROM_BASE   = 25'h120000;  // program ROM: u105 (low) block
+localparam [24:0] DL_ROMHI_BASE = 25'h140000;  // program ROM: u89  (high) block
+localparam [24:0] DL_SND_BASE   = 25'h160000;  // sound  ROM start  (download byte)
+localparam [24:0] DL_END        = 25'h190000;  // total download size
+localparam [24:0] SCRATCH_WBASE = 25'h120000;  // SDRAM word base for the raw planes
+localparam [24:0] ROMW_BASE_DL  = 25'h0C0000;  // SDRAM word base for program ROM
 
+wire rom_download = ioctl_download & (ioctl_index == 0);
+wire dl_is_plane  = (ioctl_addr <  DL_ROM_BASE);
+wire dl_is_romlo  = (ioctl_addr >= DL_ROM_BASE)   && (ioctl_addr < DL_ROMHI_BASE); // u105 -> low
+wire dl_is_romhi  = (ioctl_addr >= DL_ROMHI_BASE) && (ioctl_addr < DL_SND_BASE);   // u89  -> high
+wire dl_is_snd    = (ioctl_addr >= DL_SND_BASE)   && (ioctl_addr < DL_END);
+
+wire [24:0] dl_plane_word = SCRATCH_WBASE + {1'b0, ioctl_addr[24:1]};   // scratch + byte>>1
+wire [24:0] dl_romlo_word = ROMW_BASE_DL  + (ioctl_addr - DL_ROM_BASE);   // 34010 word = ROMW + j
+wire [24:0] dl_romhi_word = ROMW_BASE_DL  + (ioctl_addr - DL_ROMHI_BASE);
+wire [24:0] dl_snd_local  = ioctl_addr - DL_SND_BASE;
+
+// ---- planes (packed 2 bytes/word, be=11) + program ROM (byte-interleaved via be) ---
+// The 34010 word @ROMW+j is {u89[j] high, u105[j] low} (verified against the golden
+// maindata.hex), so u105 writes the LOW lane (be=01) and u89 the HIGH lane (be=10) of
+// the same word — a deterministic on-chip interleave (no MRA interleave map needed).
 reg        yt_ioctl_wr;
 reg [24:0] yt_ioctl_addr;
 reg [15:0] yt_ioctl_dout;
+reg  [1:0] yt_ioctl_be;
 reg  [7:0] dl_lo;
 always @(posedge clk_sys) begin
 	yt_ioctl_wr <= 1'b0;
 	if (rom_download & ioctl_wr) begin
-		if (~ioctl_addr[0]) dl_lo <= ioctl_dout;                       // even byte -> low
-		else begin                                                     // odd byte -> emit word
-			yt_ioctl_addr <= {1'b0, ioctl_addr[24:1]};                 // word address = byte>>1
-			yt_ioctl_dout <= {ioctl_dout, dl_lo};                      // {high, low}
+		if (dl_is_plane) begin
+			if (~ioctl_addr[0]) dl_lo <= ioctl_dout;                   // even byte -> low
+			else begin                                                 // odd byte -> emit word
+				yt_ioctl_addr <= dl_plane_word;
+				yt_ioctl_dout <= {ioctl_dout, dl_lo};
+				yt_ioctl_be   <= 2'b11;
+				yt_ioctl_wr   <= 1'b1;
+			end
+		end else if (dl_is_romlo) begin                               // u105 -> low byte
+			yt_ioctl_addr <= dl_romlo_word;
+			yt_ioctl_dout <= {8'h00, ioctl_dout};
+			yt_ioctl_be   <= 2'b01;
+			yt_ioctl_wr   <= 1'b1;
+		end else if (dl_is_romhi) begin                               // u89 -> high byte
+			yt_ioctl_addr <= dl_romhi_word;
+			yt_ioctl_dout <= {ioctl_dout, 8'h00};
+			yt_ioctl_be   <= 2'b10;
 			yt_ioctl_wr   <= 1'b1;
 		end
+	end
+end
+
+// ---- CVSD sound ROMs: one byte per write to the board BRAMs (dual-clock, no ack) ---
+reg        yt_snd_wr;
+reg [17:0] yt_snd_addr;
+reg  [7:0] yt_snd_data;
+always @(posedge clk_sys) begin
+	yt_snd_wr <= 1'b0;
+	if (rom_download & ioctl_wr & dl_is_snd) begin
+		yt_snd_addr <= dl_snd_local[17:0];
+		yt_snd_data <= ioctl_dout;
+		yt_snd_wr   <= 1'b1;
 	end
 end
 
@@ -318,7 +372,12 @@ yunit_top #(.ROM_HEX("")) yunit_top
 	.ioctl_wr(yt_ioctl_wr),
 	.ioctl_addr(yt_ioctl_addr),
 	.ioctl_dout(yt_ioctl_dout),
-	.ioctl_wait(),
+	.ioctl_be(yt_ioctl_be),
+	.ioctl_wait(yt_ioctl_wait),
+
+	.snd_dl_wr(yt_snd_wr),
+	.snd_dl_addr(yt_snd_addr),
+	.snd_dl_data(yt_snd_data),
 
 	.SDRAM_DQ(SDRAM_DQ),
 	.SDRAM_A(SDRAM_A),

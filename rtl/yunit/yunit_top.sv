@@ -42,9 +42,16 @@ module yunit_top
   // The MRA/loader presents a linear WORD address matching the SDRAM layout.
   input  logic        ioctl_download,  // held high during ROM load (holds the CPU in reset)
   input  logic        ioctl_wr,
-  input  logic [24:0] ioctl_addr,   // SDRAM word address
+  input  logic [24:0] ioctl_addr,   // SDRAM word address (gfx planes -> scratch, prog ROM)
   input  logic [15:0] ioctl_dout,
+  input  logic [1:0]  ioctl_be,     // byte lane(s): 11=packed plane word, 01/10=interleaved ROM
   output logic        ioctl_wait,
+
+  // MRA sound-ROM download (BYTE stream, clk domain). addr[17:16]=chip (0=U4 1=U19
+  // 2=U20), addr[15:0]=byte within the 64KB chip. Routed to the CVSD board's BRAMs.
+  input  logic        snd_dl_wr,
+  input  logic [17:0] snd_dl_addr,
+  input  logic [7:0]  snd_dl_data,
 
   // SDRAM (MT48LC16M16) pins
   inout  wire  [15:0] SDRAM_DQ,
@@ -76,9 +83,18 @@ module yunit_top
     if (rst) sdram_ready <= 1'b0;
     else if (sdram_phy_ready) sdram_ready <= 1'b1;
   end
-  // Also hold the core during ROM download: SDRAM stays initialized (ready) so the
-  // ioctl channel can write it, while the CPU/video wait until the ROMs are loaded.
-  wire  core_rst = rst | ~sdram_ready | ioctl_download;
+  // Boot-time SDRAM scratch for the raw gfx planes (see yunit_gfx_unpack): plane0 @
+  // SCRATCH_WBASE, plane1 @ +PLANE_WORDS, plane2 @ +2*PLANE_WORDS. Placed just above
+  // VRAM (0xE0000 + 0x40000 = 0x120000); the flat unpacked gfx lands back @ GFXW_BASE.
+  localparam [24:0] SCRATCH_WBASE = 25'h120000;
+  localparam [23:0] PLANE_WORDS   = 24'h30000;   // 0x60000 bytes / plane
+  // unp_done: gfx unpack complete. 1 in sim (the tb preloads flat gfx directly);
+  // in synth it rises only after the boot-time planar->flat pass finishes.
+  logic unp_done;
+  // Hold the core during ROM download AND the subsequent gfx-unpack pass: SDRAM stays
+  // initialized (ready) so the ioctl/unpack channels can write it, while the CPU/video
+  // wait until the ROMs are loaded and the gfx is unpacked.
+  wire  core_rst = rst | ~sdram_ready | ioctl_download | ~unp_done;
 
   // ---- CPU (clk_cpu ~24 MHz) <-> memsys (clk_sys 96 MHz) via CDC adapter -------
   // The vendored TMS34010's combinational execute path maxes ~30 MHz; memsys/SDRAM/
@@ -172,7 +188,26 @@ module yunit_top
   // ---- SDRAM arbiter + physical controller -----------------------------------
   logic [24:0] sd_addr; logic [15:0] sd_din, sd_dout; logic [1:0] sd_be; logic sd_rd, sd_wr, sd_ack;
   logic        iol_ack;
-  assign ioctl_wait = 1'b0;   // arbiter accepts writes promptly; loader may still poll iol_ack
+
+  // ioctl SDRAM-write latch + HPS backpressure. The emu presents each SDRAM ROM write
+  // as a 1-cycle pulse (ioctl_wr) + addr/data/be; latch it and HOLD the arbiter iol
+  // request until the phy acks (a bare pulse can land in the arbiter's inter-command
+  // bubble and be dropped). ioctl_wait pauses the HPS while a write is outstanding so
+  // the download can't outrun the SDRAM (assert on the issue cycle too, to cover the
+  // 1-cycle latch latency). Boot: iol is top priority + video is held, so it drains fast.
+  logic        iol_hold;
+  logic [24:0] iol_addr_r; logic [15:0] iol_din_r; logic [1:0] iol_be_r;
+  always_ff @(posedge clk) begin
+    if (rst) iol_hold <= 1'b0;
+    else if (ioctl_wr && !iol_hold) begin
+      iol_addr_r <= ioctl_addr; iol_din_r <= ioctl_dout; iol_be_r <= ioctl_be; iol_hold <= 1'b1;
+    end else if (iol_hold && iol_ack) iol_hold <= 1'b0;
+  end
+  assign ioctl_wait = iol_hold | ioctl_wr;
+
+  // gfx-unpack arbiter channel (boot only)
+  logic        unp_rd, unp_wr, unp_ack;
+  logic [24:0] unp_addr; logic [15:0] unp_din, unp_dout;
 
   yunit_sdram_arb #(
     .SD_AW(25), .GFXW_BASE(GFXW_BASE), .ROMW_BASE(ROMW_BASE),
@@ -183,9 +218,39 @@ module yunit_top
     .vsd_dout(vsd_dout), .vsd_ack(vsd_ack),
     .cgfx_rd(cgfx_rd), .cgfx_addr(cgfx_addr), .cgfx_data(cgfx_data), .cgfx_ack(cgfx_ack),
     .src_rd(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
-    .iol_wr(ioctl_wr), .iol_addr(ioctl_addr), .iol_din(ioctl_dout), .iol_ack(iol_ack),
+    .iol_wr(iol_hold), .iol_addr(iol_addr_r), .iol_din(iol_din_r), .iol_be(iol_be_r), .iol_ack(iol_ack),
+    .unp_rd(unp_rd), .unp_wr(unp_wr), .unp_addr(unp_addr), .unp_din(unp_din),
+    .unp_dout(unp_dout), .unp_ack(unp_ack),
     .sd_addr(sd_addr), .sd_din(sd_din), .sd_be(sd_be), .sd_rd(sd_rd), .sd_wr(sd_wr),
     .sd_dout(sd_dout), .sd_ack(sd_ack));
+
+  // ---- gfx planar->flat unpack (boot only) -----------------------------------
+  // Synth: run the pass once when the ROM download drops, holding the core (via
+  // unp_done) until it completes. Sim: the tb preloads the flat gfx directly, so we
+  // tie unp_done=1 and leave the unp channel idle (identical to the proven boot tb).
+`ifdef SYNTHESIS
+  logic dl_q, dl_seen, unp_start, unp_fsm_done;
+  always_ff @(posedge clk) begin
+    dl_q      <= ioctl_download;
+    unp_start <= dl_q & ~ioctl_download;      // 1-cycle pulse on download fall
+    if (rst)             dl_seen <= 1'b0;
+    else if (ioctl_download) dl_seen <= 1'b1; // a ROM download occurred this session
+  end
+  yunit_gfx_unpack #(
+    .SD_AW(25), .SCRATCH_WBASE(SCRATCH_WBASE), .GFXW_BASE(GFXW_BASE),
+    .PLANE_WORDS(PLANE_WORDS)
+  ) u_unpack (
+    .clk(clk), .rst(rst), .start(unp_start), .busy(), .done(unp_fsm_done),
+    .unp_rd(unp_rd), .unp_wr(unp_wr), .unp_addr(unp_addr), .unp_din(unp_din),
+    .unp_dout(unp_dout), .unp_ack(unp_ack));
+  // Only REQUIRE the unpack once a download has actually happened. With no download
+  // (a soft reset that keeps the already-unpacked gfx in SDRAM, or a preloaded sim),
+  // dl_seen=0 -> unp_done=1 so the CPU boots on the existing flat gfx.
+  assign unp_done = ~dl_seen | unp_fsm_done;
+`else
+  assign unp_done = 1'b1;
+  assign unp_rd = 1'b0; assign unp_wr = 1'b0; assign unp_addr = 25'd0; assign unp_din = 16'd0;
+`endif
 
   // SDRAM phy init pulse: one cycle after reset release.
   logic rst_q, sd_init;
@@ -227,7 +292,10 @@ module yunit_top
     .clock_12(clk_snd), .reset(rst_sync[1]), .reset_pon(rst_pon),
     .sound_select(sel_sync), .sound_trig(strig_snd),
     .pia_audio(pia_audio), .speech_out(speech_out),
-    .ym2151_left(ym_l), .ym2151_right(ym_r), .dbg_out(snd_dbg));
+    .ym2151_left(ym_l), .ym2151_right(ym_r), .dbg_out(snd_dbg),
+    // MRA sound-ROM load (ioctl clk domain -> board's dual-clock ROM BRAMs)
+    .snd_dl_clk(clk), .snd_dl_addr(snd_dl_addr),
+    .snd_dl_data(snd_dl_data), .snd_dl_we(snd_dl_wr));
 
   // ---- audio mix -------------------------------------------------------------
   // YM2151 (signed) + CVSD speech DAC (unsigned, centered) + PIA DAC (unsigned).
