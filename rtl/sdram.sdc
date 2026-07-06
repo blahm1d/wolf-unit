@@ -54,3 +54,17 @@ set_multicycle_path -setup -end 2 \
   -from [get_registers {*u_vram_sdram|er_row[*]}] -to [get_registers {*u_phy|SDRAM_A[*]}]
 set_multicycle_path -hold -end 1 \
   -from [get_registers {*u_vram_sdram|er_row[*]}] -to [get_registers {*u_phy|SDRAM_A[*]}]
+
+# DMA blitter setup clipping: regf (WIDTH/HEIGHT/XSTART/YSTART/...) -> width_f/height1
+# -> the S_SETUP state decision + width_c/height_c latch (~12 ns). The CPU programs the
+# blit registers over many SLOW accesses (24 MHz through yunit_mem_cdc, each access is
+# >=8 clk_sys cycles) BEFORE the DMA_COMMAND trigger, and COMMAND -> busy_r -> S_SETUP
+# is +2 cycles, so regf is stable >=10 clk_sys cycles before it's used -> multicycle.
+# Scoped from regf to the S_SETUP-latched targets only (the per-pixel draw counters
+# use REGISTERED width_c/height_c, not regf, so they are unaffected / single-cycle).
+set_multicycle_path -setup -end 2 \
+  -from [get_registers {*u_sys|u_dma|regf[*][*]}] \
+  -to   [get_registers {*u_sys|u_dma|state* *u_sys|u_dma|width_c[*] *u_sys|u_dma|height_c[*]}]
+set_multicycle_path -hold -end 1 \
+  -from [get_registers {*u_sys|u_dma|regf[*][*]}] \
+  -to   [get_registers {*u_sys|u_dma|state* *u_sys|u_dma|width_c[*] *u_sys|u_dma|height_c[*]}]
