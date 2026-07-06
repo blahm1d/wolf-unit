@@ -45,3 +45,12 @@ set_multicycle_path -setup -end 2 \
 set_multicycle_path -hold -end 1 \
   -from [get_registers {*u_sys|u_mem|a_q[*]}] \
   -to   [get_registers {*u_sys|u_mem|ram_rtl_0* *u_sys|u_mem|pal_rtl_0* *u_sys|u_mem|nvram_rtl_0*}]
+
+# The autoerase VRAM sweep is a background op that HOLDS its SDRAM request for many
+# cycles (grant-held arbiter), so er_row is stable well before the phy latches the
+# address. Scoped from er_row ONLY (NOT the real-time scanout, whose scan_addr
+# changes every word), so relaxing er_row -> SDRAM_A is safe.
+set_multicycle_path -setup -end 2 \
+  -from [get_registers {*u_vram_sdram|er_row[*]}] -to [get_registers {*u_phy|SDRAM_A[*]}]
+set_multicycle_path -hold -end 1 \
+  -from [get_registers {*u_vram_sdram|er_row[*]}] -to [get_registers {*u_phy|SDRAM_A[*]}]
