@@ -53,9 +53,32 @@ Per the WIDE-BERTH doctrine we measure, not guess. The measurement method is bui
 **validated** (`mame-gospel/trace/blitbw.lua`): a MAME Lua tap on the Wolf blitter's DMA
 register window (`0x01a00000` + mirror `0x01a80000`) tracks `DMA_WIDTH`/`DMA_HEIGHT` and,
 on each `DMA_COMMAND` write with bit-15 set (blit trigger), accumulates `width*height`
-per frame → gfx-read = VRAM-write pixel volume. (Live capture is a long background run —
-UMK3's ~40 MB self-test checksum takes ~40-60 emulated s near-realtime before it draws;
-run is queued.)
+per frame → gfx-read = VRAM-write pixel volume.
+
+**Measurement status (MAME headless) — instrumented, live number pending.** Reliable
+tap-driven measurement (counters written *from the memory tap*, not a frame hook — the
+frame-notifier writer froze the output file, so an earlier "~12 writes / 0 blits" reading
+was a ~0.8 s artifact and is retracted): the CPU runs (PC sweeps `0xFF81CA60–0xFFBBEC80`)
+and drives the DMA register block **extremely hard** — ~1.4 M register writes / 95 s,
+actively loading gfx offsets (e.g. `0xC002`), width/height (`125×12`), palette, etc. **But
+the COMMAND register's bit-15 blit trigger is never asserted** (histogram: every reg-0
+write is `0x0000`), so **0 blits fire** — even with *verified* coin+start+select injection
+(confirmed: `set_value` clears the right IN2 bits — `coin→FFFE`, `start→FFFB`).
+Interpretation: UMK3 on **blank NVRAM, headless** sits in a boot/attract/setup state that
+*prepares* blits but never *fires* them; blind menu-injection didn't reach true gameplay.
+The live peak number needs UMK3 at a genuine rendering state (a mid-fight savestate, or the
+exact NVRAM-init + menu-nav sequence). Tooling is in place (`docs/tools/`): tap-driven
+counter, `emu.wait` input sequencer, per-frame peak sampler.
+
+**Two findings that carry into the core build:**
+1. **CPU bring-up will hit the same boot gating** — our sim will also sit in a prepare-but-
+   -don't-fire state until NVRAM is initialized and the boot is scripted to a rendering
+   state. Plan for it; don't expect blitter traffic from a cold headless boot.
+2. **Measure the blitter at its own ports, not the CPU bus.** The blit *trigger* (COMMAND
+   bit-15) is CPU-visible, but the blitter's actual gfx-ROM reads and VRAM writes are
+   *internal* to the video device — invisible to a CPU-space tap. In our RTL the blitter is
+   a separate module with its own SDRAM port, so bandwidth counters belong *there* (sim
+   probes on the gfx-read / VRAM-write ports), which is where the FITMENT budget matters.
 
 **First-order budget (grounded, pending the live refinement):**
 - screen ~400×254 @ 54.5 Hz = ~102 K px/frame full redraw.
