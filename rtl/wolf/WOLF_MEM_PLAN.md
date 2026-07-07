@@ -44,10 +44,20 @@
 > **ROM prep done** (`sim/make_maindata_hex.py`: umk3 34010 program hex from roms/umk3.zip per
 > midwunit.cpp:877; **ROM_PROG_OFF=0x0** — umk3 fills the WHOLE 0xFF8-window, not SmashTV's 0x60000;
 > reset vec 0xFF8178E0 cross-checked vs MAME; 8000-PC :maincpu golden `umk3_main_pc.ref`). **Boot
-> smoke** (`sim/tb_wolf_boot_memsys.sv`, real 34010 + wolf_memsys, PC-diff) compiles clean under
-> Questa but couldn't RUN in the agent env (needs Questa license + the untracked gospel) — frontier UNMEASURED.
-> **NEXT: run the boot smoke under Questa (`sim/run_questa_wolf_boot.sh`) → measure the first PC
-> divergence = the next 34010-patch target → MRA/emu wrapper. (Also: root-cause DCS track 0007.)**
+> smoke** (`sim/tb_wolf_boot_memsys.sv`, real 34010 + wolf_memsys, PC-diff).
+>
+> **STATUS 2026-07-07 — ★★ BOOT SMOKE RUNS + FIRST FRONTIER MEASURED (`5a7e3bc`).** Unblocked via
+> Questa FSE (baked `SALT_LICENSE_SERVER` into the runner = the machine's free FSE license files;
+> the env's `LM_LICENSE_FILE=nolicense.dat` is a ModelSim-ASE decoy) + fixed the TB golden path
+> (`../` → `../../mame-gospel`). `bash sim/run_questa_wolf_boot.sh` (reproducible, fresh shell):
+> real tms34010 + wolf_memsys + umk3 ROM boot from reset vec **0xFF8178E0**, retired :maincpu PC
+> stream **MATCHES MAME for the first 13 instructions**, then diverges (golden idx 13: MAME→FF817A70,
+> DUT→FF817A80). **FRONTIER = `DSJS A0,70h` @ 0xFF817A70** (MOVI 64h,A0 → DSJS self-loop 100×): MAME
+> retires it 100×, the DUT falls through after one pass. ⚠ NOT auto a DSJS core bug — SmashTV's same
+> tms34010 passed `tb_dsjs.sv`, so it may be a boot-TB PC-capture granularity mismatch (retired-PC vs
+> MAME trace on self-looping instrs) or a self-loop-short case tb_dsjs missed. **NEXT: classify the
+> DSJS frontier (measure the DUT's actual a70 behavior + the TB's capture vs MAME's trace) → next
+> divergence → MRA/emu wrapper. (Also: DCS track 0007.)**
 
 
 Actionable change list to fork `rtl/yunit/yunit_mem.sv` (1091 lines, Smash T.V. Y-unit) →

@@ -39,8 +39,12 @@ Smash TV = Y-unit, UMK3 = Wolf-unit — same lineage, so most of the core transf
   `wolf_memsys.sv` (integrates all 4 blocks; connectivity TB PASS — blit→fb→VRAM readback via
   CPU + scan channel, dma_palette fold, blit_irq→int1, io/sound/pic/ctrl taps). ROM prep done
   (`sim/make_maindata_hex.py` → umk3 program hex; ROM_PROG_OFF=0x0; reset vec 0xFF8178E0; MAME
-  maincpu PC golden). Next: run the BOOT SMOKE under Questa (`sim/run_questa_wolf_boot.sh` —
-  real 34010 + wolf_memsys + umk3 hex, PC-diff vs golden) → measure the boot frontier → MRA/emu wrapper.**
+  maincpu PC golden). **★★ BOOT SMOKE RUNS (2026-07-07, `5a7e3bc`, `sim/run_questa_wolf_boot.sh`
+  under Questa FSE): the real tms34010 + wolf_memsys + umk3 ROM boot from reset vec 0xFF8178E0 and
+  the :maincpu PC stream MATCHES MAME for the first 13 instructions, then diverges — FRONTIER =
+  `DSJS A0,70h` @ 0xFF817A70 (a 100-iter delay loop; MAME loops it, the DUT falls through once).**
+  NEXT: classify the DSJS frontier (core bug vs boot-TB PC-capture-granularity artifact — SmashTV's
+  same core passed tb_dsjs, so measure first) → next divergence → MRA/emu wrapper.**
 
 ## Roadmap
 0. ✓ Fork Smash TV core; DCS core in progress (`../dcs-core`).
