@@ -26,20 +26,27 @@ Smash TV = Y-unit, UMK3 = Wolf-unit — same lineage, so most of the core transf
 ## What is NET-NEW (the hard part, already underway)
 - **`rtl/dcs/` — the DCS / ADSP-2105 sound board.** Smash TV's sound is Williams
   6809+CVSD (`rtl/sound/`, kept only as the sound-integration/CDC reference). UMK3 is
-  DCS — a from-scratch ADSP-2105 soft-core. **Current state: behavioral core matches
-  1,166,678 instructions of real firmware vs MAME; blocked on the SPORT1 autobuffer
-  (audio output DMA); not yet synthesizable.** Full detail + the recursive MAME-diff
-  loop live in `../dcs-core/` (entry `../dcs-core/STATUS.md`).
-- **`rtl/wolf/` — the Wolf-unit video** (fork of `rtl/yunit/`, to be adapted).
+  DCS — a from-scratch ADSP-2105 soft-core. **Current state (2026-07-06): SPORT1
+  autobuffer DONE — the behavioral core matches MAME for the FULL 2,600,000-instruction
+  reference (the audio stall is CLEARED). Next: PCM emission → WAV diff vs the
+  DCSExplorer golden, then the synthesizable rewrite.** Full detail + the recursive
+  MAME-diff loop live in `../dcs-core/` (entry `../dcs-core/STATUS.md`).
+- **`rtl/wolf/` — the Wolf-unit video** (fork of `rtl/yunit/`). **In progress:
+  `wolf_pkg.sv` (map/DMA-enum/palette constants) + `wolf_mem.sv` (memory controller,
+  forked from `yunit_mem.sv`, smoke-verified 27/27 by `sim/tb_wolf_mem.sv`) are DONE.
+  Next: `wolf_dma` — the T/Wolf SCALING blitter (NOT a light fork of yunit_dma; scoped
+  in `rtl/wolf/WOLF_MEM_PLAN.md` §3) — then wolf_video / wolf_memsys / wolf boot TB.**
 
 ## Roadmap
 0. ✓ Fork Smash TV core; DCS core in progress (`../dcs-core`).
-1. **Finish the DCS core** — autobuffer → MAC-validated → PCM bit-exact in sim →
-   synthesizable rewrite (BRAM/SDRAM). (Own multi-phase effort; see dcs-core.)
-2. **Fork yunit → wolf video** — adapt map (VRAM @0x0, DMA @0x01a00000, control
-   @0x01b00000, gfxrom @0x02000000), palette → 32768-color, Wolf DMA regs.
-3. **Memory architecture for UMK3's scale** — see `ARCHITECTURE-FITMENT.md` (the big
-   pre-planning: ~20 MB gfx + 8 MB DCS ROM vs one 32 MB SDRAM).
+1. **Finish the DCS core** — ✓ autobuffer (full 2.6M-instr MAME match) → **PCM
+   bit-exact in sim (next)** → synthesizable rewrite (BRAM/DDR3). (See dcs-core.)
+2. **Fork yunit → wolf video** — ✓ `wolf_pkg` ✓ `wolf_mem` (verified) → **`wolf_dma`
+   scaling blitter (next; WOLF_MEM_PLAN.md §3)** → wolf_video → wolf_memsys → boot TB.
+3. **Memory architecture for UMK3's scale** — ✓ DECIDED (measured): **Partition C —
+   VRAM/framebuffer → dedicated SDRAM (w/ a burst controller replacing sdram_stock);
+   gfx ROM + DCS ROM → HPS DDR3.** See `ARCHITECTURE-FITMENT.md`. Open: pin the true
+   running-fight peak (decides if 2×-clock is mandatory vs reserve).
 4. **Integrate**: TMS34010 (as-is) + wolf video + DCS sound + memsys; new memory map.
 5. **MRA + ROM loading** for the UMK3 romset (`../roms/umk3.zip`).
 6. **Quartus build → timing → DE10 HW**.
@@ -48,7 +55,7 @@ Smash TV = Y-unit, UMK3 = Wolf-unit — same lineage, so most of the core transf
     rtl/tms34010/   TMS34010 CPU (reused as-is, +16 patches)  ← the free win
     rtl/sdram/      SDRAM controller + arbiter (extend for UMK3 scale)
     rtl/yunit/      Y-unit video (FORK BASIS for rtl/wolf/)
-    rtl/wolf/       Wolf-unit video (NEW — adapt from yunit)
+    rtl/wolf/       Wolf-unit video (NEW — wolf_mem.sv done; WOLF_MEM_PLAN.md = fork spec)
     rtl/dcs/        DCS ADSP-2105 sound core (NEW — WIP, see ../dcs-core)
     rtl/sound/      Williams CVSD (reference only — DCS replaces it)
     sys/            MiSTer chassis (reused as-is)
