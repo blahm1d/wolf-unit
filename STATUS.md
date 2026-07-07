@@ -39,12 +39,15 @@ Smash TV = Y-unit, UMK3 = Wolf-unit — same lineage, so most of the core transf
   `wolf_memsys.sv` (integrates all 4 blocks; connectivity TB PASS — blit→fb→VRAM readback via
   CPU + scan channel, dma_palette fold, blit_irq→int1, io/sound/pic/ctrl taps). ROM prep done
   (`sim/make_maindata_hex.py` → umk3 program hex; ROM_PROG_OFF=0x0; reset vec 0xFF8178E0; MAME
-  maincpu PC golden). **★★ BOOT SMOKE RUNS (2026-07-07, `5a7e3bc`, `sim/run_questa_wolf_boot.sh`
-  under Questa FSE): the real tms34010 + wolf_memsys + umk3 ROM boot from reset vec 0xFF8178E0 and
-  the :maincpu PC stream MATCHES MAME for the first 13 instructions, then diverges — FRONTIER =
-  `DSJS A0,70h` @ 0xFF817A70 (a 100-iter delay loop; MAME loops it, the DUT falls through once).**
-  NEXT: classify the DSJS frontier (core bug vs boot-TB PC-capture-granularity artifact — SmashTV's
-  same core passed tb_dsjs, so measure first) → next divergence → MRA/emu wrapper.**
+  maincpu PC golden). **★★ BOOT SMOKE RUNS (`sim/run_questa_wolf_boot.sh` under Questa FSE): the
+  real tms34010 + wolf_memsys + umk3 ROM boot from reset vec 0xFF8178E0 and the :maincpu PC stream
+  MATCHES MAME. The first "frontier" (DSJS @FF817A70) was a boot-TB PC-capture-granularity bug
+  (dedup vs MAME's per-instr trace) — FIXED (`4eb0228`); boot advanced 13 → 212 matched instrs.**
+  **NEW FRONTIER (root-caused): a DATA divergence at `CMP A0,A1 @FFB90080` — MAME A0=A1=0xFFD7
+  (Z=1, JREQ@FFB902A0 taken), DUT A0=0x00000000/A1=0x0000FFFF (Z=0, falls through). NOT the CMP or
+  MMFM (core leaves flags unaffected per SPVU001A); the DUT's regs are WRONG — the 0x0000/0xFFFF
+  pattern smells like a wolf_memsys/wolf_mem READ returning wrong data (our integration RTL, not the
+  proven core). NEXT: back-trace where A0/A1 were last loaded (which mem read) + diff vs MAME.**
 
 ## Roadmap
 0. ✓ Fork Smash TV core; DCS core in progress (`../dcs-core`).
