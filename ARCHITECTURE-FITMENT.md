@@ -6,6 +6,34 @@ declared **32 MB region (~20 MB of actual digitized-actor sprite data)**. That, 
 **8 MB DCS sound ROM**, is what this document plans around — up front, before the port,
 so the memory architecture is right the first time instead of hitting a wall at Quartus.
 
+## ⚠️ WIDE-BERTH DOCTRINE — isolate, measure, and over-provision the sprite path
+The sprite/gfx system is the single highest-risk part of UMK3 (massive digitized-actor
+sprites; SDRAM bandwidth is the #1 predicted wall). We deliberately give it a **wide
+berth** so it can never become a project-killer:
+
+1. **Decouple.** The blitter/video is a clean, *swappable* module behind a stable
+   interface (CPU blit-command bus in, RGB out). The CPU, memsys, and DCS sound do NOT
+   depend on the sprite implementation being final — the sprite engine can be rebuilt or
+   re-strategized without touching the rest of the core.
+2. **Stub-first.** Bring up the whole core (CPU boot → sound → chassis) with a **stub
+   blitter** that accepts + ACKs the CPU's DMA/VRAM writes and renders a placeholder
+   (or nothing). The core is validatable — and partially demoable — with NO real sprite
+   engine. The real sprites land **last**, in isolation.
+3. **Measure before building.** Characterize UMK3's *actual* per-frame gfx-read + VRAM
+   R/W bandwidth from MAME (instrument `midwunit_gfxrom_r` / `dma_w` via the Lua-tap
+   method during real gameplay — the busiest fights). Design the sprite path to a
+   **measured worst-case number + margin**, never to a guess or a fear.
+4. **Over-provision.** SDRAM reserved for gfx alone (DCS → DDR3, decided); widest SDRAM
+   burst the controller allows; deep blitter fetch pipeline; **target a 64/128 MB board
+   as the safe default**. Leave headroom on purpose.
+5. **Fallback ladder** (pick from data, not panic): (a) gfx → DDR3 as well, (b) sprite /
+   line-run caching, (c) reduced blitter clock + frame-skip, (d) restrict scope. Multiple
+   escape routes, all pre-identified.
+
+**Consequence for sequencing:** CPU boot (with a stub blitter) → DCS sound → *then* the
+real sprite engine, built in isolation against a measured bandwidth budget. Sprites are
+the last thing integrated and the most instrumented (bandwidth counters in sim + HW).
+
 ## Memory inventory (measured from MAME `midwunit.cpp` ROM_START(umk3))
 | region | size | access pattern | natural home |
 |---|---|---|---|
