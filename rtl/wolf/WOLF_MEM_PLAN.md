@@ -1,5 +1,22 @@
 # wolf_mem / wolf_dma fork plan — gospel-grounded (2026-07-06)
 
+> **STATUS 2026-07-06 — `wolf_mem.sv` FORK DONE + SMOKE-VERIFIED.** `rtl/wolf/wolf_mem.sv`
+> forked from `yunit_mem.sv` per §1–§2 below; parses clean on iverilog (functional +
+> `USE_HW_RAM/USE_HW_VRAM/USE_EXT_*` synth paths). `sim/tb_wolf_mem.sv` PASSES 27/27
+> targeted checks: RAM 4 MB roundtrip, the a_q[19] sub-decode (CMOS/CMOSEN, SEC/SOUND,
+> IO/PAL), the **CMOS one-shot write-enable gate** (ungated drop → CMOSEN arm → one write
+> → consumed), flat CMOS, io_r case-4 status `(pic<<12)|snd_stat`, io_w case-1 DCS/PIC
+> resets + case-3 watchdog, DCS sound latch, security PIC taps, control videobank(bit11)/
+> gfxbank(9:8), palette roundtrip. Carried over VERBATIM: the field engine, M_ACK FSM, VRAM
+> byte-lane engine, all Phase-6 backends. Autoerase engine RETAINED INERT (T/Wolf video has
+> no autoerase_line — confirmed midtunit_v.cpp; framebuffer clears via DMA fills).
+> **⚠ Phase-6 TODO:** the `USE_HW_*`/`USE_SDRAM_VRAM` backends were widened for Wolf sizes
+> (RAM 0x40000, PAL 0x8000, CMOS flat) but the palram-mirror width + VRAM-2× + 32768-palette
+> HW paths still need Wolf re-validation when synthesized. **⚠ R_GFX** read does not yet add
+> the `gfxbank*0x800000` quadrant offset (functional model uses quadrant 0) — wire in wolf_dma.
+> **NEXT: wolf_dma (§3), then wolf_video / wolf_memsys, then the wolf boot TB (§Validation).**
+
+
 Actionable change list to fork `rtl/yunit/yunit_mem.sv` (1091 lines, Smash T.V. Y-unit) →
 `rtl/wolf/wolf_mem.sv` (UMK3 Wolf unit). Every region behavior is now cited to vendored MAME
 gospel (`mame-gospel/midway/`): `midwunit.cpp` (main_map), **`midwunit_m.cpp`** (machine bodies,
