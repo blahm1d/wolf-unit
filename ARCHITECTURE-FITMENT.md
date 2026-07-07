@@ -48,6 +48,26 @@ the last thing integrated and the most instrumented (bandwidth counters in sim +
 32 MB MiSTer SDRAM (MT48LC16M16).** It *fits* — with ~2.5 MB headroom — but only if
 everything is on that one chip, and then *all of it shares one memory's bandwidth.*
 
+## Bandwidth budget — the number to design around ("fit sprites early")
+Per the WIDE-BERTH doctrine we measure, not guess. The measurement method is built and
+**validated** (`mame-gospel/trace/blitbw.lua`): a MAME Lua tap on the Wolf blitter's DMA
+register window (`0x01a00000` + mirror `0x01a80000`) tracks `DMA_WIDTH`/`DMA_HEIGHT` and,
+on each `DMA_COMMAND` write with bit-15 set (blit trigger), accumulates `width*height`
+per frame → gfx-read = VRAM-write pixel volume. (Live capture is a long background run —
+UMK3's ~40 MB self-test checksum takes ~40-60 emulated s near-realtime before it draws;
+run is queued.)
+
+**First-order budget (grounded, pending the live refinement):**
+- screen ~400×254 @ 54.5 Hz = ~102 K px/frame full redraw.
+- UMK3 overdraw (big overlapping digitized sprites + backgrounds + VFX) ≈ 3× → ~305 K
+  px/frame → ~16.6 M blit-px/s.
+- SDRAM traffic: each blit px = 1 gfx-ROM read (8bpp ≈ 1 B) + 1 VRAM write (1 B) = 2 B →
+  **~33 MB/s blitter**, + raster VRAM read (~102 K × 54.5 × 2 B) ≈ 11 MB/s = **~44 MB/s**
+  video-path SDRAM demand (peak fights higher — the live number sets the real ceiling).
+- A single MT48LC16M16 (16-bit @ ~100 MHz) sustains ~100-120 MB/s effective → the video
+  path is **~40 % of one SDRAM.** Feasible with CPU headroom **only if the DCS 8 MB ROM
+  is OFF this SDRAM (on DDR3)** — which is exactly the decided partition. ✅ the plan holds.
+
 ## Where the fitment issues WILL reside (predicted)
 1. **SDRAM bandwidth, not capacity, is the wall.** UMK3's sprites are enormous and the
    blitter reads them constantly; at Wolf-unit resolution/refresh that's a large sustained
