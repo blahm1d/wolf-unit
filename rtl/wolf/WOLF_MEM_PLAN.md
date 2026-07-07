@@ -14,7 +14,18 @@
 > (RAM 0x40000, PAL 0x8000, CMOS flat) but the palram-mirror width + VRAM-2× + 32768-palette
 > HW paths still need Wolf re-validation when synthesized. **⚠ R_GFX** read does not yet add
 > the `gfxbank*0x800000` quadrant offset (functional model uses quadrant 0) — wire in wolf_dma.
-> **NEXT: wolf_dma (§3), then wolf_video / wolf_memsys, then the wolf boot TB (§Validation).**
+>
+> **STATUS 2026-07-07 — `wolf_dma.sv` (§3) DONE + DUAL-TRANSCRIPTION VALIDATED (`9e32ddf`).**
+> The T/Wolf SCALING blitter, forked per §3. A Python golden model (`sim/wolf_dma_model.py`)
+> and the RTL were transcribed INDEPENDENTLY from the same gospel, then cross-diffed over a
+> 160-case matrix (`sim/run_wolf_dma_matrix.sh`): **160/160 byte-exact, ZERO true divergences**
+> (110 synthetic covering every mode/flip/scale/skip/clip/wrap/bpp/LRSKIP/regbank/edge + 50 real
+> captured umk3 blits). 10 deliberate gospel-misreading mutants all killed. Dispatch table
+> confirmed from the real builder (`midtunit_v.ipp`, fetched into gospel); "0x0D bug" re-
+> disconfirmed. Latent follow-ups: trigger-while-busy untested by construction; per-blit
+> blitexact.lua diff pending; real-blit replay has no scaling (attract uses none).
+> **NEXT: wolf_video (32768 direct palette, `&0x7fff`, scanline `rowaddr<<9`), wolf_memsys
+> (wire the wolf_mem DCS/PIC/IO/control taps + wolf_dma), then the wolf boot TB.**
 
 
 Actionable change list to fork `rtl/yunit/yunit_mem.sv` (1091 lines, Smash T.V. Y-unit) →

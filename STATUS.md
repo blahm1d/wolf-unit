@@ -26,23 +26,23 @@ Smash TV = Y-unit, UMK3 = Wolf-unit — same lineage, so most of the core transf
 ## What is NET-NEW (the hard part, already underway)
 - **`rtl/dcs/` — the DCS / ADSP-2105 sound board.** Smash TV's sound is Williams
   6809+CVSD (`rtl/sound/`, kept only as the sound-integration/CDC reference). UMK3 is
-  DCS — a from-scratch ADSP-2105 soft-core. **Current state (2026-07-06): SPORT1
-  autobuffer DONE — the behavioral core matches MAME for the FULL 2,600,000-instruction
-  reference (the audio stall is CLEARED). Next: PCM emission → WAV diff vs the
-  DCSExplorer golden, then the synthesizable rewrite.** Full detail + the recursive
-  MAME-diff loop live in `../dcs-core/` (entry `../dcs-core/STATUS.md`).
-- **`rtl/wolf/` — the Wolf-unit video** (fork of `rtl/yunit/`). **In progress:
-  `wolf_pkg.sv` (map/DMA-enum/palette constants) + `wolf_mem.sv` (memory controller,
-  forked from `yunit_mem.sv`, smoke-verified 27/27 by `sim/tb_wolf_mem.sv`) are DONE.
-  Next: `wolf_dma` — the T/Wolf SCALING blitter (NOT a light fork of yunit_dma; scoped
-  in `rtl/wolf/WOLF_MEM_PLAN.md` §3) — then wolf_video / wolf_memsys / wolf boot TB.**
+  DCS — a from-scratch ADSP-2105 soft-core. **★★ F19 ACHIEVED (2026-07-07): real UMK3
+  tracks decode to BIT-EXACT PCM in sim** (host command over IRQ2 → SPORT1 autobuffer →
+  DCSExplorer golden WAV, tracks 046a 1920/1920 + 526c 4080/4080; Gate-1 full 2.6M PC
+  match intact). The sound chip is PROVEN. Next: corpus sweep + the synthesizable rewrite
+  (its regression gate is now this F19 harness). Detail in `../dcs-core/` (entry STATUS.md).
+- **`rtl/wolf/` — the Wolf-unit video** (fork of `rtl/yunit/`). **DONE: `wolf_pkg.sv`
+  (map/DMA-enum/palette constants) + `wolf_mem.sv` (memory controller, 27/27 by
+  `sim/tb_wolf_mem.sv`) + `wolf_dma.sv` (the T/Wolf SCALING blitter, dual-transcription
+  validated 160/160 by `sim/run_wolf_dma_matrix.sh`). Next: `wolf_video` (32768 direct
+  palette), `wolf_memsys` (wire the wolf_mem taps + wolf_dma), then the wolf boot TB.**
 
 ## Roadmap
 0. ✓ Fork Smash TV core; DCS core in progress (`../dcs-core`).
-1. **Finish the DCS core** — ✓ autobuffer (full 2.6M-instr MAME match) → **PCM
-   bit-exact in sim (next)** → synthesizable rewrite (BRAM/DDR3). (See dcs-core.)
-2. **Fork yunit → wolf video** — ✓ `wolf_pkg` ✓ `wolf_mem` (verified) → **`wolf_dma`
-   scaling blitter (next; WOLF_MEM_PLAN.md §3)** → wolf_video → wolf_memsys → boot TB.
+1. **Finish the DCS core** — ✓ autobuffer (2.6M match) ✓ **F19: real tracks BIT-EXACT
+   PCM in sim** → corpus sweep → synthesizable rewrite (BRAM/DDR3). (See dcs-core.)
+2. **Fork yunit → wolf video** — ✓ `wolf_pkg` ✓ `wolf_mem` (27/27) ✓ **`wolf_dma`
+   scaling blitter (160/160 dual-transcription)** → **wolf_video → wolf_memsys → boot TB (next)**.
 3. **Memory architecture for UMK3's scale** — ✓ DECIDED (measured): **Partition C —
    VRAM/framebuffer → dedicated SDRAM (w/ a burst controller replacing sdram_stock);
    gfx ROM + DCS ROM → HPS DDR3.** See `ARCHITECTURE-FITMENT.md`. Open: pin the true
