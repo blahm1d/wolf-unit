@@ -24,8 +24,18 @@
 > confirmed from the real builder (`midtunit_v.ipp`, fetched into gospel); "0x0D bug" re-
 > disconfirmed. Latent follow-ups: trigger-while-busy untested by construction; per-blit
 > blitexact.lua diff pending; real-blit replay has no scaling (attract uses none).
-> **NEXT: wolf_video (32768 direct palette, `&0x7fff`, scanline `rowaddr<<9`), wolf_memsys
-> (wire the wolf_mem DCS/PIC/IO/control taps + wolf_dma), then the wolf boot TB.**
+>
+> **STATUS 2026-07-07 — `wolf_video.sv` + `wolf_palram.sv` DONE + DUAL-TRANSCRIPTION 51/51
+> (`328f41a`).** Forked yunit_video scanout: DROP pen_map6 (VRAM word directly indexes palette,
+> `&0x7fff` 15-bit), palette widened to 32768 (`wolf_palram` AW 13→15), rowaddr = per-frame
+> INPUT (DPYSTRT double-buffer, MEASURED alternating 0xFFFC↔0xEFFC/frame), umk3 geometry from
+> MAME set_raw (8MHz/506/289). Python golden model (`sim/wolf_video_model.py`) vs RTL cross-
+> diffed 51/51 byte-exact (`sim/run_wolf_video_matrix.sh`); the cross-diff CAUGHT A REAL RTL BUG
+> (dropped `&0x3fe00` row-mask, fixed wolf_video.sv:137); 5 mutants killed (pal5bit zero-extend
+> killed 44). Measured: umk3 = 34010-internal timing → wolf_video OWNS its raster. **DCS D14
+> synth-refactor SCOPED (`../../dcs-core/SYNTH-REFACTOR-PLAN.md`, reviewed SOUND).**
+> **NEXT: `wolf_memsys` — wire wolf_mem (DCS/PIC/IO/control taps) + wolf_dma (src/fb/reg/blit_irq)
+> + wolf_video/palram (scan channel + palette port) into the system; then the wolf boot TB.**
 
 
 Actionable change list to fork `rtl/yunit/yunit_mem.sv` (1091 lines, Smash T.V. Y-unit) →
