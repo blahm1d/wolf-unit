@@ -89,7 +89,7 @@ module tb_wolf_boot_memsys;
   int ngold = 0;
   initial begin
     for (int i=0;i<NGOLD_MAX;i++) gold[i] = 32'hFFFF_FFFF;
-    $readmemh("../mame-gospel/trace/umk3_main_pc.ref", gold);
+    $readmemh("../../mame-gospel/trace/umk3_main_pc.ref", gold);
     // count populated entries (unread stay 0xFFFFFFFF sentinel)
     ngold = 0;
     for (int i=0;i<NGOLD_MAX;i++) if (gold[i] !== 32'hFFFF_FFFF) ngold = i+1;

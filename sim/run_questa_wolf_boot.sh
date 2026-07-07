@@ -26,6 +26,10 @@ if [ -z "$VLOG" ] || [ -z "$VSIM" ]; then
 fi
 echo "using: $VLOG"
 unset LM_LICENSE_FILE MGLS_LICENSE_FILE
+# Questa FSE 25.1std uses SALT licensing. Default to the machine's free FSE license
+# files (Altera Self-Service Licensing) unless the caller already set SALT_LICENSE_SERVER.
+: "${SALT_LICENSE_SERVER:=C:\\altera\\LR-175212_License.dat;C:\\altera\\LR-175213_License.dat}"
+export SALT_LICENSE_SERVER
 
 VLOG_FLAGS="-sv -quiet -svinputport=var ${EXTRA_VLOG:-}"
 
