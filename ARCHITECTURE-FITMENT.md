@@ -142,6 +142,52 @@ NOT a mandate to flip — it is a flag to decide EMPIRICALLY:**
 (N64 dev-methodology mining — reference-emulator state-diffing, staged bring-up — was requested but that
 agent returned stub output; re-mine separately. Our MAME-diff method is the same family.)
 
+## ★ MEMORY PARTITION DECISION (2026-07-06 — measured demand + RTL ceilings, adversarially verified)
+This SUPERSEDES the speculative "gfx→SDRAM, DCS→DDR3" plan below. Grounded in a measured MAME blit
+profile + a cycle-level read of the core's actual SDRAM RTL.
+
+**DEMAND (measured, exact Wolf `dma_w` decode):** peak heavy full-screen scene ≈ **145 MB/s** SDRAM
+traffic, **framebuffer-dominated**: VRAM write **97** (16bpp, 1 word/px, *write-only* — confirmed, not
+RMW) + raster read **11** + gfx-ROM read **37** (bpp 4–6). Verify pass found **autoerase adds ~28 MB/s**
+the tap didn't count → **real heavy demand ≈ 170 MB/s**. Running-fight peak still uncaptured (bounded by
+the same full-screen-redraw physics; a fight only *raises* it, which strengthens this decision).
+
+**CEILINGS (from the RTL, verified):**
+- One **MT48LC16M16, 16-bit @ 96 MHz** (`pll.v`, `yunit_top.sv`) → raw **192 MB/s**.
+- **As wired today = ~18–21 MB/s.** The stock `sdram_stock.sv` is `BURST_LENGTH=3'b000` (single-access,
+  line 45) through a grant-held arbiter + sequential adapter ≈ 10–11 clk/word, zero pipelining. **8× short
+  — must be replaced regardless of partition.** (SmashTV survives it only because it keeps VRAM in BRAM
+  and puts just cold ROM on SDRAM.)
+- **With a proper bank-interleaved page-burst controller ≈ ~120 MB/s** realistic on this short-burst,
+  3-stream, RMW-contended, scale-strided workload (defensible; the 130–155 top end is optimistic).
+- **HPS DDR3:** 64-bit core port, ~600 MB/s reliable for *bursted sequential* reads (up to ~950 with an
+  N64-style 2× clock + deep FIFO) — but only **~150–350 MB/s for short-random RMW, and this repo already
+  measured RMW-over-DDR dropping ~75% of pixels**. Shared with the HDMI scaler (~250–400 MB/s) + Linux.
+
+**VERDICT — one 16-bit SDRAM cannot host everything** (170 MB/s demand vs ~120 MB/s best-case ceiling =
+deficit). **Split by PERSONALITY, not size → Partition C:**
+
+| Region | MB/s | Pattern | HOME | Why |
+|---|---|---|---|---|
+| **VRAM / framebuffer** | ~108 (+28 erase) | short, per-pixel, latency-critical, per-frame deadline | **dedicated SDRAM** | zero scaler/Linux contention, deterministic; it's the hog AND latency-critical → keep it on the private low-latency bus |
+| **gfx sprite ROM** | ~37 (read) | read-only, row-contiguous (flat unpack), burst-friendly, cold | **HPS DDR3** | <5–10% of DDR3's reliable budget; contention-tolerant; frees SDRAM |
+| **DCS ROM** (8 MB) | low | cold read | **HPS DDR3** | already planned; trivial alongside gfx |
+
+**Key insight (opposite of the naive N64 reading):** the bandwidth *hog* is the **framebuffer**, not the
+gfx ROM — and the framebuffer is *also* the latency-critical one, so it KEEPS the dedicated SDRAM and the
+small, cold, burst-friendly **gfx emigrates to DDR3**. Putting the frame-critical framebuffer on the
+shared DDR3 (Partition B) is the one mistake this architecture cannot absorb (75%-pixel-drop RMW risk).
+
+**MANDATORY companions (not optional):** (1) replace the stock controller with a bank-interleaved burst
+controller (21 → ~120 MB/s); (2) **widen gfx fetch to 2 B/word** — `G_SRC`/`G_CGFX` read a word and use 1
+byte (`yunit_sdram_arb.sv:117-118`) = 50% waste; (3) line-buffer the raster read + deep write-FIFO the
+blitter writes to keep the SDRAM path burst-shaped. **Reserve:** 2×-clock the dedicated SDRAM (N64 play)
+→ ~2× ceiling, if C + (1)-(3) still can't hold the framebuffer.
+
+**Cheapest next measurement (do before controller effort):** re-run the existing deterministic `dma_w`
+tap over a *captured 2-player fight* (large scaled sprites, fatality, Shao Kahn stage) — resolves the one
+open variable (true peak = 145 or 200+?) and decides whether the 2×-clock becomes mandatory vs reserve.
+
 ## Where the fitment issues WILL reside (predicted)
 1. **SDRAM bandwidth, not capacity, is the wall.** UMK3's sprites are enormous and the
    blitter reads them constantly; at Wolf-unit resolution/refresh that's a large sustained
