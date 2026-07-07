@@ -68,10 +68,39 @@ R_* localparams — in yunit_mem or the pkg — and extend.)
   layout differs from Y-unit control_w — pin exact bits from the video-device control handler
   (video bank, /autoerase, watchdog) via MAME-diff before wiring.
 
-## 3. wolf_dma (fork yunit_dma.sv)
-Use the corrected T-unit register decode already in wolf_pkg (`DMA_COMMAND=1`, WIDTH=6, HEIGHT=7,
-`dma_regmap(bank,off)`, CONFIG bit5 = regbank, blit fires on regnum==1 + bit15). Framebuffer 16bpp.
-Diff `midwunit_video::dma_w` control-bit semantics vs Y-unit via MAME-diff.
+## 3. wolf_dma — NOT a light fork; the scaling-blitter port (the "sprite elephant")
+**⚠ Scoped 2026-07-06 from the gospel (`midtunit_v.cpp:695` dma_w + `:420-640` dma_draw).**
+The T/Wolf blitter is a SCALING blitter and is structurally a different, larger engine than
+yunit_dma's 1:1 rowbytes draw. Reuse from yunit_dma: the FSM SHELL (S_IDLE/SETUP/ROW/FETCH/
+WRITE/DONE), the register-file + busy/blit_irq/fb_ack self-pacing, the src_/fb_ port shape.
+REPLACE: the register decode and the entire draw loop. Gospel delta:
+
+- **Register decode (already in wolf_pkg):** `regnum = register_map[regbank][offset]`,
+  `regbank = (regf[DMA_CONFIG]>>5)&1` — use `dma_regmap(bank,off)`. Blend `COMBINE_DATA` into
+  `regf[regnum]`; **actions ONLY when `regnum==DMA_COMMAND(1)`**; clear blit_irq every COMMAND
+  write; trigger on COMMAND bit15. (yunit_dma triggered on reg 0 + used DMA_ROWBYTES — GONE.)
+- **Setup (dma_w:721-758):** bpp=`(cmd>>12)&7`; xpos&`XPOSMASK`, ypos&`YPOSMASK`, width&0x3ff,
+  height&0x3ff, palette&0x7f00, color&0xff; yflip=`(cmd>>5)&1`; preskip=`(cmd>>8)&3`,
+  postskip=`(cmd>>10)&3`; **xstep=`SCALE_X?:0x100`, ystep=`SCALE_Y?:0x100`** (the scaling —
+  NET-NEW); 4 clips topclip/botclip&0x1ff, leftclip/rightclip&0x3ff; gfxoffset from
+  OFFSETLO|OFFSETHI<<16; **mode `(cmd&0x0f)==0x0c` => gfxoffset=0 (fill, no src)**; range-fix
+  `>=0x2000000 -=`, `>=0xf8000000 -=`, `<0x10000000` else skip.
+- **Draw loop (dma_draw:420-640):** doubly-nested `while(iy<height)/while(ix<width)` in 8.8
+  FIXED-POINT — `ix += xstep`, source advance `o += bpp * ((ix>>8)delta)`, dest `sx`/`sy`
+  wrap `& XPOS/YPOSMASK`, per-pixel X clip `sx in [leftclip,rightclip]`, per-row Y clip
+  `sy in [topclip,botclip]`. Skip path (Skip=1): preskip/postskip/startskip/endskip from an
+  EXTRACTGEN(0xff) leading byte. Dest = `&videoram[sy*512]` (row stride 512), 16bpp word.
+- **Pixel modes** = the `<Zero,NonZero>` template params (PIXEL_COLOR/PIXEL_COPY/nop) selected
+  by `command&0x0f` via MAME's `s_dma_draw`/dispatch table — DIFFERENT decode than yunit_dma's
+  mode_c case (which was midyunit's). Pin the mode->(Zero,NonZero,Skip,Scale) table from the
+  dma_draw dispatch, not by analogy to Y-unit.
+- **Completion IRQ:** `m_dma_irq_cb` — asserted at end (our blit_irq -> memsys int1, already the
+  P0016 pattern in the Y-unit core). Same wiring.
+
+**METHOD (mandatory, per MAME-first doctrine):** build this MAME-diff-driven. `docs/tools/`
+has the correct decoder (`blitexact.lua`) + captured blits; diff the RTL blitter's written
+{sx,sy,word} stream against MAME's per-blit for a boot/attract sequence. Do NOT validate a
+scaling blitter with a self-consistency TB alone. Frame-buffer 16bpp, VRAM 0x80000 (wolf_mem).
 
 ## 4. CMOS seed/persist (Phase 0)
 Zero-seed already works (nvram inits to 0; not cleared on reset — survives the game's own
