@@ -104,31 +104,36 @@ module tb_wolf_boot_memsys;
   logic [31:0] div_pc_got, div_pc_exp; int div_idx = -1;
   logic [31:0] max_pc = 0;
 
+  // One entry per RETIRED INSTRUCTION, matching MAME's per-instruction golden.
+  // The fetch event (CORE_FETCH & mem_req & mem_ack) fires once per instruction
+  // opcode fetch (immediate words are fetched in other states). Count on its
+  // RISING EDGE: a multi-cycle HELD fetch (ack held) collapses to one entry, but
+  // a genuine loop re-fetch of the same PC (e.g. DSJS) counts EACH iteration —
+  // exactly what MAME logs (the old `mem_addr != last_fetch` dedup wrongly
+  // collapsed loop iterations, diverging on the first delay loop @FF817A70x100).
+  logic fev_q = 1'b0;
   always @(posedge clk) if (!rst) begin
     cyc <= cyc + 1;
     if (illegal_w) saw_illegal <= 1'b1;
     if (pc_w == RESET_PC_EXPECTED) pc_hit_vector <= 1'b1;
-    if (state_w == CORE_FETCH && mem_req && mem_ack) begin
+    fev_q <= (state_w == CORE_FETCH && mem_req && mem_ack);
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_q) begin  // rising edge = 1 retired instr
       if (mem_addr > max_pc) max_pc <= mem_addr;
       if (npc == 0 && mem_addr == RESET_PC_EXPECTED) first_fetch_ok <= 1'b1;
-      // Only advance on a NEW distinct fetch PC (one entry per retired instruction;
-      // the golden ref is one PC per executed instruction).
-      if (mem_addr != last_fetch) begin
-        // diff against the golden, in order, until the first mismatch or ref end.
-        if (!diverged && !matched_all && gi < ngold) begin
-          if (mem_addr !== gold[gi]) begin
-            diverged   <= 1'b1;
-            div_idx    <= gi;
-            div_pc_got <= mem_addr;
-            div_pc_exp <= gold[gi];
-          end else begin
-            gi <= gi + 1;
-            if (gi + 1 >= ngold) matched_all <= 1'b1;
-          end
+      // diff against the golden, in order, until the first mismatch or ref end.
+      if (!diverged && !matched_all && gi < ngold) begin
+        if (mem_addr !== gold[gi]) begin
+          diverged   <= 1'b1;
+          div_idx    <= gi;
+          div_pc_got <= mem_addr;
+          div_pc_exp <= gold[gi];
+        end else begin
+          gi <= gi + 1;
+          if (gi + 1 >= ngold) matched_all <= 1'b1;
         end
-        last_fetch <= mem_addr;
-        npc <= npc + 1;
       end
+      last_fetch <= mem_addr;
+      npc <= npc + 1;
     end
   end
 
