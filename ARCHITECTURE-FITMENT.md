@@ -1,0 +1,67 @@
+# UMK3 fitment architecture — planning for the sprite/VFX elephant
+
+UMK3 is a *far* bigger core than Smash TV in one dimension that dominates everything:
+**graphics data volume.** Smash TV's Y-unit gfx is a few MB; UMK3's Wolf-unit gfx is a
+declared **32 MB region (~20 MB of actual digitized-actor sprite data)**. That, plus the
+**8 MB DCS sound ROM**, is what this document plans around — up front, before the port,
+so the memory architecture is right the first time instead of hitting a wall at Quartus.
+
+## Memory inventory (measured from MAME `midwunit.cpp` ROM_START(umk3))
+| region | size | access pattern | natural home |
+|---|---|---|---|
+| gfx ("video") sprite ROM | **32 MB region, ~20 MB data** | blitter random reads, HEAVY per frame | **SDRAM** |
+| DCS sound ROM | **8 MB** | ADSP-2105 sequential-ish reads, LOW bandwidth | **DDR3 (HPS)** ← key call |
+| 34010 program ROM | 1 MB | CPU fetch | SDRAM or BRAM |
+| VRAM (framebuffer) | ~512 KB | blitter R/W + raster read | SDRAM (Smash TV pattern) |
+| palette | 32768 colors (~64 KB) | CPU write, raster read | **BRAM** |
+| DCS internal PM/DM/iram | ~a few KB | ADSP internal | BRAM |
+
+**The crunch:** ~20 MB gfx + 1 MB prog + 0.5 MB VRAM + 8 MB DCS = **~29.5 MB on a single
+32 MB MiSTer SDRAM (MT48LC16M16).** It *fits* — with ~2.5 MB headroom — but only if
+everything is on that one chip, and then *all of it shares one memory's bandwidth.*
+
+## Where the fitment issues WILL reside (predicted)
+1. **SDRAM bandwidth, not capacity, is the wall.** UMK3's sprites are enormous and the
+   blitter reads them constantly; at Wolf-unit resolution/refresh that's a large sustained
+   read rate. Put the DCS 8 MB ROM on the same SDRAM and its reads steal blitter cycles →
+   dropped frames / blitter stalls. **This is the #1 predicted problem.**
+2. **VRAM placement.** ~512 KB. DE10-Nano (Cyclone V) has ~690 KB of M10K BRAM *total*,
+   shared with palette, DCS RAMs, TMS34010 internal, line buffers, FIFOs. VRAM in BRAM
+   would consume most of the budget and likely not fit alongside everything → VRAM stays
+   in SDRAM (as Smash TV Phase 6 does), which *adds* to the bandwidth problem in #1.
+3. **Blitter throughput.** The Y-unit blitter (`yunit_dma`) may not sustain UMK3's sprite
+   volume. Wolf-unit's blitter is faster/wider; the fork must match its throughput AND the
+   SDRAM arbiter must give it top priority.
+4. **Palette depth.** 32768-color Wolf palette vs Y-unit's smaller `pen_map6` — bigger
+   palette BRAM + a wider raster read path.
+5. **Two big consumers on one bus.** gfx (blitter) and sound (DCS) are the two heavy memory
+   users. On one SDRAM they serialize; the fix is to split them across two memories.
+
+## The plan (decided up front)
+**Split the two heavy consumers across SDRAM and DDR3:**
+- **gfx sprite ROM (~20 MB) → SDRAM.** The blitter gets a (nearly) dedicated SDRAM;
+  arbiter priority: blitter > CPU-prog > VRAM > refresh.
+- **DCS sound ROM (8 MB) → HPS DDR3** (via `sys/ddr_svc` + `f2sdram`). DCS reads are
+  low-bandwidth (audio sample rate), so DDR3's higher latency is fine, and it frees ~8 MB
+  of SDRAM capacity AND its bandwidth for the blitter. **This is the decisive move.**
+- **VRAM (~512 KB) → SDRAM** (Smash TV `vram_sdram` pattern) with a BRAM line-buffer for
+  the raster read; revisit BRAM-resident VRAM only if the budget allows after the port.
+- **palette (~64 KB), 34010 prog (mirror), DCS PM/DM/iram → BRAM.**
+
+**Result:** SDRAM holds ~20.5 MB (gfx + VRAM + prog) — comfortable in 32 MB, and the
+blitter no longer fights the DCS for bandwidth. Works on a stock 32 MB MiSTer board.
+
+## Contingencies
+- **If VRAM-in-SDRAM bandwidth is still tight:** target a 64 MB / 128 MB SDRAM board (keep
+  DCS on SDRAM there since capacity is no longer a concern), or move VRAM to BRAM if the
+  final budget permits.
+- **If DDR3 latency hurts DCS:** a small BRAM cache/prefetch window over the DCS ROM (its
+  access is largely sequential within a track), or fall back to DCS-on-SDRAM on 64 MB+.
+- **Blitter bursts:** use the widest SDRAM burst the controller supports for gfx fetch;
+  the Smash TV `yunit_sdram_arb` already batches — tune burst length for UMK3's sprite runs.
+
+## Inherited from Smash TV Phase 6 (don't re-solve)
+- gfx-ROM-in-SDRAM + VRAM-in-SDRAM with clocked BRAM line buffers is already proven.
+- The combinational-multi-word-read → clocked-BRAM lesson (`vram_sdram`, `yunit_mem`).
+- The SDRAM arbiter multiplexing gfx/prog/VRAM/ioctl onto one word port.
+UMK3 scales these up and adds the SDRAM↔DDR3 split for the DCS ROM.
