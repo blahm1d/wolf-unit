@@ -43,11 +43,24 @@ Smash TV = Y-unit, UMK3 = Wolf-unit — same lineage, so most of the core transf
   real tms34010 + wolf_memsys + umk3 ROM boot from reset vec 0xFF8178E0 and the :maincpu PC stream
   MATCHES MAME. The first "frontier" (DSJS @FF817A70) was a boot-TB PC-capture-granularity bug
   (dedup vs MAME's per-instr trace) — FIXED (`4eb0228`); boot advanced 13 → 212 matched instrs.**
-  **NEW FRONTIER (root-caused): a DATA divergence at `CMP A0,A1 @FFB90080` — MAME A0=A1=0xFFD7
-  (Z=1, JREQ@FFB902A0 taken), DUT A0=0x00000000/A1=0x0000FFFF (Z=0, falls through). NOT the CMP or
-  MMFM (core leaves flags unaffected per SPVU001A); the DUT's regs are WRONG — the 0x0000/0xFFFF
-  pattern smells like a wolf_memsys/wolf_mem READ returning wrong data (our integration RTL, not the
-  proven core). NEXT: back-trace where A0/A1 were last loaded (which mem read) + diff vs MAME.**
+  **FRONTIER @`CMP A0,A1 @FFB90080` — MEASURED + RESOLVED (NOT an RTL bug; a WARM-vs-FRESH CMOS
+  oracle mismatch).** Two-sided register+read diff (additive `NOTE:` instrumentation in
+  `tb_wolf_boot_memsys.sv` + MAME `mame-gospel/trace/jreq_a7.tr`): the code @FFB8FF80 is a boot
+  checksum that sums BYTES read via `MOVB *A7` from a CMOS table at bit-addrs 0x014011A0..F0
+  (A7 = 0x014011E0 = CMOS region, confirmed). MAME (warm nvram) reads 0x00/0x00/0x28/0xFF/0xD7 →
+  A0=A1=0xFFD7 → Z=1 → JREQ@FFB902A0 taken. The DUT reads the SAME addresses (rd[13/17/20]
+  addr=0x014011d0/e0/f0) and gets 0x00 → A0=0x0/A1=0xFFFF → falls through. **The CMOS decode +
+  `cmos_r` read (wolf_mem.sv:335 sub-decode, :403 `nvram[rel]`) are byte-identical to MAME
+  (midwunit_m.cpp:48-50 `return m_nvram[offset]`). The ONLY difference is CMOS INITIAL CONTENTS:
+  the boot TB seeds nvram all-zero (wolf_mem.sv:282), MAME loaded a saved warm `nvram` file.**
+  PROOF: re-running MAME with a ZEROED nvram (nvram_device::DEFAULT_ALL_0, midwunit.cpp:640) makes
+  MAME ALSO produce A0=0x0/A1=0xFFFF/ST=0x20000830 @FFB90080 — byte-identical to the DUT. So the
+  212-instr "frontier" is a stale ORACLE: `umk3_main_pc.ref` was captured with warm CMOS (its
+  index 212 = FFB902F0 = the JREQ-TAKEN target); the DUT (fresh CMOS) correctly matches fresh-CMOS
+  MAME (FFB902B0, fall-through). **Disproves the prior "wolf_mem/wolf_memsys read returns wrong
+  data" hypothesis (a would-be false alarm; core/wolf RTL are correct).** NEXT (a separate task):
+  either regenerate `umk3_main_pc.ref` from a FRESH-CMOS MAME run, or seed the boot-TB nvram to the
+  warm pattern — then the boot advances past the checksum. No RTL fix.**
 
 ## Roadmap
 0. ✓ Fork Smash TV core; DCS core in progress (`../dcs-core`).

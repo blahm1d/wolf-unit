@@ -137,6 +137,74 @@ module tb_wolf_boot_memsys;
     end
   end
 
+  // ---- ADDITIVE INSTRUMENTATION (measure-only; does NOT touch the PC-diff) ----
+  // Goal: resolve the DATA divergence at CMP A0,A1 @FFB90080. The golden (MAME
+  // main_jreq.tr) shows the FIRST arrival at FFB90080 has A0=A1=0x0000FFD7 (Z=1 ->
+  // JREQ@FFB902A0 taken), built from a byte-sum checksum whose bytes come from
+  // MOVB *A7 stack reads. The DUT is reported to reach FFB90080 with A0=0x0/A1=0xFFFF.
+  //   (1) On the FFB90080 fetch, $display a NOTE: line with the DUT's A0/A1/ST
+  //       (A0=u_core.u_regfile.a_regs[0], A1=a_regs[1], ST=u_core.u_status_reg.st_q).
+  //   (2) Keep a ring of the last N CPU DATA READS served (state==CORE_MEMORY,
+  //       mem_req&mem_ack&!mem_we) with addr+size+data+decoded region, and dump it
+  //       at the FFB90080 fetch so we can see WHICH read returned 0x0 instead of
+  //       the checksum bytes. Region decode mirrors wolf_mem.sv casez(a_q[31:20]).
+  localparam int NRD = 32;
+  logic [31:0] rd_addr [0:NRD-1];
+  logic [31:0] rd_data [0:NRD-1];
+  logic  [5:0] rd_sz   [0:NRD-1];
+  logic [31:0] rd_pc   [0:NRD-1];
+  int          rd_head = 0, rd_n = 0;
+  logic dmev_q = 1'b0;
+  logic dumped_jreq = 1'b0;
+
+  // region name from a bit-address's high nibbles (mirror of wolf_mem decode).
+  function automatic string rgn_name(input logic [31:0] ba);
+    logic [11:0] hi = ba[31:20];
+    casez (hi)
+      12'h000,12'h001,12'h002,12'h003: rgn_name = "VRAM";
+      12'h010,12'h011,12'h012,12'h013: rgn_name = "RAM";
+      12'h014: rgn_name = ba[19] ? "CMOSEN" : "CMOS";
+      12'h016: rgn_name = ba[19] ? "SOUND"  : "SECURITY";
+      12'h018: rgn_name = ba[19] ? "PAL"    : "IO";
+      12'h01a: rgn_name = "DMA";
+      12'h01b: rgn_name = "CTRL";
+      12'h02?,12'h03?,12'h04?,12'h05?,12'h06?: rgn_name = "GFX";
+      12'hff8,12'hff9,12'hffa,12'hffb,12'hffc,12'hffd,12'hffe,12'hfff: rgn_name = "ROM";
+      default: rgn_name = "NONE";
+    endcase
+  endfunction
+
+  always @(posedge clk) if (!rst) begin
+    // Capture each CPU DATA READ served on the rising edge of the CORE_MEMORY ack.
+    dmev_q <= (state_w == CORE_MEMORY && mem_req && mem_ack && !mem_we);
+    if ((state_w == CORE_MEMORY && mem_req && mem_ack && !mem_we) && !dmev_q) begin
+      rd_addr[rd_head] <= mem_addr;
+      rd_data[rd_head] <= mem_rdata;
+      rd_sz  [rd_head] <= mem_size;
+      rd_pc  [rd_head] <= pc_w;
+      rd_head <= (rd_head + 1) % NRD;
+      if (rd_n < NRD) rd_n <= rd_n + 1;
+    end
+
+    // On the FFB90080 fetch edge, dump A0/A1/ST + the read ring (once).
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_q
+        && mem_addr == 32'hFFB9_0080 && !dumped_jreq) begin
+      dumped_jreq <= 1'b1;
+      $display("NOTE: === DUT @CMP A0,A1 FFB90080 (retired PC #%0d) ===", npc);
+      $display("NOTE:   A0=%08x A1=%08x ST=%08x   (MAME golden: A0=0000FFD7 A1=0000FFD7 ST=80000830)",
+               u_core.u_regfile.a_regs[0], u_core.u_regfile.a_regs[1], u_core.u_status_reg.st_q);
+      $display("NOTE:   ---- last %0d CPU data reads (oldest->newest), addr=34010 bit-addr ----", rd_n);
+      begin
+        int base; base = (rd_head - rd_n + 2*NRD) % NRD;
+        for (int k = 0; k < rd_n; k++) begin
+          int idx; idx = (base + k) % NRD;
+          $display("NOTE:   rd[%0d] pc=%08x addr=%08x sz=%0d data=%08x region=%s",
+                   k, rd_pc[idx], rd_addr[idx], rd_sz[idx], rd_data[idx], rgn_name(rd_addr[idx]));
+        end
+      end
+    end
+  end
+
   initial begin
     repeat (8) @(posedge clk); rst <= 1'b0;
     while (cyc < MAX_CYCLES && !diverged && !matched_all) @(posedge clk);
