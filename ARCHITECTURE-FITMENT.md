@@ -49,36 +49,52 @@ the last thing integrated and the most instrumented (bandwidth counters in sim +
 everything is on that one chip, and then *all of it shares one memory's bandwidth.*
 
 ## Bandwidth budget — the number to design around ("fit sprites early")
-Per the WIDE-BERTH doctrine we measure, not guess. The measurement method is built and
-**validated** (`mame-gospel/trace/blitbw.lua`): a MAME Lua tap on the Wolf blitter's DMA
-register window (`0x01a00000` + mirror `0x01a80000`) tracks `DMA_WIDTH`/`DMA_HEIGHT` and,
-on each `DMA_COMMAND` write with bit-15 set (blit trigger), accumulates `width*height`
-per frame → gfx-read = VRAM-write pixel volume.
+Per the WIDE-BERTH doctrine we measure, not guess.
 
-**Measurement status (MAME headless) — instrumented, live number pending.** Reliable
-tap-driven measurement (counters written *from the memory tap*, not a frame hook — the
-frame-notifier writer froze the output file, so an earlier "~12 writes / 0 blits" reading
-was a ~0.8 s artifact and is retracted): the CPU runs (PC sweeps `0xFF81CA60–0xFFBBEC80`)
-and drives the DMA register block **extremely hard** — ~1.4 M register writes / 95 s,
-actively loading gfx offsets (e.g. `0xC002`), width/height (`125×12`), palette, etc. **But
-the COMMAND register's bit-15 blit trigger is never asserted** (histogram: every reg-0
-write is `0x0000`), so **0 blits fire** — even with *verified* coin+start+select injection
-(confirmed: `set_value` clears the right IN2 bits — `coin→FFFE`, `start→FFFB`).
-Interpretation: UMK3 on **blank NVRAM, headless** sits in a boot/attract/setup state that
-*prepares* blits but never *fires* them; blind menu-injection didn't reach true gameplay.
-The live peak number needs UMK3 at a genuine rendering state (a mid-fight savestate, or the
-exact NVRAM-init + menu-nav sequence). Tooling is in place (`docs/tools/`): tap-driven
-counter, `emu.wait` input sequencer, per-frame peak sampler.
+**Measurement status (MAME headless) — RESOLVED 2026-07-06. MAME runs UMK3 perfectly; the
+earlier "prepares blits but never fires" reading was a DECODE BUG, now fixed + re-verified.**
+With initialized NVRAM UMK3 reaches character-select and fights; the exact-MAME blit decoder
+counts **57,089 blits / 45 s** on a warm boot (`mame-gospel/trace/snap/umk3_verify.png` =
+a fully-rendered SELECT YOUR FIGHTER screen — 20+ digitized portraits + an animated sprite,
+every pixel a blit). Two things had been conflated:
+
+1. **OFF-BY-ONE REGISTER DECODE (root cause of the phantom "0 blits").** The DMA register
+   enum's index 0 is **`DMA_LRSKIP`**, not `DMA_COMMAND` — every prior read (and the scoping
+   summary) silently dropped it. Correct indices: **`DMA_COMMAND=1`, `DMA_OFFSETLO=2`,
+   `DMA_XSTART=4`, `DMA_YSTART=5`, `DMA_WIDTH=6`, `DMA_HEIGHT=7`, `DMA_CONFIG=15`.** A blit
+   fires on a write where `register_map[regbank][offset]==1` (`regbank=(reg[DMA_CONFIG]>>5)&1`)
+   with bit-15 set — i.e. **offset 1** (addr `0x01A00010` / mirror `0x01A80010`), NOT offset 0.
+   Our old tap checked offset 0 (`DMA_LRSKIP`, always `0x0000`) and dismissed the *real*
+   command writes at offset 1 as "OFFSETLO false positives." Correct decoder = exact MAME
+   replication in **`docs/tools/blitexact.lua`** (use it everywhere; a base+reg0 tap misreads
+   a working blitter as dead — as it did here). LESSON (add to donor-constant audit): a fork
+   inherits the donor's ENUM ORDERING too — verify index-by-index against the header.
+
+2. **CMOS/NVRAM-INIT BOOT GATE (real + benign — the part of the POST hypothesis that holds).**
+   On a **virgin-CMOS first boot** UMK3 runs a factory CMOS-init/attract pass that legitimately
+   does NOT blit: it spins an io/video-status busy-wait (reads `0x0187FF80/FFA0`, compares vs
+   expected values in mainram, strobes the watchdog at `0x0187FFB0`), then expects the
+   initialized CMOS to persist across a reboot. Proven causally — same script, same fresh
+   `-nvram_directory`, no input, MAME persisting nvram between runs: **boot 1 (virgin) = 0 blits;
+   boot 2 (persisted) = 57,089 blits**, the nvram file the ONLY changed variable. It is NOT a
+   failing RAM/ROM checksum and NOT a reset loop (PC never near the `0xFFFFFExx` reset vector;
+   security PIC read 17×, DCS sound 1× — neither is the stall).
 
 **Two findings that carry into the core build:**
-1. **CPU bring-up will hit the same boot gating** — our sim will also sit in a prepare-but-
-   -don't-fire state until NVRAM is initialized and the boot is scripted to a rendering
-   state. Plan for it; don't expect blitter traffic from a cold headless boot.
-2. **Measure the blitter at its own ports, not the CPU bus.** The blit *trigger* (COMMAND
-   bit-15) is CPU-visible, but the blitter's actual gfx-ROM reads and VRAM writes are
-   *internal* to the video device — invisible to a CPU-space tap. In our RTL the blitter is
-   a separate module with its own SDRAM port, so bandwidth counters belong *there* (sim
-   probes on the gfx-read / VRAM-write ports), which is where the FITMENT budget matters.
+1. **CMOS is a hard boot gate — the core MUST seed + persist it.** Provide default-initialized,
+   reset-persistent CMOS (MAME's nvram is DEFAULT_ALL_0 + persists on exit). Without it the core
+   reproduces the virgin-CMOS io-poll idle and *looks* like it never boots. AND: a genuinely
+   wrong ROM-load / memory-map / protection implementation would FAIL the self-test and present
+   **identically** to this benign idle — so bring-up needs a discriminator (with seeded CMOS,
+   does the io-status compare ever satisfy and blits start? yes → memory/ROM/protection sound;
+   no → audit map constants). This is the user's POST instinct, correctly scoped.
+2. **Measure the blitter at its OWN ports, not the CPU bus.** The trigger (DMA_COMMAND bit-15)
+   is CPU-visible, but the blitter's actual gfx-ROM reads and VRAM writes are *internal* to the
+   video device — invisible to a CPU-space tap. In our RTL the blitter is a separate module with
+   its own SDRAM port, so bandwidth counters belong *there* (sim probes on the gfx-read/VRAM-write
+   ports). CPU-side we can only count blit *commands* (57k/45s attract ≈ ~23 blits/frame, avg
+   sprite small e.g. 16×15 — an ATTRACT floor; a fight is materially higher; peak still wants a
+   mid-fight capture).
 
 **First-order budget (grounded, pending the live refinement):**
 - screen ~400×254 @ 54.5 Hz = ~102 K px/frame full redraw.
@@ -90,6 +106,41 @@ counter, `emu.wait` input sequencer, per-frame peak sampler.
 - A single MT48LC16M16 (16-bit @ ~100 MHz) sustains ~100-120 MB/s effective → the video
   path is **~40 % of one SDRAM.** Feasible with CPU headroom **only if the DCS 8 MB ROM
   is OFF this SDRAM (on DDR3)** — which is exactly the decided partition. ✅ the plan holds.
+
+## N64_MiSTer strategy — mined 2026-07-06 (challenges the SDRAM/DDR3 split)
+The N64 core (Robert Peip) is the canonical "impossible" MiSTer port; its memory playbook bears
+directly on ours (sources: `N64.sv`, `DDR3Mux.vhd`, `SDRamMux.vhd`, `n64top.vhd` + Peip interviews).
+
+**⚠️ It INVERTS our class-assignment.** N64 puts its bandwidth-critical main RAM (RDRAM) in **HPS
+DDR3** and its write-once cartridge ROM in **SDRAM** — because RDRAM's per-frame demand exceeded the
+16-bit SDRAM ceiling. By that logic UMK3's **32 MB gfx** (blitter re-reads huge sprites every frame)
+is the **RDRAM analog** → candidate for DDR3; the **8 MB DCS ROM** (loaded once, read at audio rate)
+is the **cartridge analog** → SDRAM. Our current plan is the reverse (gfx→SDRAM, DCS→DDR3). **This is
+NOT a mandate to flip — it is a flag to decide EMPIRICALLY:**
+- DDR3 is **shared** with Linux/ARM + the HDMI scaler, so it is NOT free bandwidth — N64 still hits
+  random stalls (a few games crash) even after mitigation. Our ~44 MB/s must be discounted for
+  scaler/Linux bus-theft.
+- **If UMK3's real blitter demand fits under the DEDICATED, non-shared SDRAM ceiling, SDRAM is the
+  safer, more deterministic home** (no scaler contention). N64 went to DDR3 only because it *didn't*
+  fit. The deciding number is blitter bytes/frame (peak fight) vs SDRAM sustained vs DDR3-minus-scaler
+  — which we still owe (needs a mid-fight capture; attract floor now measured at ~23 blits/frame).
+
+**Patterns to adopt wholesale (documented in N64 RTL):**
+- **One central arbiter, fixed strict priority, one write FIFO per producer** with nearfull
+  backpressure; reads burst up to **255 beats**; **no data cache**. UMK3 priority: blitter sprite-fetch
+  (deadline: finish before scanout) > DCS audio DMA (soft-real-time) > CPU/CMOS/service.
+- **Run the external-memory interface at 2× the functional clock** to absorb shared-bus contention
+  (proven N64 countermeasure).
+- **BRAM only for tiny scratchpads + DEEP rate-matching FIFOs**, never a sprite/texture working-set
+  cache (won't fit ~690 KB; N64 streams textures from RDRAM per-primitive with a 4 KB TMEM). Our BRAM:
+  palette + VRAM line-buffer + a deep FIFO on every external producer/consumer (currently under-budgeted).
+- **Pack gfx for the bus width + fetch in long contiguous bursts** (a 64-bit DDR3 beat = 8 useful bytes
+  only if the burst returns contiguous pixels; burst efficiency often dominates achievable bandwidth).
+- **9th-bit split trick** (park an odd-width side-channel in SDRAM with its own FIFO) — hold in reserve
+  IF the Wolf gfx word has a separately-timed priority/attribute/Z channel (check at the video fork).
+
+(N64 dev-methodology mining — reference-emulator state-diffing, staged bring-up — was requested but that
+agent returned stub output; re-mine separately. Our MAME-diff method is the same family.)
 
 ## Where the fitment issues WILL reside (predicted)
 1. **SDRAM bandwidth, not capacity, is the wall.** UMK3's sprites are enormous and the
