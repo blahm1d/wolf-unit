@@ -31,21 +31,24 @@ Smash TV = Y-unit, UMK3 = Wolf-unit — same lineage, so most of the core transf
   DCSExplorer golden WAV, tracks 046a 1920/1920 + 526c 4080/4080; Gate-1 full 2.6M PC
   match intact). The sound chip is PROVEN. **Synthesizable-refactor (D14) SCOPED + reviewed
   SOUND** (`../dcs-core/SYNTH-REFACTOR-PLAN.md`; execution model = instruction-atomic multi-
-  cycle FSM, empirically confirmed cycle-accuracy is NOT needed). Next: corpus sweep + the
-  refactor. Detail in `../dcs-core/` (entry STATUS.md).
-- **`rtl/wolf/` — the Wolf-unit video** (fork of `rtl/yunit/`). **DONE: `wolf_pkg.sv` +
-  `wolf_mem.sv` (27/27, `tb_wolf_mem`) + `wolf_dma.sv` (T/Wolf SCALING blitter, dual-
-  transcription 160/160) + `wolf_video.sv`+`wolf_palram.sv` (scanout: 32768 direct palette,
-  DPYSTRT double-buffer, dual-transcription 51/51 by `sim/run_wolf_video_matrix.sh` — the
-  cross-diff caught a real `& 0x3fe00` row-mask bug). Next: `wolf_memsys` (wire the wolf_mem
-  DCS/PIC/IO/control taps + wolf_dma + wolf_video/palram), then the wolf boot TB.**
+  cycle FSM, empirically confirmed cycle-accuracy is NOT needed). ✓ **Corpus sweep: 76/77
+  tracks BIT-EXACT** (proof broadened 2→76; both latent nits still unreached; 0007 open).
+  Next: the synth refactor. Detail in `../dcs-core/` (entry STATUS.md).
+- **`rtl/wolf/` — the Wolf-unit video/memory** (fork of `rtl/yunit/`). **ALL DONE: `wolf_pkg` +
+  `wolf_mem` (27/27) + `wolf_dma` (160/160) + `wolf_video`+`wolf_palram` (51/51) +
+  `wolf_memsys.sv` (integrates all 4 blocks; connectivity TB PASS — blit→fb→VRAM readback via
+  CPU + scan channel, dma_palette fold, blit_irq→int1, io/sound/pic/ctrl taps). ROM prep done
+  (`sim/make_maindata_hex.py` → umk3 program hex; ROM_PROG_OFF=0x0; reset vec 0xFF8178E0; MAME
+  maincpu PC golden). Next: run the BOOT SMOKE under Questa (`sim/run_questa_wolf_boot.sh` —
+  real 34010 + wolf_memsys + umk3 hex, PC-diff vs golden) → measure the boot frontier → MRA/emu wrapper.**
 
 ## Roadmap
 0. ✓ Fork Smash TV core; DCS core in progress (`../dcs-core`).
-1. **Finish the DCS core** — ✓ autobuffer (2.6M match) ✓ F19 (real tracks bit-exact) ✓
-   **synth-refactor SCOPED (D14, reviewed SOUND)** → corpus sweep → the refactor. (See dcs-core.)
-2. **Fork yunit → wolf video** — ✓ `wolf_pkg` ✓ `wolf_mem` (27/27) ✓ `wolf_dma` (160/160)
-   ✓ **`wolf_video`+`wolf_palram` (51/51 dual-transcription)** → **wolf_memsys → boot TB (next)**.
+1. **Finish the DCS core** — ✓ autobuffer (2.6M) ✓ F19 ✓ synth-refactor SCOPED (D14) ✓
+   **corpus sweep (76/77 bit-exact)** → execute the refactor (0007 root-cause pending). (See dcs-core.)
+2. **Fork yunit → wolf video/mem** — ✓ `wolf_pkg` ✓ `wolf_mem` (27/27) ✓ `wolf_dma` (160/160)
+   ✓ `wolf_video`+`wolf_palram` (51/51) ✓ **`wolf_memsys` (connectivity PASS)** → **boot smoke
+   (Questa) → measure frontier → integrate (next)**.
 3. **Memory architecture for UMK3's scale** — ✓ DECIDED (measured): **Partition C —
    VRAM/framebuffer → dedicated SDRAM (w/ a burst controller replacing sdram_stock);
    gfx ROM + DCS ROM → HPS DDR3.** See `ARCHITECTURE-FITMENT.md`. Open: pin the true

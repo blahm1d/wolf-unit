@@ -34,8 +34,20 @@
 > (dropped `&0x3fe00` row-mask, fixed wolf_video.sv:137); 5 mutants killed (pal5bit zero-extend
 > killed 44). Measured: umk3 = 34010-internal timing → wolf_video OWNS its raster. **DCS D14
 > synth-refactor SCOPED (`../../dcs-core/SYNTH-REFACTOR-PLAN.md`, reviewed SOUND).**
-> **NEXT: `wolf_memsys` — wire wolf_mem (DCS/PIC/IO/control taps) + wolf_dma (src/fb/reg/blit_irq)
-> + wolf_video/palram (scan channel + palette port) into the system; then the wolf boot TB.**
+>
+> **STATUS 2026-07-07 — `wolf_memsys.sv` DONE + CONNECTIVITY GATE PASS (`f6864d0`).** Structural
+> fork of yunit_memsys gluing all 4 wolf blocks. DMA region key `[31:20]==0x01A` (+0x80000 mirror)
+> → wolf_dma, else → wolf_mem; taps surfaced as ports; blit_irq→int1→lint1; fb self-paced by
+> wolf_mem.fb_ack. `sim/tb_wolf_memsys.sv` (built with the REAL `-DUSE_HW_RAM -DUSE_SDRAM_VRAM`
+> backends) PASSES non-vacuously: blit→fb→VRAM read back via CPU + scan channel, dma_palette copy
+> fold, int1 assert-on-done/clear-on-COMMAND, palram mirror, io/sound/pic/ctrl taps — re-reproduced.
+> **ROM prep done** (`sim/make_maindata_hex.py`: umk3 34010 program hex from roms/umk3.zip per
+> midwunit.cpp:877; **ROM_PROG_OFF=0x0** — umk3 fills the WHOLE 0xFF8-window, not SmashTV's 0x60000;
+> reset vec 0xFF8178E0 cross-checked vs MAME; 8000-PC :maincpu golden `umk3_main_pc.ref`). **Boot
+> smoke** (`sim/tb_wolf_boot_memsys.sv`, real 34010 + wolf_memsys, PC-diff) compiles clean under
+> Questa but couldn't RUN in the agent env (needs Questa license + the untracked gospel) — frontier UNMEASURED.
+> **NEXT: run the boot smoke under Questa (`sim/run_questa_wolf_boot.sh`) → measure the first PC
+> divergence = the next 34010-patch target → MRA/emu wrapper. (Also: root-cause DCS track 0007.)**
 
 
 Actionable change list to fork `rtl/yunit/yunit_mem.sv` (1091 lines, Smash T.V. Y-unit) →
