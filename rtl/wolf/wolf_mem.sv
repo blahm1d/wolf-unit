@@ -90,7 +90,9 @@ module wolf_mem
   parameter int CMOS_WORDS = 32'h6000,   // battery NVRAM, FLAT (region 0x01400000-0x0145FFFF = 0x6000 words)
   parameter int GFX_PIXELS = 32'h180000, // unpacked gfx-ROM pixels (sim window; real gfx -> SDRAM/DDR3)
   parameter     ROM_HEX    = "umk3_maindata.hex",
-  parameter     GFX_HEX    = "build/umk3_gfx.hex" // unpacked 1 byte/pixel (make_gfx_hex.py)
+  parameter     GFX_HEX    = "build/umk3_gfx.hex", // unpacked 1 byte/pixel (make_gfx_hex.py)
+  parameter     CMOS_HEX   = "build/umk3_cmos.hex" // sim-only WARM CMOS seed (make_cmos_hex.py);
+                                                    // ONLY loaded under `ifdef WOLF_CMOS_SEED
 )(
   input  logic        clk,
   input  logic        rst,
@@ -280,6 +282,17 @@ module wolf_mem
 `endif
     for (int i = 0; i < PAL_WORDS;  i++) pal[i]  = 16'h0000;
     for (int i = 0; i < CMOS_WORDS; i++) nvram[i] = 16'h0000;
+`ifdef WOLF_CMOS_SEED
+    // SIM-ONLY warm-CMOS seed: overrides the zero-init above with a captured MAME
+    // battery image so the boot leaves the virgin-CMOS io-poll and blits a real
+    // frame. Macro-gated OFF by default -> changes NO default init and NO HW/RTL
+    // behavior (the fresh-CMOS PC-diff boot gate stays byte-identical). Guarded
+    // exactly like GFX_HEX below. On HW this same BRAM is filled by hps_io nvram
+    // persistence (Phase 6), not $readmemh. Packing: CMOS word i = {8'h00, byte},
+    // one byte-valued MAME m_nvram entry per word (midwunit_m.cpp:48 cmos_r ->
+    // m_nvram[offset]; make_cmos_hex.py).
+    $readmemh(CMOS_HEX, nvram);
+`endif
 `ifndef USE_EXT_ROM
     $readmemh(ROM_HEX, rom);
 `endif

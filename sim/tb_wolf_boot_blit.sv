@@ -1,0 +1,205 @@
+// tb_wolf_boot_blit.sv — BOOT-BLIT MILESTONE: the real TMS34010 core booting
+// through wolf_memsys with a WARM CMOS seed, run past the virgin-CMOS io-poll,
+// tapping the FIRST real gfx blit and diffing its decoded DMA registers against
+// MAME's captured warm-CMOS FIRST_BLIT.
+//
+// Fork of tb_wolf_boot_memsys.sv. Differences:
+//   - defines WOLF_CMOS_SEED (compile-time, via the runner's +define) so wolf_mem
+//     $readmemh's the captured warm nvram over the zero-init. Fresh-CMOS PC-diff
+//     boot stays untouched (that gate does NOT define the macro).
+//   - DROPS the PC-diff golden loop entirely. This TB's oracle is the first blit,
+//     not the PC stream (the fresh-CMOS golden saturates at the io-poll: BLITS=0).
+//   - runs a generous cycle budget so the boot passes the io-poll -> factory-init
+//     -> first blit (MAME warm-CMOS: first blit is issued after the CMOS records
+//     are validated; see mame-gospel/trace/cmosdisc.txt).
+//   - taps the DMA COMMAND trigger inside u_sys.u_dma. On the FIRST blit trigger
+//     (trig_w: reg_we & regnum==DMA_COMMAND & wdata bit15) it $displays a
+//     "NOTE: FIRST_BLIT" line with the decoded regs, so the runner's NOTE: filter
+//     surfaces it. At the trigger, every setup register (OFFLO/OFFHI/XSTART/YSTART/
+//     WIDTH/HEIGHT/PAL/COLOR/CONFIG) is already latched in regf[] (written on prior
+//     offsets); the COMMAND is the triggering reg_wdata itself (wolf_dma.sv:151,
+//     midtunit_v.cpp COMBINE_DATA full-word -> new command IS reg_wdata).
+//
+// GOLDEN (mame-gospel/trace/cmosdisc.txt:47-48, vind_b_boot2.txt BLITS>0):
+//   FIRST_BLIT @dma_off=01A80010 CMD=C002  W=10 H=12  (hex; =16x18 dec)
+//   OFFLO=AFE6 OFFHI=0BD9 XSTART=015A YSTART=0050 PAL=0303 COLOR=0000 CONFIG=0030
+// dma_off 01A80010 = the +0x80000 MIRROR of the DMA base, offset 0x10 -> reg 1 =
+// DMA_COMMAND (wolf_pkg.sv:43 DMA_COMMAND=1; wolf_mem.sv:338 both 0x01a0/0x01a8
+// decode to R_DMA). "offset-1+bit15 decode" per the HANDOFF blit-decode note.
+//
+// Requires Questa (SV struct-literals). Run: sim/run_questa_wolf_blit.sh.
+
+`timescale 1ns/1ps
+module tb_wolf_boot_blit;
+  import tms34010_pkg::*;
+
+  localparam logic [31:0] RESET_PC_EXPECTED = 32'hFF81_78E0;   // ROM-prep triple-match
+  // Warm CMOS: MAME reaches the first blit well within the first ~hundreds of
+  // thousands of instrs (the io-poll is short once CMOS validates). Give a
+  // generous budget; the run ends as soon as the first blit fires.
+  localparam int MAX_CYCLES = 8000000;
+
+  logic clk = 1'b0, rst = 1'b1;
+  always #5 clk = ~clk;
+
+  logic                        mem_req, mem_we;
+  logic [ADDR_WIDTH-1:0]       mem_addr;
+  logic [FIELD_SIZE_WIDTH-1:0] mem_size;
+  logic [DATA_WIDTH-1:0]       mem_wdata, mem_rdata;
+  logic                        mem_ack;
+  core_state_t                 state_w;
+  logic [ADDR_WIDTH-1:0]       pc_w;
+  instr_word_t                 instr_w;
+  logic                        illegal_w;
+
+  // gfx source stub: drive valid (the blit fetches gfx bytes; feed a benign
+  // pattern — the first-blit register decode does not depend on gfx contents).
+  logic        src_req;
+  logic [31:0] src_addr;
+  logic  [7:0] src_data;
+  logic        src_ack;
+  logic        blit_busy, int1;
+  always_ff @(posedge clk) begin src_ack <= src_req; src_data <= src_addr[7:0]; end
+
+  logic        snd_data_wr, snd_reset, pic_wr, pic_reset, watchdog_kick;
+  logic  [7:0] snd_data_o, pic_wdata;
+  logic  [1:0] gfxbank_o;
+  logic        erase_busy;
+
+  tms34010_core u_core (
+    .clk(clk), .rst(rst),
+    .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
+    .mem_size(mem_size), .mem_wdata(mem_wdata),
+    .mem_rdata(mem_rdata), .mem_ack(mem_ack),
+    .state_o(state_w), .pc_o(pc_w), .instr_word_o(instr_w), .illegal_opcode_o(illegal_w),
+    .lint1_in(int1)                       // P0016: DMA-done -> LINT1
+  );
+
+  // NOTE: the boot TB drives the IO inputs all-1s. MAME's warm-CMOS first-boot
+  // io_r case4 status word must let the poll pass; wolf_mem serves case4 from
+  // {pic_status, snd_stat}. pic_status=0 / snd_stat=0 here (same as boot smoke),
+  // which the fresh-CMOS gate already proves reaches the io-poll. The warm seed
+  // is what carries the boot PAST the poll into factory-init + blitting.
+  wolf_memsys #(
+    .ROM_WORDS(32'h80000), .ROM_PROG_OFF(28'h0),
+    .ROM_HEX("build/umk3_maindata.hex"), .GFX_HEX("build/umk3_gfx.hex"),
+    .CMOS_HEX("build/umk3_cmos.hex")
+  ) u_sys (
+    .clk(clk), .rst(rst),
+    .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
+    .mem_size(mem_size), .mem_wdata(mem_wdata),
+    .mem_rdata(mem_rdata), .mem_ack(mem_ack),
+    .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
+    .inputs(64'hFFFF_FFFF_FFFF_FFFF),
+    .int1(int1),
+    .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_reset(snd_reset),
+    .snd_rdata(8'h00), .snd_stat(16'h0000),
+    .pic_wr(pic_wr), .pic_wdata(pic_wdata), .pic_reset(pic_reset),
+    .pic_rdata(8'h00), .pic_status(4'h0),
+    .watchdog_kick(watchdog_kick), .gfxbank_o(gfxbank_o),
+    .erase_start(1'b0), .erase_row0(9'h0), .erase_lines(10'h0), .erase_busy(erase_busy),
+    .blit_busy(blit_busy)
+  );
+
+  // ---- book-keeping ------------------------------------------------------
+  int  cyc = 0, npc = 0;
+  logic [31:0] max_pc = 0;
+  logic first_fetch_ok = 0, saw_illegal = 0, pc_hit_vector = 0;
+  logic fev_q = 1'b0;
+  int   blits_seen = 0;
+  logic first_blit_done = 0;
+
+  always @(posedge clk) if (!rst) begin
+    cyc <= cyc + 1;
+    if (illegal_w) saw_illegal <= 1'b1;
+    if (pc_w == RESET_PC_EXPECTED) pc_hit_vector <= 1'b1;
+    fev_q <= (state_w == CORE_FETCH && mem_req && mem_ack);
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_q) begin
+      if (mem_addr > max_pc) max_pc <= mem_addr;
+      if (npc == 0 && mem_addr == RESET_PC_EXPECTED) first_fetch_ok <= 1'b1;
+      npc <= npc + 1;
+    end
+  end
+
+  // ---- CMOS-READ TAP (measure-only): prove the warm seed loaded + packs right.
+  // Capture the DUT's reads of the factory-signature window (byteidx 0x11A..0x11F,
+  // 34010 bit-addr 0x014011A0..0x014011F0) and print the first few, so we can diff
+  // vs mame-gospel/trace/cmoscheck_warm.txt (03/FF/FC at 0x11D/0x11E/0x11F).
+  int cmos_rd_seen = 0;
+  logic dmev2_q = 1'b0;
+  always @(posedge clk) if (!rst) begin
+    dmev2_q <= (state_w == CORE_MEMORY && mem_req && mem_ack && !mem_we);
+    if ((state_w == CORE_MEMORY && mem_req && mem_ack && !mem_we) && !dmev2_q) begin
+      // R_CMOS window & the factory-sig byteidx range
+      if (mem_addr[31:20] == 12'h014 && !mem_addr[19]
+          && mem_addr[15:4] >= 12'h11A && mem_addr[15:4] <= 12'h11F
+          && cmos_rd_seen < 24) begin
+        cmos_rd_seen <= cmos_rd_seen + 1;
+        $display("NOTE: CMOS_R @%08x byteidx=0x%03x = %04x (MAME warm: 11D=0003 11E=00FF 11F=00FC)",
+                 mem_addr, mem_addr[15:4], mem_rdata[15:0]);
+      end
+    end
+  end
+
+  // ---- CMP A0,A1 @FFB90080 TAP (measure-only): the warm-vs-fresh MAME PC refs
+  // diverge at exactly this PC (idx 212): warm A0==A1 -> JREQ taken -> boot proceeds
+  // to blit; fresh A0!=A1 -> fall-through -> re-init loop. Dump the DUT's A0/A1/ST
+  // here under the warm seed to name whether the checksum matches.
+  logic dumped_cmp = 1'b0;
+  always @(posedge clk) if (!rst) begin
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_q
+        && mem_addr == 32'hFFB9_0080 && !dumped_cmp) begin
+      dumped_cmp <= 1'b1;
+      $display("NOTE: === DUT @CMP A0,A1 FFB90080 (WARM seed) A0=%08x A1=%08x ST=%08x ===",
+               u_core.u_regfile.a_regs[0], u_core.u_regfile.a_regs[1], u_core.u_status_reg.st_q);
+      $display("NOTE:   warm-MAME golden here: A0==A1 (Z=1) -> JREQ taken. fresh: A0!=A1 -> fall-through.");
+    end
+  end
+
+  // ---- FIRST-BLIT TAP ----------------------------------------------------
+  // Hierarchical tap into the DMA blitter. u_sys.u_dma.trig_w pulses for exactly
+  // one cycle when a COMMAND write with bit15 lands (wolf_dma.sv:151). At that
+  // instant all setup regs are in regf[]; the COMMAND being written is reg_wdata.
+  // d_addr_q (wolf_memsys.sv:233) holds the full 34010 DMA bit-address (mirror-
+  // aware 0x01A00010 / 0x01A80010).
+  always @(posedge clk) if (!rst) begin
+    if (u_sys.u_dma.trig_w) begin
+      blits_seen <= blits_seen + 1;
+      if (!first_blit_done) begin
+        first_blit_done <= 1'b1;
+        $display("NOTE: FIRST_BLIT #%0d @dma_off=%08x  (cyc=%0d retired_pc#=%0d)",
+                 blits_seen + 1, u_sys.d_addr_q, cyc, npc);
+        // CMD = the triggering command word (reg_wdata); setup regs from regf[].
+        // Field masks mirror MAME's decode (wolf_pkg widths); print raw regf too.
+        $display("NOTE:   CMD=%04x W=%02x H=%02x  (offset-1+bit15 decode; DMA_COMMAND=1)",
+                 u_sys.u_dma.reg_wdata,
+                 u_sys.u_dma.r_width  & 16'h03ff,
+                 u_sys.u_dma.r_height & 16'h03ff);
+        $display("NOTE:   OFFLO=%04x OFFHI=%04x XSTART=%04x YSTART=%04x PAL=%04x COLOR=%04x CONFIG=%04x",
+                 u_sys.u_dma.r_offlo, u_sys.u_dma.r_offhi,
+                 u_sys.u_dma.r_xstart, u_sys.u_dma.r_ystart,
+                 u_sys.u_dma.r_pal, u_sys.u_dma.r_color, u_sys.u_dma.r_config);
+        $display("NOTE:   MAME golden: @dma_off=01A80010 CMD=C002 W=10 H=12 OFFLO=AFE6 OFFHI=0BD9 XSTART=015A YSTART=0050 PAL=0303 COLOR=0000 CONFIG=0030");
+      end
+    end
+  end
+
+  initial begin
+    repeat (8) @(posedge clk); rst <= 1'b0;
+    // run until the first blit fires or the cycle budget is exhausted.
+    while (cyc < MAX_CYCLES && !first_blit_done) @(posedge clk);
+    repeat (50) @(posedge clk);   // let the NOTE lines flush
+    $display("---- cyc=%0d retired_pcs=%0d max_pc=%08x final_pc=%08x blits=%0d",
+             cyc, npc, max_pc, pc_w, blits_seen);
+    if (!first_fetch_ok)
+      $display("FRONTIER: first fetch was not the reset vector %08x", RESET_PC_EXPECTED);
+    else if (first_blit_done)
+      $display("PASS: tb_wolf_boot_blit — DUT reached the io-poll exit and issued its FIRST blit (compare the NOTE: FIRST_BLIT regs above to MAME's golden)");
+    else
+      $display("FRONTIER: DUT still idle after %0d cycles — NO blit issued (warm CMOS seeded but boot did not exit the io-poll; a wolf_mem CMOS-read / io_r-compare divergence). Measure vs the warm-CMOS MAME trace.", cyc);
+    if (saw_illegal) $display("NOTE: an illegal opcode was flagged during the run");
+    $finish;
+  end
+
+  initial begin #800000000; $display("FRONTIER: global timeout (no blit within the wall-clock budget)"); $finish; end
+endmodule

@@ -62,7 +62,9 @@ module wolf_memsys
   parameter int          ROM_WORDS    = 32'h80000,
   parameter logic [27:0] ROM_PROG_OFF = 28'h0,
   parameter              ROM_HEX      = "umk3_maindata.hex",
-  parameter              GFX_HEX      = "build/umk3_gfx.hex"
+  parameter              GFX_HEX      = "build/umk3_gfx.hex",
+  parameter              CMOS_HEX     = "build/umk3_cmos.hex" // sim-only warm-CMOS seed
+                                                              // (only used under `ifdef WOLF_CMOS_SEED)
 )(
   input  logic        clk,
   input  logic        rst,
@@ -179,7 +181,7 @@ module wolf_memsys
 
   wolf_mem #(
     .ROM_WORDS(ROM_WORDS), .ROM_PROG_OFF(ROM_PROG_OFF),
-    .ROM_HEX(ROM_HEX), .GFX_HEX(GFX_HEX)
+    .ROM_HEX(ROM_HEX), .GFX_HEX(GFX_HEX), .CMOS_HEX(CMOS_HEX)
   ) u_mem (
     .clk(clk), .rst(rst),
     .mem_req(mem_req_m), .mem_we(mem_we), .mem_addr(mem_addr),

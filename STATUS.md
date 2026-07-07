@@ -62,6 +62,31 @@ Smash TV = Y-unit, UMK3 = Wolf-unit — same lineage, so most of the core transf
   either regenerate `umk3_main_pc.ref` from a FRESH-CMOS MAME run, or seed the boot-TB nvram to the
   warm pattern — then the boot advances past the checksum. No RTL fix.**
 
+  **BOOT-BLIT MILESTONE ATTEMPT (warm-CMOS seed) — NEW FRONTIER NAMED = PIC/DCS io_r status gate,
+  NOT a wolf_mem/DMA bug.** Built `sim/make_cmos_hex.py` (warm nvram → `build/umk3_cmos.hex`),
+  a macro-gated `` `ifdef WOLF_CMOS_SEED `` `$readmemh` in `wolf_mem.sv:283` (OFF by default — the
+  fresh-CMOS PC-diff gate `run_questa_wolf_boot.sh` still PASSES 8000/8000), and
+  `sim/tb_wolf_boot_blit.sv` + `sim/run_questa_wolf_blit.sh` (drops the PC golden; taps the first
+  `u_dma.trig_w` blit). **PACKING PROVEN (measured, not assumed):** `nvram.warm.bak` is 0xC000 bytes
+  = 0x6000 uint16-LE byte-valued entries (all high bytes 0); CMOS word i = `{8'h00, file[2*i]}`. The
+  DUT reads the seed back BYTE-EXACT (`byteidx 0x11D/E/F = 09/FF/F6`, verbatim the file) — so the
+  seed + `cmos_r` path (midwunit_m.cpp:48) are correct. **RESULT: NO blit after 8M cycles;
+  `max_pc=ffbbed00`.** Root-caused via two-sided diff: the warm `umk3_main_pc.ref.warm.bak` ITSELF
+  spins 7498/8000 PCs in a tight loop @`FFBBEC80→ECB0→ECC0→ECD0→ED00` — disassembled (unidasm):
+  `MOVE @0187FFC0h,A0 / BTST Ch,A0 / JRNE (exit) / DSJS A1`. `0187FFC0` = **io_r case 4** (ioshuffle
+  `i%8`; midwunit_m.cpp:105-124) = `(picret<<12) | sound_state_r()`; the loop exits only when **bit12
+  (PIC `status_r()` bit0) SETS** in response to the `MOVE A0,@1600000h` (PIC command write, =0x10 per
+  cmosdisc.txt). The DUT stubs `pic_status=4'h0` + `snd_stat=0` → io_r case4 = 0x0000 forever → the
+  poll never releases → the factory-init blit (which MAME issues far downstream, BLITS>0 only after
+  ~60 emulated s) is never reached. **The blit is gated on the `midway_serial_pic` + DCS
+  `sound_state_r` handshake, both NET-NEW integrations — NOT a wolf_mem CMOS-read, io_r-decode, or
+  DMA-reg bug (all measured correct). The captured `nvram.warm.bak` (and all ~16 sibling captures)
+  hold a running counter+checksum at 0x11D/0x11F, none matching the `03/FF/FC` instant in
+  `cmoscheck_warm.txt`; no saved battery image reproduces MAME's live PIC/sound run-state.** NEXT (a
+  separate task): integrate the PIC status/DCS `sound_state_r` so io_r case4 bit12 can set, then
+  re-run `run_questa_wolf_blit.sh` — the tap will print the first blit for a decode diff vs
+  `cmosdisc.txt` (CMD=C002 W=10 H=12 OFFLO=AFE6 …).
+
 ## Roadmap
 0. ✓ Fork Smash TV core; DCS core in progress (`../dcs-core`).
 1. **Finish the DCS core** — ✓ autobuffer (2.6M) ✓ F19 ✓ synth-refactor SCOPED (D14) ✓
