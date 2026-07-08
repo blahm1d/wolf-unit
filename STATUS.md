@@ -87,6 +87,27 @@ Smash TV = Y-unit, UMK3 = Wolf-unit — same lineage, so most of the core transf
   re-run `run_questa_wolf_blit.sh` — the tap will print the first blit for a decode diff vs
   `cmosdisc.txt` (CMD=C002 W=10 H=12 OFFLO=AFE6 …).
 
+  **★ UPDATE (2026-07-07) — io-poll RELEASE PROVEN + P0017 verified + Questa runners hardened.**
+  Added a PIC status stub to `sim/tb_wolf_boot_blit.sv` (`pic_status` bit0 → io_r case4 bit12).
+  Measured (Questa, `run_questa_wolf_blit.sh`): PIC stub bit0 @cyc=3238 → the CPU reads io_r case4
+  `A0=0x00001000` @cyc=7871 → the **io-poll RELEASES** (`max_pc ffbbed00→ffbbed10`, 18.6M PCs
+  retired). This is the **P0017 discriminating gate**: the release requires `BTST Ch` to test bit12
+  (P0017's TI 1's-complement bit-index); the buggy bit19 would AND `0x1000` to 0 → Z=1 → spin. The
+  fresh-CMOS boot smoke CANNOT show this (A0=0x0000 there → bit12==bit19==0, fix invisible). **P0017
+  independently VERIFIED this session:** static (unidasm `0x1E60`=`BTST Ch,A0`=bit12 == decode
+  `~instr[9:5]&31`=12) + dynamic (this release) + no-regression (boot 8000/8000, wolf
+  160/160+51/51+connectivity, DCS unchanged since `d7d4276`). **NEW FRONTIER (measure-next, NOT a
+  blit yet):** boot advanced past the io-poll into the RAM test and soft-reported a readback mismatch
+  `@FFBA6370` (got `0xb4`, expected `0xb6`) — a NAMED potential `wolf_mem` RAM read-back bug;
+  classify via MAME-diff. Blit still not reached within 120M cycles (gated further downstream on the
+  17-byte PIC serial read-back `pic_rdata`). Commits: blit gate `1a5912b`.
+  **TOOLING HARDENED:** the 4 Questa runners now source `sim/questa_lock.sh` — single-instance
+  nodelock serialization + orphan-vsim reap + real vsim pass/fail exit-propagation (fixes the
+  orphaned-vsim-holds-the-single-license stall that wedged the dev autopilot, and the
+  exit-0-on-license-failure fake-pass). Commit `0a25209`. The autopilot workflow gained a matching
+  nodelock guardrail + a verifier coverage-check (a gate that passes without discriminating the
+  change = PARTIAL, not CONFIRMED; deck `39189d8`).
+
 ## Roadmap
 0. ✓ Fork Smash TV core; DCS core in progress (`../dcs-core`).
 1. **Finish the DCS core** — ✓ autobuffer (2.6M) ✓ F19 ✓ synth-refactor SCOPED (D14) ✓
