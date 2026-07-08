@@ -16,6 +16,7 @@ case "$TB" in
     # HW backends: palette write-tap -> wolf_palram, VRAM -> vram_sdram_top -> sdram_model.
     DEFS=( -DUSE_HW_RAM -DUSE_SDRAM_VRAM )
     SRC+=( "$ROOT/rtl/wolf/wolf_mem.sv" "$ROOT/rtl/wolf/wolf_dma.sv" \
+           "$ROOT/rtl/wolf/wolf_pic.sv" \
            "$ROOT/rtl/wolf/wolf_memsys.sv" "$ROOT/rtl/wolf/wolf_palram.sv" \
            "$ROOT/rtl/yunit/vram_sdram.sv" "$ROOT/rtl/yunit/vram_sdram_top.sv" \
            "$ROOT/sim/sdram_model.sv" ) ;;
@@ -31,7 +32,7 @@ case "$TB" in
       SRC+=( "$ROOT/rtl/tms34010/rtl/$f.sv" )
     done
     SRC+=( "$ROOT/rtl/wolf/wolf_mem.sv" "$ROOT/rtl/wolf/wolf_dma.sv" \
-           "$ROOT/rtl/wolf/wolf_memsys.sv" ) ;;
+           "$ROOT/rtl/wolf/wolf_pic.sv" "$ROOT/rtl/wolf/wolf_memsys.sv" ) ;;
 esac
 SRC+=( "$ROOT/sim/$TB.sv" )
 

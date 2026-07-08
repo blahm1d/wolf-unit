@@ -54,6 +54,8 @@ module tb_wolf_memsys;
   logic        blit_busy, erase_busy;
   logic  [7:0] snd_rdata  = 8'h99;
   logic [15:0] snd_stat   = 16'h0ABC;
+  // PIC loop is now CLOSED INTERNALLY (wolf_memsys instantiates wolf_pic); these
+  // external port drivers are vestigial (wolf_mem reads the internal FSM, not them).
   logic  [7:0] pic_rdata  = 8'h42;
   logic  [3:0] pic_status = 4'h5;
 
@@ -77,9 +79,13 @@ module tb_wolf_memsys;
   logic [15:0] palv_awd, palv_bwd;
 
   // ---- DUT -------------------------------------------------------------
+  // PIC turnaround shrunk to a few cycles: this is a WIRING connectivity test, not
+  // a cadence test, so the real ~865k cold delay would just stall it. The faithful
+  // defaults are exercised by the boot/blit hosts.
   wolf_memsys #(
     .ROM_WORDS(32'h80000), .ROM_PROG_OFF(28'h0),
-    .ROM_HEX("nonexistent.hex"), .GFX_HEX("nonexistent.hex")
+    .ROM_HEX("nonexistent.hex"), .GFX_HEX("nonexistent.hex"),
+    .PIC_COLD_TURN(4), .PIC_WARM_TURN(4)
   ) dut (
     .clk(clk), .rst(rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
@@ -283,9 +289,21 @@ module tb_wolf_memsys;
 
     // ==== (d) io status / sound / security / control taps ==================
     $display("== (d) io/sound/security/control taps ==");
-    // io_r case 4 status = (pic_status<<12) | snd_stat. addr 0x01800040 -> off 4.
+    // io_r case 4 status = (wolf_pic.status<<12) | snd_stat (the PIC loop is now
+    // CLOSED INTERNALLY: wolf_memsys instantiates wolf_pic; the external pic_status
+    // port is vestigial). wolf_pic.status mirrors the last clock bit (midwayic.cpp:
+    // 212 m_status=(data>>4)&1). Drive a security_w 0x10 (clock hi) -> status=1 ->
+    // io_r case4 bit12 SETS; a 0x00 write (clock lo) clears it. Both prove the real
+    // FSM -> io_r case4 bit12 wire, not a hand stub.
+    bus_write(32'h01600000, 6'd16, 32'h00000010);   // security_w 0x10 -> raw stat=1
+    repeat (10) @(posedge clk);                      // let the (shrunk) turnaround elapse
     bus_read(32'h01800040, 6'd16, d);
-    check("io_status_case4", d, {16'h0, ({pic_status, 12'd0} | snd_stat)});
+    check("io_status_case4_bit12_set", d, {16'h0, (16'h1000 | snd_stat)});
+    // 0x00 write drops bit12 immediately (picstat "BIT12 1->0 on every PIC_W") and
+    // advances the response byte; read before the turnaround re-elapses (< COLD/WARM).
+    bus_write(32'h01600000, 6'd16, 32'h00000000);   // security_w 0x00 -> stat=0 (+advance)
+    bus_read(32'h01800040, 6'd16, d);
+    check("io_status_case4_bit12_clr", d, {16'h0, snd_stat});
     // io_r case 0 = port0 = inputs[15:0] = 0xAAAA.
     bus_read(32'h01800000, 6'd16, d); check("io_port0", d, 32'h0000AAAA);
 
@@ -296,9 +314,14 @@ module tb_wolf_memsys;
     check("snd_data_byte", {24'h0, cap_snd_byte}, 32'h000000A5);
     bus_read(32'h01680000, 6'd16, d); check("sound_r", d, 32'h00000099);
 
-    // security PIC: security_r -> pic_rdata; security_w -> pic_wr strobe + byte.
+    // security PIC (INTERNAL wolf_pic loop): the 0x10/0x00 write pair above clocked
+    // the first response byte through (midwayic.cpp:214-222: on the falling edge with
+    // low nibble 0, m_buff = m_data[m_idx++]). WOLF_PIC_SPEC.md §3: pic_rom[0]=0xF6.
+    // security_r (midwunit_m.cpp:338 = pic.read()) must return that byte. This proves
+    // the wolf_pic response ROM -> wolf_mem R_SECURITY read path end-to-end.
     clr_mon();
-    bus_read(32'h01600000, 6'd16, d); check("security_r", d, 32'h00000042);
+    bus_read(32'h01600000, 6'd16, d); check("security_r_pic_rom0_F6", d, 32'h000000F6);
+    // security_w strobe + byte still surfaced on the wolf_mem tap (drives wolf_pic).
     bus_write(32'h01600000, 6'd16, 32'h0000005A);
     check1("pic_wr_strobe", saw_pic_wr, 1'b1);
     check("pic_wr_byte", {24'h0, cap_pic_byte}, 32'h0000005A);

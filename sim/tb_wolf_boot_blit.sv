@@ -73,52 +73,19 @@ module tb_wolf_boot_blit;
   logic  [1:0] gfxbank_o;
   logic        erase_busy;
 
-  // WOLF PIC STATUS STUB state (driven below; declared here so the wolf_memsys
-  // port connection .pic_status({3'h0,pic_status_bit0}) sees a real reg, not an
-  // implicit net). Contract + rationale at the always-block near FIRST-BLIT TAP.
-  logic        pic_status_bit0 = 1'b0;
-
-  // ---- WOLF PIC SERIAL READ-BACK STUB (anti-piracy 17-byte handshake) -----
-  // MAME device = midway_serial_pic_emu (init_umk3 -> wunit_picemu, midwunit.cpp
-  // :666-670,1742). midwayic.cpp is ABSENT from the gospel tree, so the response
-  // is MEASURED, not transcribed: a 17-byte serial read-back clocked out over the
-  // security_r path (0x01600000, security_r = pic.read(), midwunit_m.cpp:338-343).
-  // Gospel = mame-gospel/trace/picpoll.txt SEC_R #1..#17 + the VERDICT line
-  // "SEC_R #1..#17 values 00,F6,9A,01,DB,09,25,08,B4,60,6C,17,02,0E,4A,1E,2B".
-  // These 17 bytes are consumed ONCE, pre-blit (all reads tagged PRE-BLIT), gating
-  // the downstream factory-init check; the io_r case-4 status poll releases on
-  // pic_status bit12 alone (0 security_r reads precede the bit12 flip, picpoll (b)).
-  //
-  // STRUCTURE (architect-ratified, fit-driven): a 17x8 response ROM + a 5-bit read
-  // pointer — a handful of LUTs + one small counter, ZERO M10K / ZERO DSP, the same
-  // class as the pic_status stub. NOT a soft PIC16C57 core. For this sim the bytes
-  // are hardcoded from gospel; the eventual synthesizable Wolf PIC block is this
-  // exact ROM+FSM (a Phase-6 integration, out of scope here).
-  //
-  // Serial cadence (GOSPEL-FAITHFUL, picpoll.txt PIC_W + picstat.txt BIT12): each
-  // response byte is clocked by a security_w write PAIR 0x10 -> 0x00 (the serial
-  // clock). The 0x00 write is the serial-clock FALLING EDGE: on it the PIC (a)
-  // advances the serial read pointer to the next response byte and (b) begins a
-  // fixed ~3120-cycle turnaround, after which io_r case4 bit12 (status_r bit0)
-  // RE-ASSERTS; the next 0x10 write CLEARS bit12 again (picstat.txt: BIT12 1->0 on
-  // each write, 0->1 ~3120-3184 cyc later; picpoll.txt SEC_R dcyc~3120 after 0x00).
-  // The pointer therefore advances on the WRITE-PAIR (not on the read) — the read
-  // (security_r) merely samples pic_rom[ptr] presented this cycle. ptr HOLDS at 16
-  // after the 17th byte (the 17 reads are one-shot pre-blit; holding is safe).
-  //
-  // STRUCTURE (architect RATIFIED, fit-driven): a 17x8 response ROM + a 5-bit read
-  // pointer + a ~12-bit turnaround counter + a status FF — a handful of LUTs, ONE
-  // small counter, ZERO M10K / ZERO DSP; this IS the synthesizable Wolf
-  // midway_serial_pic realization (promotable to rtl/wolf later). MAME defines the
-  // 17 byte values + the 2-write/byte cadence; this FSM holds the same observable
-  // io_r/security_r behavior.
-  localparam logic [7:0] PIC_ROM [0:16] = '{
-    8'h00, 8'hF6, 8'h9A, 8'h01, 8'hDB, 8'h09, 8'h25, 8'h08, 8'hB4,
-    8'h60, 8'h6C, 8'h17, 8'h02, 8'h0E, 8'h4A, 8'h1E, 8'h2B
-  };
-  int          pic_ptr      = 0;         // 0..16, advances on the 0x10->0x00 pair
-  logic  [7:0] pic_rdata_stub;
-  assign       pic_rdata_stub = PIC_ROM[pic_ptr];   // sampled the cycle of the read
+  // ---- WOLF PIC observers (the loop is now CLOSED INSIDE wolf_memsys) ---------
+  // The per-gate TB PIC hand-stub is REMOVED. wolf_memsys instantiates the real
+  // wolf_pic FSM (rtl/wolf/wolf_pic.sv, unit-proven vs picpoll.txt) + a MAME-diffed
+  // turnaround gate on io_r case4 bit12 (rtl/wolf/wolf_memsys.sv). The taps below
+  // OBSERVE that real FSM via hierarchical refs — they no longer drive anything:
+  //   u_sys.u_pic.idx        = m_idx (0..16, response ROM pointer)
+  //   u_sys.u_pic.resp_data  = m_buff (the byte security_r returns)
+  //   u_sys.pic_status_int   = the turnaround-gated io_r case4 bit12 (status_r bit0)
+  // This is exactly what the acceptance asks: "the wolf_pic FSM (not a hand stub)
+  // drives io_r case4 bit12" and "the 17-byte pic_rdata serial read-back".
+  wire        pic_status_bit0 = u_sys.pic_status_int;    // gated bit12 (observer)
+  wire [4:0]  pic_ptr         = u_sys.u_pic.idx;         // real response pointer
+  wire [7:0]  pic_rdata_stub  = u_sys.u_pic.resp_data;   // real response byte (buff)
 
   tms34010_core u_core (
     .clk(clk), .rst(rst),
@@ -169,7 +136,9 @@ module tb_wolf_boot_blit;
     // Constant (not cadenced): both FFB5A2E0 reads return 0xFFC0 (stable idle).
     .snd_rdata(8'h00), .snd_stat(16'h0C00),
     .pic_wr(pic_wr), .pic_wdata(pic_wdata), .pic_reset(pic_reset),
-    .pic_rdata(pic_rdata_stub), .pic_status({3'h0, pic_status_bit0}),
+    // pic_rdata/pic_status are now VESTIGIAL wolf_memsys inputs (the PIC loop is
+    // internal); tie them off. The real response/status come from u_sys.u_pic.
+    .pic_rdata(8'h00), .pic_status(4'h0),
     .watchdog_kick(watchdog_kick), .gfxbank_o(gfxbank_o),
     .erase_start(1'b0), .erase_row0(9'h0), .erase_lines(10'h0), .erase_busy(erase_busy),
     .blit_busy(blit_busy)
@@ -296,82 +265,15 @@ module tb_wolf_boot_blit;
     end
   end
 
-  // ---- WOLF PIC STATUS + SERIAL FSM (gospel-cadence-faithful; picpoll+picstat) -
-  // MAME io_r case4 = (pic.status_r()<<12) | sound_state_r()  (midwunit_m.cpp:105-124).
-  // wolf_mem serves case4 as {pic_status,12'd0}|snd_stat, so pic_status[0] maps to
-  // bit12 of the CPU's read word. The boot's io-poll BTST Ch tests bit12 ONLY;
-  // snd_stat is a DON'T-CARE (=0).
-  //
-  // GOSPEL (mame-gospel/trace/picstat.txt BIT12 waveform + picpoll.txt PIC_W/SEC_R):
-  // the serial clock is a security_w write PAIR 0x10 -> 0x00. On EACH security_w the
-  // PIC's status_r bit0 (=bit12) CLEARS (picstat: BIT12 1->0 on every PIC_W), and it
-  // RE-ASSERTS a fixed ~3120-cyc turnaround later (picstat: 0->1 ~3120-3184 cyc after
-  // the write; picpoll: SEC_R issues ~3120 cyc after the 0x00 write). The 0x00 write
-  // = serial-clock FALLING EDGE: on it, ADVANCE the serial read pointer to the next
-  // response byte (so the security_r that follows the turnaround samples the NEXT
-  // byte). Detect the pair by watching pic_wdata on the pic_wr strobe:
-  //   0x10 write -> CLEAR bit12, restart turnaround (does not advance the pointer);
-  //   0x00 write -> ADVANCE pointer, CLEAR bit12, restart turnaround.
-  // bit12 then re-asserts PIC_TURNAROUND cyc after the most recent write.
-  //
-  // This unifies the early status poll and the serial phase: the very first io-poll
-  // (@FFBBEC80, only 0x10 writes, no 0x00) still releases because bit12 asserts a
-  // turnaround after the 0x10 write (the 880k cold-start settle in picstat is a
-  // firmware artifact, not load-bearing — a short deterministic turnaround from the
-  // first write suffices, and the fresh-CMOS PC-diff gate already proves that path).
-  //
-  // pic_reset (io_w bit5) is EDGE-triggered: picstat holds bit5 HIGH for long spans,
-  // so a level-trigger would pin bit12 low and no poll would ever release; only the
-  // reset TRANSITION reloads the turnaround.
-  //
-  // STRUCTURE = the synthesizable Wolf midway_serial_pic (architect RATIFIED): a
-  // status FF + a ~12-bit turnaround down-counter + a 5-bit read pointer + 17x8 ROM
-  // — a handful of LUTs, one small counter, ZERO M10K/DSP, no Fmax risk on Cyclone V.
-  localparam int PIC_TURNAROUND = 3120;   // gospel steady-state turnaround (~62 us @50MHz)
-  int          pic_turn_cnt    = PIC_TURNAROUND;   // running from reset -> first poll releases
-  logic        pic_reset_q     = 1'b0;
-  int          pic_wr_serial   = 0;        // count of security_w strobes (serial-clock edges)
-  // GOSPEL CADENCE (freshreg.tr:384786-390019, the authoritative per-byte trace):
-  // per serial byte the firmware issues a write PAIR then reads once:
-  //   FFBBF160: MOVE A8(=0x10),@1600000h   ; serial-clock rising  (security_w 0x10)
-  //   FFBBEFC0: MOVE A8(=0x00),@1600000h   ; serial-clock FALLING (security_w 0x00)
-  //   FFBBF100: MOVE @1600000h,A0          ; read the response byte (security_r)
-  // The 16 FFBBF100 reads return, IN ORDER, F6,9A,01,DB,09,25,08,B4,60,6C,17,02,0E,
-  // 4A,1E,2B — i.e. gospel PIC_ROM indices 1..16. The leading 0x00 (index 0) is a
-  // PRIMING byte read during setup (FFBBEF70), NOT one of the 16 FFBBF100 reads.
-  // So the pointer must present PIC_ROM[1]=0xF6 at the FIRST FFBBF100 read: advance
-  // on EVERY 0x00 falling edge (the priming pair before read#1 steps ptr 0->1, so
-  // read#1 samples 0xF6; each subsequent pair steps to the next byte). NO read-gate.
-  always @(posedge clk) begin
-    if (rst) begin
-      pic_status_bit0 <= 1'b0;
-      pic_turn_cnt    <= PIC_TURNAROUND;
-      pic_reset_q     <= 1'b0;
-      pic_ptr         <= 0;
-      pic_wr_serial   <= 0;
-    end else begin
-      pic_reset_q  <= pic_reset;
-      if (pic_wr) begin
-        // EVERY security_w (0x10 or 0x00) clears bit12 and restarts the turnaround.
-        pic_status_bit0 <= 1'b0;
-        pic_turn_cnt    <= PIC_TURNAROUND;
-        pic_wr_serial   <= pic_wr_serial + 1;
-        // The 0x00 write is the serial-clock FALLING EDGE -> advance to the next
-        // response byte (hold at 16 after the last). 0x10 (rising) does not advance.
-        if (pic_wdata == 8'h00 && pic_ptr < 16)
-          pic_ptr <= pic_ptr + 1;
-      end else if (pic_reset && !pic_reset_q) begin
-        // pic-reset EDGE: clear bit12, restart turnaround (does not touch the ptr).
-        pic_status_bit0 <= 1'b0;
-        pic_turn_cnt    <= PIC_TURNAROUND;
-      end else if (pic_turn_cnt != 0) begin
-        pic_turn_cnt <= pic_turn_cnt - 1;
-      end else begin
-        // turnaround elapsed -> response-ready: assert bit12 (holds until next write).
-        pic_status_bit0 <= 1'b1;
-      end
-    end
-  end
+  // ---- WOLF PIC (real FSM inside wolf_memsys) — observers only ---------------
+  // The per-gate TB status+serial hand-stub is DELETED. The real wolf_pic FSM
+  // (rtl/wolf/wolf_pic.sv) now lives inside u_sys (wolf_memsys), driven by the
+  // security_w/security_r/io_w-reset bus taps, with the MAME-diffed io_r case4
+  // bit12 turnaround gate in wolf_memsys (PIC_COLD_TURN 865k cold-boot settle +
+  // PIC_WARM_TURN ~3184 per-byte, picstat.txt). The bit12 poll release, the
+  // response-byte pointer (m_idx), and the response byte (m_buff) all come from
+  // that real block. The diagnostic taps below reference it hierarchically:
+  wire [19:0] pic_turn_cnt = u_sys.pic_turn_cnt;   // real turnaround counter (observer)
 
   // ---- PIC STUB MEASUREMENT TAPS (measure-only) --------------------------
   logic pic_asserted_note = 1'b0;

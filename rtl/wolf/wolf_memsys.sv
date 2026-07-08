@@ -63,8 +63,15 @@ module wolf_memsys
   parameter logic [27:0] ROM_PROG_OFF = 28'h0,
   parameter              ROM_HEX      = "umk3_maindata.hex",
   parameter              GFX_HEX      = "build/umk3_gfx.hex",
-  parameter              CMOS_HEX     = "build/umk3_cmos.hex" // sim-only warm-CMOS seed
+  parameter              CMOS_HEX     = "build/umk3_cmos.hex", // sim-only warm-CMOS seed
                                                               // (only used under `ifdef WOLF_CMOS_SEED)
+  // PIC status turnaround (io_r case4 bit12 assert TIMING), MAME-diffed to
+  // picstat.txt: COLD = one-shot post-reset PIC-firmware boot (~865k cyc, keeps the
+  // fresh-CMOS io-poll spinning through the boot-smoke window); WARM = steady-state
+  // per-byte turnaround (~3184 cyc). Parameterized so the connectivity TB can shrink
+  // COLD to exercise the gate quickly; boot/blit hosts keep the faithful defaults.
+  parameter int          PIC_COLD_TURN = 865560,
+  parameter int          PIC_WARM_TURN = 3184
 )(
   input  logic        clk,
   input  logic        rst,
@@ -161,6 +168,17 @@ module wolf_memsys
   logic [31:0] mem_rdata_m;
   logic        mem_ack_m;
 
+  // ---- wolf_pic (Midway serial-PIC security chip) INTERNAL LOOP ---------
+  // The PIC handshake is now closed END-TO-END inside wolf_memsys: wolf_mem's
+  // security_w/reset write taps (pic_wr/pic_wdata/pic_reset) drive wolf_pic, and
+  // wolf_pic's response byte + status feed BACK into wolf_mem's R_SECURITY read
+  // (io_r case4 bit12 + security_r). The external pic_rdata/pic_status INPUT ports
+  // are retained for structural parity / a future external override but are no
+  // longer the source wolf_mem reads — pic_rdata_int/pic_status_int are.
+  logic [7:0] pic_rdata_int;   // wolf_pic.resp_data -> wolf_mem R_SECURITY read
+  logic       pic_status_raw;  // wolf_pic.status    (immediate clock-bit mirror)
+  logic       pic_status_int;  // turnaround-GATED status -> wolf_mem io_r case4 bit12
+
   // ---- wolf_dma blitter -------------------------------------------------
   logic        dma_reg_we;
   logic  [3:0] dma_reg_addr;
@@ -193,7 +211,8 @@ module wolf_memsys
     .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_reset(snd_reset),
     .snd_rdata(snd_rdata), .snd_stat(snd_stat),
     .pic_wr(pic_wr), .pic_wdata(pic_wdata), .pic_reset(pic_reset),
-    .pic_rdata(pic_rdata), .pic_status(pic_status),
+    // R_SECURITY read + io_r case4 bit12 sourced from the INTERNAL wolf_pic loop.
+    .pic_rdata(pic_rdata_int), .pic_status({3'h0, pic_status_int}),
     .watchdog_kick(watchdog_kick), .gfxbank_o(gfxbank_o),
     .erase_start(erase_start), .erase_row0(erase_row0),
     .erase_lines(erase_lines), .erase_busy(erase_busy)
@@ -222,6 +241,107 @@ module wolf_memsys
     .fb_ack(dma_fb_ack),   // SDRAM: wolf_mem.fb_ack (blitter self-paces); BRAM: 1'b1
     .busy(blit_busy), .blit_irq(int1), .dma_palette(dma_palette)   // P0016: -> LINT1
   );
+
+  // ---- wolf_pic instance + host-bus glue (closes the PIC handshake loop) ----
+  // Three bus taps drive the FSM (WOLF_PIC_SPEC.md §1, midwunit_m.cpp):
+  //   command write : pic_wr / pic_wdata          (wolf_mem security_w tap, :347)
+  //   response read : resp_re (pulse on a security_r ACK)   (security_r, :338)
+  //   reset         : reset_w / reset_val          (io_w case1 bit5, :80-81)
+  //
+  // resp_re — the read() side-effect. midwayic.cpp:196-204 read() sets m_status=1
+  // (guarded by !side_effects_disabled(), i.e. only on a REAL bus read). So pulse
+  // resp_re for exactly one cycle on each genuine security_r read completion: the
+  // RISING edge of mem_ack for a non-write access to the R_SECURITY base
+  // (0x01600000, mem_addr[31:4]==0x0160000; bit19=0 => SECURITY not SOUND). A DUT
+  // debug/speculative read never acks, so this matches MAME's side-effect gating.
+  //
+  // reset_w — MAME calls reset_w(newword & 0x20) on EVERY io_w case1 write
+  // (midwunit_m.cpp:80), resetting iff bit5 set (midwayic.cpp:181 state-true=reset).
+  // wolf_mem drives pic_reset as a LEVEL (=wd_q[5], latched, held across writes), so
+  // a level connection to wolf_pic.reset_w/reset_val would pin the FSM in reset while
+  // bit5 stays high. Convert to the MAME event: pulse reset_w for one cycle on the
+  // 0->1 edge of pic_reset (reset_val=1 there => FSM zeroes); a 1->0 edge pulses with
+  // reset_val=0 (a no-op in wolf_pic). This reproduces "reset on a write carrying
+  // bit5=1" without a spurious hold. (Behavior guarded by the boot/PIC gates.)
+  logic pic_ack_q;         // prior-cycle security-read ack (edge detect)
+  logic pic_reset_q;       // prior-cycle pic_reset level (edge detect)
+  wire  sec_rd_now = mem_req && !mem_we && !is_dma_now
+                     && (mem_addr[31:4] == 28'h0160000) && mem_ack;
+  wire  pic_resp_re = sec_rd_now && !pic_ack_q;      // 1-cyc pulse on the read ACK edge
+  wire  pic_reset_w = pic_reset ^ pic_reset_q;       // 1-cyc pulse on ANY pic_reset edge
+
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      pic_ack_q   <= 1'b0;
+      pic_reset_q <= 1'b0;
+    end else begin
+      pic_ack_q   <= sec_rd_now;
+      pic_reset_q <= pic_reset;
+    end
+  end
+
+  wolf_pic u_pic (
+    .clk(clk), .rst(rst),
+    .cmd_we(pic_wr), .cmd_data(pic_wdata),
+    .resp_re(pic_resp_re),
+    .reset_w(pic_reset_w), .reset_val(pic_reset),
+    .resp_data(pic_rdata_int), .status(pic_status_raw)
+  );
+
+  // ---- PIC status TURNAROUND gate (io_r case4 bit12 TIMING) ------------------
+  // wolf_pic transcribes the BASE serial device, whose status = (data>>4)&1 asserts
+  // IMMEDIATELY (midwayic.cpp:212). UMK3 uses the EMU device (wunit_picemu,
+  // midwunit.cpp:666-670), whose status comes from a real PIC16C57 running firmware
+  // (midwayic.cpp:309 write_c bit6) — so its bit12 asserts on a measured DELAY. The
+  // VALUES are identical (architect-ratified, WOLF_PIC_SPEC.md §0); only the TIMING
+  // differs, so the delay lives HERE in the wrapper, not in wolf_pic (guardrail).
+  //
+  // MAME-diffed cadence (mame-gospel/trace/picstat.txt BIT12 waveform):
+  //   * COLD start (one-shot post-reset PIC boot): PIC_W#1 @cyc=15272, first
+  //     BIT12 0->1 @cyc=880832 => ~865,560 cyc settle. This is why the FRESH-CMOS
+  //     io-poll (@FFBBEC80) SPINS the entire 8000-PC golden window (bit12 stays 0):
+  //     the boot writes 0x10 but the PIC has not finished booting, so the poll never
+  //     releases in-window. REQUIRED to keep run_questa_wolf_boot.sh 8000/8000.
+  //   * WARM steady-state (per serial byte, cyc>5.06M): each PIC_W drops bit12
+  //     (picstat "BIT12 1->0 on every PIC_W"), re-asserting ~3150-3184 cyc later.
+  // Model: a one-shot COLD delay after reset, then the short WARM turnaround per
+  // write. bit12 drops on every pic_wr and re-asserts when the counter elapses. This
+  // reproduces both the boot-smoke spin and the downstream serial read-back release.
+  //
+  // HW-FIT: a 20-bit down-counter + 2 flags — trivial on Cyclone V (no BRAM/DSP; a
+  // ~865k reload is a plain compile-time constant, the counter is one adder).
+  // (PIC_COLD_TURN / PIC_WARM_TURN are module parameters; see the header.)
+  logic [19:0] pic_turn_cnt;
+  logic        pic_cold;                  // 1 until the first post-reset assert
+  logic        pic_gate;                  // gated status FF (io_r case4 bit12)
+
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      pic_turn_cnt <= PIC_COLD_TURN[19:0];
+      pic_cold     <= 1'b1;
+      pic_gate     <= 1'b0;
+    end else if (pic_reset_w && pic_reset) begin
+      // PIC reset edge (io_w case1 bit5=1): re-arm the cold boot delay.
+      pic_turn_cnt <= PIC_COLD_TURN[19:0];
+      pic_cold     <= 1'b1;
+      pic_gate     <= 1'b0;
+    end else if (pic_wr) begin
+      // Any security_w drops bit12 and restarts the turnaround (WARM once booted).
+      pic_gate     <= 1'b0;
+      pic_turn_cnt <= pic_cold ? PIC_COLD_TURN[19:0] : PIC_WARM_TURN[19:0];
+    end else if (pic_turn_cnt != 20'd0) begin
+      pic_turn_cnt <= pic_turn_cnt - 20'd1;
+    end else begin
+      // Turnaround elapsed: let wolf_pic's status through (bit12 asserts).
+      pic_gate <= pic_status_raw;
+      pic_cold <= 1'b0;                   // first assert clears cold -> WARM thereafter
+    end
+  end
+
+  // io_r case4 bit12 = the gated status. (wolf_pic.status_raw carries the VALUE; the
+  // gate carries MAME's assert TIMING.) AND with raw so a wolf_pic reset (status low)
+  // forces bit12 low immediately regardless of the counter.
+  assign pic_status_int = pic_gate & pic_status_raw;
 
   // ---- DMA register access FSM ------------------------------------------
   // The DMA registers are 16-bit at word-aligned bit addresses (reg offset =

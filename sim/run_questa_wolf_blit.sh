@@ -56,7 +56,8 @@ rm -rf work; "$VLIB" work >/dev/null
 SRC=( "$CORE/rtl/tms34010_pkg.sv" )
 while IFS= read -r f; do SRC+=( "$f" ); done < <(find "$CORE/rtl" -name '*.sv' ! -name 'tms34010_pkg.sv' | sort)
 SRC+=( "$ROOT/rtl/pkg/wolf_pkg.sv" \
-       "$ROOT/rtl/wolf/wolf_mem.sv" "$ROOT/rtl/wolf/wolf_dma.sv" "$ROOT/rtl/wolf/wolf_memsys.sv" \
+       "$ROOT/rtl/wolf/wolf_mem.sv" "$ROOT/rtl/wolf/wolf_dma.sv" \
+       "$ROOT/rtl/wolf/wolf_pic.sv" "$ROOT/rtl/wolf/wolf_memsys.sv" \
        "$ROOT/sim/$TB.sv" )
 
 echo "compiling ${#SRC[@]} sources (+define+WOLF_CMOS_SEED) ..."
