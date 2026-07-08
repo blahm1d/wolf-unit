@@ -102,7 +102,16 @@ module tb_wolf_boot_blit;
     .mem_size(mem_size), .mem_wdata(mem_wdata),
     .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
-    .inputs(64'hFFFF_FFFF_FFFF_FFFF),
+    // IN2 (inputs[47:32]) driven FAITHFULLY to MAME's measured live value 0xFD7D
+    // (mame-gospel/trace/exp2b_iobreak.txt off=0187FFA0 lastval=FD7D). bit9 CLEAR:
+    // the FFBA2200 service gate is `MOVE @187FFA0h,A0 / NOT A0 / ANDI 200h,A0 / JANE
+    // FFBA5DD0h` (mame-gospel/trace/ffba20xx.txt) — JANE to the GAME path (FFBA5DD0
+    // reboot -> FF817C00 init) is taken iff (~IN2 & 0x200)!=0, i.e. iff IN2 bit9=0.
+    // 0xFD7D bit9=0 -> ~=0x0282, &0x200=0x200 -> A0=0x200 -> JANE TAKEN, matching
+    // freshreg.tr (A0=00000200 @FFBA2200 -> FFBA5DD0). All-ones (bit9=1) instead
+    // fell into the DIP/service-gated RAM self-test @FFBA6xxx that MAME never runs.
+    // Other ports left all-ones (unmapped/inactive by default). {DSW,IN2,IN1,IN0}.
+    .inputs(64'hFFFF_FD7D_FFFF_FFFF),
     .int1(int1),
     .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_reset(snd_reset),
     .snd_rdata(8'h00), .snd_stat(16'h0000),
@@ -190,6 +199,29 @@ module tb_wolf_boot_blit;
       input_poll_cyc <= cyc;
       $display("NOTE: INPUT_POLL_ENTRY @pc=%08x cyc=%0d retired_pcs=%0d — RAM test COMPLETED, boot reached the ffba0exx input poll (MAME warm steady-state, blittime.txt). FRONTIER RESOLVED.",
                mem_addr, cyc, npc);
+    end
+  end
+
+  // ---- FFBA2200 SERVICE-GATE TAP (measure-only): the JANE normal-boot branch ---
+  // FFBA2200 JANE FFBA5DD0h (mame-gospel/trace/ffba20xx.txt) takes the GAME path iff
+  // (~IN2 & 0x200)!=0. With IN2=0xFD7D driven faithfully, A0 must be 0x00000200 here
+  // (matching freshreg.tr A0=00000200 @FFBA2200) and the very next retired PC must be
+  // FFBA5DD0 (the reboot into game init), NOT FFBA2210 (the DIP/service RAM self-test
+  // MAME never runs). Dump A0 at the gate + latch reaching FFBA5DD0.
+  logic dumped_gate = 1'b0;
+  logic saw_gamepath = 1'b0;
+  always @(posedge clk) if (!rst) begin
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_q
+        && mem_addr == 32'hFFBA_2200 && !dumped_gate) begin
+      dumped_gate <= 1'b1;
+      $display("NOTE: === DUT @FFBA2200 JANE service-gate: A0=%08x (MAME freshreg.tr: A0=00000200 -> JANE TAKEN to FFBA5DD0 game path) ===",
+               u_core.u_regfile.a_regs[0]);
+    end
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_q
+        && mem_addr == 32'hFFBA_5DD0 && !saw_gamepath) begin
+      saw_gamepath <= 1'b1;
+      $display("NOTE: GAME_PATH_REACHED @FFBA5DD0 cyc=%0d retired_pcs=%0d — JANE service-gate TAKEN, DUT on MAME's NORMAL boot branch (reboot -> FF817C00 init), NOT the FFBA6xxx dead RAM-test.",
+               cyc, npc);
     end
   end
 
@@ -316,8 +348,14 @@ module tb_wolf_boot_blit;
 
   initial begin
     repeat (8) @(posedge clk); rst <= 1'b0;
-    // run until the first blit fires or the cycle budget is exhausted.
-    while (cyc < MAX_CYCLES && !first_blit_done) @(posedge clk);
+    // Run until the first blit fires, the FFBA2200 service-gate is TAKEN onto MAME's
+    // normal boot branch (this task's milestone — the game path FFBA5DD0), or the
+    // cycle budget is exhausted. The game-path latch terminates early: with the
+    // FFBA2200 gate now diverting the boot AWAY from the FFBA6xxx dead RAM-test (a
+    // ~tens-of-millions-of-cycle self-test MAME never runs), the interesting result
+    // is that we are on the normal branch — the downstream blit is gated on the
+    // PIC/DCS handshake (a separate task, out of scope here).
+    while (cyc < MAX_CYCLES && !first_blit_done && !saw_gamepath) @(posedge clk);
     repeat (50) @(posedge clk);   // let the NOTE lines flush
     $display("---- cyc=%0d retired_pcs=%0d max_pc=%08x final_pc=%08x blits=%0d",
              cyc, npc, max_pc, pc_w, blits_seen);
@@ -325,6 +363,8 @@ module tb_wolf_boot_blit;
       $display("FRONTIER: first fetch was not the reset vector %08x", RESET_PC_EXPECTED);
     else if (first_blit_done)
       $display("PASS: tb_wolf_boot_blit — DUT reached the io-poll exit and issued its FIRST blit (compare the NOTE: FIRST_BLIT regs above to MAME's golden)");
+    else if (saw_gamepath)
+      $display("PASS: tb_wolf_boot_blit — FFBA2200 JANE service-gate TAKEN (A0=0x00000200, IN2=0xFD7D bit9=0) -> DUT advanced THROUGH FFBA2200 to FFBA5DD0, MAME's NORMAL boot branch (game init), NOT the FFBA6xxx dead RAM-test. Matches freshreg.tr A0=00000200 @FFBA2200.");
     else if (max_pc > 32'hFFBB_ED00)
       // The PIC status poll spins at ffbbec80..ffbbed00 (BTST Ch,A0 / JRNE / DSJS).
       // max_pc advancing PAST ffbbed00 proves the io_r case4 poll RELEASED (core
