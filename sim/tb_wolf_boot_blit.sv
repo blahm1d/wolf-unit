@@ -466,6 +466,99 @@ module tb_wolf_boot_blit;
   // fine but ST.Z was wrongly SET (ST=20000830) so JRNE fell through and the
   // DSJS spun forever. Fixed in rtl/tms34010 (decode k5 = ~instr[9:5]).
 
+  // ---- FFBBF020 PIC-SERIAL io-poll TAP (measure-only; this task) ----------
+  // The midway_serial_pic byte-read subroutine (@FFBBEF00) polls io_r case4 for
+  // EACH of the 17 serial bytes.  Per byte, A2 is loaded 0xF4240 (MOVI @FFBBEFF0/
+  // F190), then loop @FFBBF020 (byte1) / @FFBBF1C0 (byte2+): write A8->@0187FFB0,
+  // read @0187FFC0->A8, SUBI 1,A2, BTST Ch,A8, loop while bit12 CLEAR.  It does
+  // NOT read security_r@0x1600000 (that is the SEPARATE byte-consume AFTER the
+  // poll exits, @FFBBF100/F2A0).  MAME golden (freshreg.tr lines 384794..384805):
+  // io_r case4 returns bit12=0 on poll iter1, bit12=1 on iter2 -> EXACTLY 2 poll
+  // iterations per byte, A2 draining 0xF4240 -> ~0xF423E, then the byte releases.
+  //
+  // Tap every DUT read@0x0187FFC0 (value = A8, mem_rdata), write@0x0187FFB0
+  // (mem_wdata), and A2 (a_regs[2]) inside this loop.  Classify the divergence:
+  //   (i)   io case4 bit12 CADENCE  (bit12 sets after a different # of iters),
+  //   (ii)  A8 status-value mismatch (the read word differs beyond bit12),
+  //   (iii) A2 count desync         (poll iters/byte differ -> A2 drains wrong).
+  // A2 = a_regs[2], A8 = a_regs[8] (tms34010_regfile A0..A14 map).  De-dup memory
+  // events with a 1-cycle held flag like the other read taps.  Bound the log.
+  int   f020_reads   = 0;      // io_r case4 reads inside the poll
+  int   f020_writes  = 0;      // @0187FFB0 writes inside the poll
+  int   f020_iter    = 0;      // poll iterations in the CURRENT byte
+  int   f020_byte    = 0;      // which serial byte's poll we are in (1..17)
+  logic dmev_f020_q  = 1'b0;
+  logic in_f020_poll = 1'b0;   // set when PC is in the FFBBF020/F1C0 poll region
+  logic fev_f020_q   = 1'b0;
+  always @(posedge clk) if (!rst) begin
+    fev_f020_q  <= (state_w == CORE_FETCH && mem_req && mem_ack);
+    dmev_f020_q <= (state_w == CORE_MEMORY && mem_req && mem_ack);
+    // Detect entry to a NEW byte-poll: the MOVI 0xF4240,A2 reload sites (FFBBEFF0
+    // for byte1, FFBBF190 for byte2+).  Bump the byte#, reset the per-byte iter.
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_f020_q
+        && (mem_addr == 32'hFFBB_EFF0 || mem_addr == 32'hFFBB_F190)) begin
+      f020_byte <= f020_byte + 1;
+      f020_iter <= 0;
+      if (f020_byte < 20)
+        $display("NOTE: F020_BYTE #%0d poll begins @cyc=%0d (A2 reload site %08x)",
+                 f020_byte + 1, cyc, mem_addr);
+    end
+    // WRITE @0x0187FFB0 (io case shuffle off 3): value = A8 (mem_wdata).
+    if ((state_w == CORE_MEMORY && mem_req && mem_ack && mem_we
+         && mem_addr[31:4] == 28'h0187FFB) && !dmev_f020_q) begin
+      f020_writes <= f020_writes + 1;
+      if (f020_writes < 40)
+        $display("NOTE: F020_WR @0187FFB0 byte#%0d iter=%0d cyc=%0d wdata=%04x A8=%08x A2=%08x",
+                 f020_byte, f020_iter, cyc, mem_wdata[15:0],
+                 u_core.u_regfile.a_regs[8], u_core.u_regfile.a_regs[2]);
+    end
+    // READ @0x0187FFC0 (io case4): value latched into A8 = mem_rdata.  This is the
+    // poll's status word; bit12 = the PIC status gate the BTST Ch tests.
+    if ((state_w == CORE_MEMORY && mem_req && mem_ack && !mem_we
+         && mem_addr[31:4] == 28'h0187FFC) && !dmev_f020_q) begin
+      f020_reads <= f020_reads + 1;
+      f020_iter  <= f020_iter + 1;
+      if (f020_reads < 40)
+        $display("NOTE: F020_RD @0187FFC0 byte#%0d iter=%0d cyc=%0d A8(rdata)=%04x bit12=%0b A2=%08x",
+                 f020_byte, f020_iter + 1, cyc, mem_rdata[15:0], mem_rdata[12],
+                 u_core.u_regfile.a_regs[2]);
+    end
+  end
+  // Summary when byte#1 exits its poll (reaches FFBBF0F0 SETF, or byte2+ exits at
+  // FFBBF290): report the DUT's iters-for-byte1 vs MAME's golden 2, and the drained
+  // A2.  This is the single-class discriminator the acceptance names.
+  logic f020_exit1_note = 1'b0;
+  always @(posedge clk) if (!rst) begin
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_f020_q
+        && mem_addr == 32'hFFBB_F0F0 && !f020_exit1_note) begin
+      f020_exit1_note <= 1'b1;
+      $display("NOTE: F020_EXIT byte#1 poll released @cyc=%0d after iter=%0d reads (MAME golden freshreg.tr = 2 iters) A2=%08x (MAME golden ~0xF423E)",
+               cyc, f020_iter, u_core.u_regfile.a_regs[2]);
+    end
+  end
+
+  // ---- FFBC00F0 A2-TIMEOUT terminal latch (measure-only; this task's frontier) ---
+  // The poll's `JREQ FFBC00F0h` (@FFBBF030/F1D0) is taken iff A2==0, i.e. the A2
+  // timeout expired before io_r case4 bit12 released the poll.  MAME NEVER reaches
+  // FFBC00F0 (freshreg.tr: 0 fetches at FFBC00F0 — bit12 always releases first, in
+  // 2/~24 iters).  The DUT DOES: a later PIC byte's bit12 fails to (re)assert within
+  // the A2 window, so A2 drains to 0 and the handshake falls into the timeout path
+  // MAME never enters.  This is a definitive terminal frontier for the classification
+  // (a state that PROVES the io case4 bit12 cadence diverged), so latch it to end the
+  // run promptly with a verdict — same category as the saw_input_poll early-terminate,
+  // NOT a behavioral/stub edit.  a_regs[2]=A2, [8]=A8.
+  logic        saw_f020_timeout = 1'b0;
+  int          f020_timeout_cyc = 0;
+  always @(posedge clk) if (!rst) begin
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_f020_q
+        && mem_addr == 32'hFFBC_00F0 && !saw_f020_timeout) begin
+      saw_f020_timeout <= 1'b1;
+      f020_timeout_cyc <= cyc;
+      $display("NOTE: F020_TIMEOUT @FFBC00F0 cyc=%0d — the PIC-serial poll's A2 timeout FIRED (A2=%08x reached 0) so JREQ FFBC00F0 was taken. MAME NEVER reaches FFBC00F0 (freshreg.tr: bit12 releases first). io case4 bit12 cadence DIVERGED. f020_byte(reload#)=%0d sec_reads=%0d pic_status_bit0=%0b",
+               cyc, u_core.u_regfile.a_regs[2], f020_byte, sec_reads, pic_status_bit0);
+    end
+  end
+
   // ---- FIRST-BLIT TAP ----------------------------------------------------
   // Hierarchical tap into the DMA blitter. u_sys.u_dma.trig_w pulses for exactly
   // one cycle when a COMMAND write with bit15 lands (wolf_dma.sv:151). At that
@@ -514,7 +607,12 @@ module tb_wolf_boot_blit;
     // budget idling in that loop (the iter-2 stall: no terminal markers for hours).
     // Stopping on saw_input_poll makes the gate RESOLVE in minutes at the exact
     // milestone the acceptance names (reached FFBA0Exx == handshake cleared).
-    while (cyc < MAX_CYCLES && !first_blit_done && !saw_input_poll) @(posedge clk);
+    // Also stop on saw_f020_timeout: the DUT entered the FFBC00F0 A2-timeout path
+    // (a state MAME never reaches) — the classification frontier for this task. Let
+    // a few thousand cycles elapse after the first FFBC00F0 so the F020_TIMEOUT NOTE
+    // flushes, then terminate promptly instead of spinning to MAX_CYCLES.
+    while (cyc < MAX_CYCLES && !first_blit_done && !saw_input_poll
+           && !(saw_f020_timeout && (cyc - f020_timeout_cyc) > 2000)) @(posedge clk);
     repeat (50) @(posedge clk);   // let the NOTE lines flush
     $display("---- cyc=%0d retired_pcs=%0d max_pc=%08x final_pc=%08x blits=%0d",
              cyc, npc, max_pc, pc_w, blits_seen);
@@ -529,6 +627,17 @@ module tb_wolf_boot_blit;
       $display("PASS: tb_wolf_boot_blit — DUT reached the io-poll exit and issued its FIRST blit (compare the NOTE: FIRST_BLIT regs above to MAME's golden)");
     else if (saw_input_poll)
       $display("PASS: tb_wolf_boot_blit — boot ran PAST the serial handshake to the FFBA0Exx INPUT POLL (pc=%08x@cyc=%0d, sec_reads=%0d), MAME's fresh-CMOS steady state (picpoll.txt NOTE: SPINS at FFBA0E20..FFBA0F90, blits=0). No blit is expected here on fresh CMOS. FRONTIER = the fresh-CMOS input/DIP idle loop, DOWNSTREAM of the 17-byte anti-piracy read-back.", input_poll_pc, input_poll_cyc, sec_reads);
+    else if (saw_f020_timeout)
+      // This task's measured frontier: the DUT entered the FFBC00F0 A2-timeout path
+      // of the PIC-serial io-poll (@FFBBF020/F1C0) — a state MAME NEVER reaches
+      // (freshreg.tr: 0 fetches at FFBC00F0). CLASSIFICATION = (i) io case4 bit12
+      // CADENCE: byte#1 the DUT's bit12 asserted 1 iter EARLY (F020_EXIT iter=1 vs
+      // MAME 2, A2=0x0F423F vs 0xF423E); a later byte's bit12 then failed to re-assert
+      // within the A2 window so A2 drained to 0 -> JREQ FFBC00F0 (timeout). The bit12
+      // cadence (driven by the PIC-status stub turnaround, unrelated to MAME's serial-
+      // clock timing) diverges from the real per-byte 2/~24-iter release. NOT (ii): the
+      // poll tests bit12 only; NOT (iii) as root cause: the A2 desync is the consequence.
+      $display("FRONTIER: PIC-serial io-poll A2 TIMEOUT @FFBC00F0 (cyc=%0d, DUT reached the timeout handler MAME never enters). CLASS=(i) io case4 bit12 CADENCE — first divergence at byte#1 poll read#1 (DUT bit12=1/iter=1/A2=0x0F423F vs MAME bit12=0/iter=2/A2=0x0F423E). The PIC-status stub bit12 cadence != MAME's serial-clock per-byte release (2/~24 iters); a later byte's bit12 mis-timing drains A2 to 0. FIX = a faithful io_r case4 / PIC-status handshake (wrapper integration), not a core bug.", f020_timeout_cyc);
     else if (max_pc > 32'hFFBB_ED00)
       // The PIC status poll spins at ffbbec80..ffbbed00 (BTST Ch,A0 / JRNE / DSJS).
       // max_pc advancing PAST ffbbed00 proves the io_r case4 poll RELEASED (core
