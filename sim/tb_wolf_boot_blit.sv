@@ -37,7 +37,14 @@ module tb_wolf_boot_blit;
   // Warm CMOS: MAME reaches the first blit well within the first ~hundreds of
   // thousands of instrs (the io-poll is short once CMOS validates). Give a
   // generous budget; the run ends as soon as the first blit fires.
-  localparam int MAX_CYCLES = 8000000;
+  // The ffba6xxx RAM test is a bounded self-completing write-then-readback sweep
+  // (MOVI 5A5A5A5Ah / SLA / ADDC A5,A6 / MOVE A6,*A8+ / DSJS B14=0x8000 @FFBA60C0,
+  // then a readback+compare pass, iterated over several chip regions). ~4-6 instrs
+  // x 32768 iters x multiple regions x multi-cycle/instr = tens of millions of
+  // 34010 clocks. Last run advanced 833350->1247005 retired instrs within 8M
+  // clocks, so budget generously to let the whole test run to completion and reach
+  // the ffba0exx input poll (MAME's warm steady-state, blittime.txt).
+  localparam int MAX_CYCLES = 120000000;
 
   logic clk = 1'b0, rst = 1'b1;
   always #5 clk = ~clk;
@@ -158,6 +165,49 @@ module tb_wolf_boot_blit;
       $display("NOTE: === DUT @CMP A0,A1 FFB90080 (WARM seed) A0=%08x A1=%08x ST=%08x ===",
                u_core.u_regfile.a_regs[0], u_core.u_regfile.a_regs[1], u_core.u_status_reg.st_q);
       $display("NOTE:   warm-MAME golden here: A0==A1 (Z=1) -> JREQ taken. fresh: A0!=A1 -> fall-through.");
+    end
+  end
+
+  // ---- ffba0exx INPUT-POLL ENTRY TAP (measure-only): SUCCESS SIGNAL ------
+  // The ffba6xxx RAM test is bounded + self-completing; its mismatch branch
+  // FFBA6370h is a SOFT REPORT (records a failed-chip bitmask) that FALLS THROUGH
+  // and continues, so the test ALWAYS completes. On completion the code reaches
+  // the ffba0exx loop, which unidasm proves is an INPUT/DIP poll (MOVE @187FF80h,A0
+  // / ANDI 247070h / CMP vs @10BAAB0h snapshot / JREQ FFBA0E20h; watchdog-kick mid-
+  // loop). This is EXACTLY where MAME's warm run idles forever (blittime.txt: 119s,
+  // dmaw=12, blits=0, pc cycling FFBA0Exx). So the FIRST retired PC in
+  // 0xFFBA0E00..0xFFBA0FF0 = RAM test PASSED + boot reached MAME's warm steady-state
+  // = frontier RESOLVED. Latch it once with its cycle count.
+  logic        saw_input_poll = 1'b0;
+  logic [31:0] input_poll_pc  = 32'h0;
+  int          input_poll_cyc = 0;
+  always @(posedge clk) if (!rst) begin
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_q
+        && mem_addr >= 32'hFFBA_0E00 && mem_addr <= 32'hFFBA_0FF0
+        && !saw_input_poll) begin
+      saw_input_poll <= 1'b1;
+      input_poll_pc  <= mem_addr;
+      input_poll_cyc <= cyc;
+      $display("NOTE: INPUT_POLL_ENTRY @pc=%08x cyc=%0d retired_pcs=%0d — RAM test COMPLETED, boot reached the ffba0exx input poll (MAME warm steady-state, blittime.txt). FRONTIER RESOLVED.",
+               mem_addr, cyc, npc);
+    end
+  end
+
+  // ---- ffba6370 RAM-TEST FAILURE-REPORT TAP (measure-only): NAME a real bug --
+  // FFBA6370h is the mismatch branch of the readback+compare pass
+  // (MOVE *A8,A4 / CMP A6,A4 / JRNE FFBA6370h @FFBA6270): A6 = expected pattern,
+  // A4 = the value READ BACK from wolf_mem, A8 = the RAM target pointer. If any
+  // retired PC hits FFBA6370 the readback mismatched -> NAME the failing address +
+  // expected(A6) vs got(A4). This is a SOFT report (boot continues), but a genuine
+  // wolf_mem RAM read-back correctness bug if it fires. Measure + name ONLY (no fix
+  // this task; a_regs[4/6/8] = A4/A6/A8 per tms34010_regfile.sv:78 A0..A14 map).
+  logic saw_ram_fail = 1'b0;
+  always @(posedge clk) if (!rst) begin
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_q
+        && mem_addr == 32'hFFBA_6370 && !saw_ram_fail) begin
+      saw_ram_fail <= 1'b1;
+      $display("NOTE: RAM_TEST_FAIL @FFBA6370 cyc=%0d — readback mismatch: A8(target)=%08x expected(A6)=%08x got(A4)=%08x (soft report, boot continues; NAMED wolf_mem read-back bug — measure only)",
+               cyc, u_core.u_regfile.a_regs[8], u_core.u_regfile.a_regs[6], u_core.u_regfile.a_regs[4]);
     end
   end
 
@@ -289,5 +339,8 @@ module tb_wolf_boot_blit;
     $finish;
   end
 
-  initial begin #800000000; $display("FRONTIER: global timeout (no blit within the wall-clock budget)"); $finish; end
+  // Wall-clock backstop, raised proportionally to MAX_CYCLES so the cycle-budget
+  // loop (not this #-timeout) governs the run. clk period = 10ns; 120M cycles =
+  // 1.2e9 ns. 15e9 ns = 1.5G-cycle headroom, so this never fires before MAX_CYCLES.
+  initial begin #(64'd15000000000); $display("FRONTIER: global timeout (no blit within the wall-clock budget)"); $finish; end
 endmodule
