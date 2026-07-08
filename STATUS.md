@@ -1,5 +1,33 @@
 # Arcade-UMK3_MiSTer — STATUS (entry point)
 
+## ★★★ CURRENT DIRECTIVE (2026-07-08, user decision) — near-blit GATE, then PIVOT TO HW
+The fresh-CMOS boot is PROVEN MAME-faithful byte-for-byte: the real `wolf_pic` clears the anti-piracy
+handshake → FFBC0440 RETS (A0=0x1F/A1=0xA) → FFB9E110 input-poll idle → game path; boot-1 self-stamps
+CMOS 0x11E. The factory-init blit is **~167M cycles deep** in gospel — too slow to grind from reset (a
+worker run died at ~105M before it). **DO NOT grind the full 167M boot.**
+
+REDIRECT to the near-blit **GATE** (isolates the 105M→167M blit-issuance stretch):
+1. Dump MAME's state just BEFORE the first factory-init blit (freshreg.tr / a `-save` savestate at
+   ~cycle 165M: VRAM + scratch RAM + CMOS + palette + CPU regfile/PC, at the point the boot is about to
+   issue the DMA-command that fires the blit).
+2. Seed that state into the boot-blit sim (memory-map alignment is known from wolf_memsys), run the
+   final ~few-M-cycle stretch, and check: does the DUT issue the factory-init blit — **blits>0**, with
+   CMD/W/H/OFFLO matching gospel (cmosdisc.txt: CMD=C002 W=10 H=12 OFFLO=AFE6)?
+   (The blit MACHINERY is already proven — wolf_dma 160/160; this confirms the boot END-TO-END reaches
+   and issues it.)
+
+**GATE = blits>0 with gospel-matching params.**
+- **If POSITIVE:** the boot-into-game campaign is DONE (proven end-to-end). Director: `status='done'` on
+  the boot track and PIVOT to the **HARDWARE REALIZATION** — Partition-C memory (ARCHITECTURE-FITMENT.md:
+  SDRAM burst controller + DDR3 objddr [reuse NS v1.3] + BRAM), inheriting STV's **P0019** (clk_sys+cpu_ce)
+  and **P0022** (sdram_por capture-reset). Scope that as the next phase.
+- **If the seed can't cleanly reproduce** (state-align issues): report the precise blocker; do NOT fall
+  back to the 167M grind.
+
+Everything up to the input-poll idle is byte-exact MAME-verified; this gate is the last sim proof before HW.
+
+---
+
 **Ultimate Mortal Kombat 3 (Midway Wolf unit, 1995) open MiSTer core.** Forked from
 the proven **Smash T.V. (Williams Y-unit)** core — same TMS34010 CPU family and a
 directly-descended custom blitter/video block (Y-unit → T-unit → Wolf-unit). Kicked
