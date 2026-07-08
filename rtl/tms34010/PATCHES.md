@@ -617,3 +617,63 @@ post-START frame shows REAL GAMEPLAY (player sprite, HUD/score panels matching
 MAME's arena layout, weapon/prize icons) with the CPU actively in the pump ISR.
 No illegal opcodes. All regression TBs PASS (the ~99 legacy core TBs run unchanged
 with the pin unconnected, thanks to the === guard).
+
+---
+
+## P0017 — BTST K bit-index field is one's-complemented (CORRECTNESS: every BTST K tested the wrong bit)
+
+**Status:** ✅ APPLIED + VERIFIED 2026-07-07 (UMK3 Wolf boot bring-up). `grep -rn P0017 rtl/`.
+
+**Applied edit:** `rtl/core/tms34010_decode.sv` (BTST K decode arm) — complement
+the 5-bit K field before it drives the `1 << k5` test mask:
+```
+decoded.k5 = ~instr[9:5];   // TI 1's-complement bit-index field (was: instr[9:5])
+```
+
+**Problem.** On the TMS34010 the **constant** bit-test `BTST K, Rd` stores the
+**one's complement** of the bit number in its 5-bit K field (bits[9:5]); the tested
+bit = `(~instr[9:5]) & 31`. birdybro's decoder took the field literally
+(`k5 = instr[9:5]`), so the core built its `1 << k5` mask around the WRONG bit and
+set `Z` from the wrong bit of `Rd` — **every `BTST K` in every game tested the
+complement bit.** (The register form `BTST Rs, Rd` uses the runtime `Rs[4:0]` value
+directly and is NOT complemented — it was already correct; only the K-form field is
+inverted in the instruction word. Same encoding-quirk family as P0003/P0008.)
+
+**Evidence (real ROM + MAME, authoritative).** The UMK3 warm-CMOS boot's PIC status
+poll (`FFBBEC80`) is:
+```
+FFBBEC80: MOVE @187FFC0h,A0   ; read io_r case4 status word (pic_status<<12 | snd_stat)
+FFBBECB0: BTST Ch,A0          ; opcode 0x1E60 — test bit 12 (unidasm: "BTST Ch,A0")
+FFBBECC0: JRNE FFBBED10h      ; exit poll when bit12 set (RETS)
+FFBBED00: DSJS A1,FFBBEC80h   ; else spin A1=0x1E8480 times
+```
+unidasm decodes `0x1E60` as `BTST Ch,A0` = **bit 12**; the raw field
+`instr[9:5] = 0x13 (19)`, and `~19 & 31 = 12`. Pre-fix the core tested bit **19**.
+Two-sided DUT tap at the JRNE (warm-CMOS boot-blit TB, PIC status stub asserting
+bit12): `A0 = 0x00001000` (bit12 set — the io case4 read landed correctly) but
+`ST = 0x20000830` → **ST.Z = 1** (AND of A0 with `1<<19` = 0). JRNE (branch-if-NE,
+Z=0) therefore fell through → `DSJS` spun forever → the boot never left the io-poll
+(`max_pc` pinned at `ffbbed00`). Post-fix the mask is `1<<12`, `A0 & 0x1000 ≠ 0`
+→ Z=0 → JRNE taken → the poll releases.
+
+**Measured advance (the fix's proof).** UMK3 warm-CMOS boot-blit TB
+(`sim/tb_wolf_boot_blit.sv`, `run_questa_wolf_blit.sh`):
+- Before P0017: `retired_pcs=833350 max_pc=ffbbed00 final_pc=ffbbec80` (spinning in
+  the PIC poll — `NO blit`).
+- After P0017: `retired_pcs=1247005 max_pc=ffbbed10 final_pc=ffba6230` — **max_pc
+  advances PAST `ffbbed00` to the poll-exit RETS**, +414k retired instrs, and the
+  boot runs on into a new region (`ffba6xxx`, a `MOVI 5A5A5A5Ah` / `SLA` / `ADDC` /
+  `DSJS B14=0x8000` RAM-pattern/checksum loop — the next frontier, not a spin).
+
+**Why boot appeared to "work" before:** like P0003/P0008, a wrong `BTST K` produces
+a wrong `Z` flag, not an illegal opcode, so PC rarely derails outright. The
+fresh-CMOS boot-smoke gate (`run_questa_wolf_boot.sh`) still PASSES **8000/8000**
+with this fix — its first 8000 golden instrs reach the same io-poll but never see
+`bit12=1` (fresh CMOS never releases it), so the corrected `BTST K` changes no
+branch on that path. The bug only surfaces once a `BTST K` gates control flow on a
+bit that actually differs (the warm-CMOS PIC poll).
+
+**Upstream note.** Real core bug, not Wolf/UMK3-specific — offer upstream to
+birdybro with a corrected `BTST K` unit vector (birdybro's per-instruction TB
+almost certainly passes the un-complemented field, the same blind spot that hid
+P0003's ANDI and P0008's SUBI/CMPI).

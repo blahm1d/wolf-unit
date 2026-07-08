@@ -66,6 +66,11 @@ module tb_wolf_boot_blit;
   logic  [1:0] gfxbank_o;
   logic        erase_busy;
 
+  // WOLF PIC STATUS STUB state (driven below; declared here so the wolf_memsys
+  // port connection .pic_status({3'h0,pic_status_bit0}) sees a real reg, not an
+  // implicit net). Contract + rationale at the always-block near FIRST-BLIT TAP.
+  logic        pic_status_bit0 = 1'b0;
+
   tms34010_core u_core (
     .clk(clk), .rst(rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
@@ -95,7 +100,7 @@ module tb_wolf_boot_blit;
     .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_reset(snd_reset),
     .snd_rdata(8'h00), .snd_stat(16'h0000),
     .pic_wr(pic_wr), .pic_wdata(pic_wdata), .pic_reset(pic_reset),
-    .pic_rdata(8'h00), .pic_status(4'h0),
+    .pic_rdata(8'h00), .pic_status({3'h0, pic_status_bit0}),
     .watchdog_kick(watchdog_kick), .gfxbank_o(gfxbank_o),
     .erase_start(1'b0), .erase_row0(9'h0), .erase_lines(10'h0), .erase_busy(erase_busy),
     .blit_busy(blit_busy)
@@ -156,6 +161,81 @@ module tb_wolf_boot_blit;
     end
   end
 
+  // ---- WOLF PIC STATUS STUB (io_r case4 bit12 poll-release contract) -----
+  // MAME io_r case4 = (pic.status_r()<<12) | sound_state_r()  (midwunit_m.cpp:105-124).
+  // wolf_mem serves case4 as {pic_status,12'd0}|snd_stat, so pic_status[0] maps to
+  // bit12 of the CPU's read word. The boot's io-poll BTST Ch tests bit12 ONLY and
+  // releases on the FIRST bit12=1 (iter-6 contract, mono f845d0c); snd_stat is a
+  // DON'T-CARE (=0). Zero security_r reads precede this flip -> pic_rdata stays 0.
+  //
+  // Measured waveform (mame-gospel/trace/picstat.txt): bit12 STARTS 0; after a
+  // security_w (pic_wr) or a pic reset it CLEARS then RE-ASSERTS a fixed turnaround
+  // later (PIC_W#3@883248 -> BIT12 1->0@883336 -> 0->1@1053192; steady ~3120-3184
+  // cyc intervals). The 880k cold-start settle is a firmware artifact, NOT the
+  // load-bearing semantics — we use a SHORT deterministic turnaround so the very
+  // first poll releases on its own (counter seeded running from reset).
+  //
+  // STRUCTURE = the eventual synthesizable Wolf PIC block (architect-ratified,
+  // fit-driven): a status bit + a "cycles-since-last-write" down-counter (a few FFs
+  // + one small counter, ZERO M10K/DSP) — NOT a MAME serial-shift transcription.
+  // Contract: (assert-after-write / clear-on-write)
+  //   - on a security_w (pic_wr) OR a pic-reset EDGE: clear bit0, reload counter.
+  //   - counter counts down; at 0, assert bit0 (holds until the next write/reset).
+  // pic_reset is EDGE-triggered here: picstat shows io_w bit5 held HIGH for long
+  // spans (IO_W#2..), so a level-trigger would pin bit0 low and the poll would
+  // never release; only the write/reset transition reloads the turnaround.
+  localparam int PIC_TURNAROUND = 3120;   // short, deterministic (~steady interval)
+  int          pic_turn_cnt    = PIC_TURNAROUND;   // running from reset -> first poll releases
+  logic        pic_reset_q     = 1'b0;
+  always @(posedge clk) begin
+    if (rst) begin
+      pic_status_bit0 <= 1'b0;
+      pic_turn_cnt    <= PIC_TURNAROUND;
+      pic_reset_q     <= 1'b0;
+    end else begin
+      pic_reset_q <= pic_reset;
+      if (pic_wr || (pic_reset && !pic_reset_q)) begin
+        // clear-on-write / clear-on-reset-edge; restart the turnaround.
+        pic_status_bit0 <= 1'b0;
+        pic_turn_cnt    <= PIC_TURNAROUND;
+      end else if (pic_turn_cnt != 0) begin
+        pic_turn_cnt <= pic_turn_cnt - 1;
+      end else begin
+        // turnaround elapsed -> response ready (assert-after-write).
+        pic_status_bit0 <= 1'b1;
+      end
+    end
+  end
+
+  // ---- PIC STUB MEASUREMENT TAPS (measure-only) --------------------------
+  logic pic_asserted_note = 1'b0;
+  int   pic_wr_count = 0;
+  always @(posedge clk) if (!rst) begin
+    if (pic_wr) pic_wr_count <= pic_wr_count + 1;
+    if (pic_status_bit0 && !pic_asserted_note) begin
+      pic_asserted_note <= 1'b1;
+      $display("NOTE: PIC_STUB bit0 asserted @cyc=%0d (pic_wr_count=%0d so far)", cyc, pic_wr_count);
+    end
+  end
+  // Tap the io case4 read as the memsys serves it: when the DUT reads @0187FFC0
+  // (io off 4) and the served word has bit12 set, the poll SHOULD exit. Print the
+  // first such read (mem_rdata is the word the core latches).
+  logic io4_note = 1'b0;
+  always @(posedge clk) if (!rst) begin
+    if (state_w == CORE_MEMORY && mem_req && mem_ack && !mem_we
+        && mem_addr[31:4] == 28'h0187FFC && mem_rdata[12] && !io4_note) begin
+      io4_note <= 1'b1;
+      $display("NOTE: IO_CASE4_READ bit12=1 @cyc=%0d addr=%08x rdata=%04x (poll should now exit)",
+               cyc, mem_addr, mem_rdata[15:0]);
+    end
+  end
+
+  // NOTE: the poll-branch (BTST Ch,A0 @FFBBECB0 -> JRNE @FFBBECC0) was the
+  // frontier that exposed core patch P0017: BTST-K decoded the K field literally
+  // instead of TI's 1's-complement (tested bit 19 not 12); A0=0x00001000 read
+  // fine but ST.Z was wrongly SET (ST=20000830) so JRNE fell through and the
+  // DSJS spun forever. Fixed in rtl/tms34010 (decode k5 = ~instr[9:5]).
+
   // ---- FIRST-BLIT TAP ----------------------------------------------------
   // Hierarchical tap into the DMA blitter. u_sys.u_dma.trig_w pulses for exactly
   // one cycle when a COMMAND write with bit15 lands (wolf_dma.sv:151). At that
@@ -195,8 +275,16 @@ module tb_wolf_boot_blit;
       $display("FRONTIER: first fetch was not the reset vector %08x", RESET_PC_EXPECTED);
     else if (first_blit_done)
       $display("PASS: tb_wolf_boot_blit — DUT reached the io-poll exit and issued its FIRST blit (compare the NOTE: FIRST_BLIT regs above to MAME's golden)");
+    else if (max_pc > 32'hFFBB_ED00)
+      // The PIC status poll spins at ffbbec80..ffbbed00 (BTST Ch,A0 / JRNE / DSJS).
+      // max_pc advancing PAST ffbbed00 proves the io_r case4 poll RELEASED (core
+      // patch P0017: BTST-K 1's-complement; PIC status stub asserted bit12). No
+      // blit yet -> the boot advanced into a DEEPER frontier (measured region
+      // ffba6xxx = a MOVI 5A5A5A5Ah / SLA / ADDC / DSJS B14=0x8000 RAM-pattern
+      // checksum loop) and hit the cycle budget mid-init, NOT a spin.
+      $display("FRONTIER: PIC io-poll RELEASED (max_pc=%08x > ffbbed00, retired_pcs=%0d, final_pc=%08x) but NO blit within %0d cycles — boot advanced to a deeper init frontier (RAM-test/checksum region ~ffba6xxx). Next milestone: 17-byte PIC serial read-back (pic_rdata) that gates the factory-init blit, or a longer cycle budget past the RAM test.", max_pc, npc, pc_w, cyc);
     else
-      $display("FRONTIER: DUT still idle after %0d cycles — NO blit issued (warm CMOS seeded but boot did not exit the io-poll; a wolf_mem CMOS-read / io_r-compare divergence). Measure vs the warm-CMOS MAME trace.", cyc);
+      $display("FRONTIER: DUT still in the io-poll after %0d cycles (max_pc=%08x <= ffbbed00) — NO blit; the PIC status bit12 did not release the poll. Re-check the stub / io_r case4 decode vs picstat.txt.", cyc, max_pc);
     if (saw_illegal) $display("NOTE: an illegal opcode was flagged during the run");
     $finish;
   end

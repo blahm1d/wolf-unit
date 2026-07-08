@@ -2363,20 +2363,30 @@ module tms34010_decode
     // -----------------------------------------------------------------------
     // BTST K, Rd  (Test Register Bit — Constant)
     //
-    // Encoding: bits[15:10] = 6'b000111, bits[9:5] = K (5-bit unsigned
-    // bit index), bit[4] = R, bits[3:0] = Rd index. Per SPVU001A
-    // page 12-46 + summary table line 26942. Status: Z = !(bit_K_of_Rd);
-    // N, C, V unaffected — gated via wb_flag_mask.
+    // Encoding: bits[15:10] = 6'b000111, bits[9:5] = K, bit[4] = R,
+    // bits[3:0] = Rd index. Per SPVU001A page 12-46 + summary table line
+    // 26942. Status: Z = !(bit_(tested)_of_Rd); N, C, V unaffected — gated
+    // via wb_flag_mask.
     //
-    // The bit-mask `1 << K` is computed in the core (alu_b mux) and
-    // ANDed with Rd. The Z flag from the AND result is what we want.
+    // ⚠️ TI QUIRK (1988 User's Guide, BTST instruction page): the 5-bit K
+    // field holds the *1's-complement* of the bit number, NOT the bit number
+    // directly. The tested bit = (~instr[9:5]) & 31. (Only the K-form is
+    // encoded this way; BTST Rs,Rd uses the runtime Rs[4:0] value verbatim.)
+    // MAME-diff PROOF (umk3 io-poll @FFBBEC80): opcode 0x1E60 = "BTST Ch,A0"
+    // (bit 12) per unidasm; raw instr[9:5] = 0x13 (19); ~19 & 31 = 12. Before
+    // this fix the DUT tested bit 19 of A0 (=0) → Z=1 → the JREQ/JRNE-gated
+    // PIC status poll never released (A0=0x00001000 read OK, but ST.Z wrongly
+    // set → measured ST=20000830, JRNE fall-through → DSJS spin forever).
+    //
+    // The bit-mask `1 << k5` is computed in the core (alu_b mux) and ANDed
+    // with Rd; the Z flag from the AND result is what we want.
     // -----------------------------------------------------------------------
     if (top6 == BTST_K_TOP6) begin
       decoded.illegal      = 1'b0;
       decoded.iclass       = INSTR_BTST_K;
       decoded.rd_file      = reg_file_from_instr;
       decoded.rd_idx       = reg_idx_from_instr;
-      decoded.k5           = instr[9:5];   // bit index for the test
+      decoded.k5           = ~instr[9:5];  // TI 1's-complement bit-index field
       decoded.alu_op       = ALU_OP_AND;
       decoded.wb_reg_en    = 1'b0;          // Rd is NOT written
       decoded.wb_flags_en  = 1'b1;
