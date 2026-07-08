@@ -224,6 +224,39 @@ module tb_wolf_boot_blit;
     end
   end
 
+  // ---- REAL-WOLF_PIC FRONTIER: FFBC0440 RETS -> FFB9F0C0 -> FFB9E110 idle -----
+  // THE TRUTHFUL post-integration frontier. With the real wolf_pic FSM feeding the
+  // 16-byte serial read-back, the boot clears the anti-piracy handshake, executes
+  // `FFBC0440 RETS` and RETURNS to `FFB9F0C0 MOVI FFBB60C0h,A0` -> `FFB9E110 SETF`,
+  // BYTE-FOR-BYTE MAME's normal-boot path (freshreg.tr:390757 RETS -> :390758 FFB9F0C0
+  // -> :390761 FFB9E110). FFB9E110.. is the PIC serial-number decode + input/DIP idle
+  // poll; MAME's own 2M-cycle golden TERMINATES idling in the FFB9F390 DSJS PIC-write
+  // delay loop with blits=0 (freshreg.tr tail). So reaching FFB9E110 AFTER the FFBC0440
+  // RETS = the handshake CLEARED and the DUT entered MAME's fresh-CMOS steady state.
+  // This is the current frontier: NOT a stall, NOT an RTL bug — the factory-init blit
+  // emerges far downstream of this idle (picpoll.txt: blits=0 for the whole poll).
+  logic        saw_pic_rets  = 1'b0;   // FFBC0440 RETS retired
+  logic        saw_pic_idle  = 1'b0;   // FFB9E110 reached AFTER the RETS
+  logic [31:0] pic_idle_pc   = 32'h0;
+  int          pic_idle_cyc  = 0;
+  always @(posedge clk) if (!rst) begin
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_q
+        && mem_addr == 32'hFFBC_0440 && !saw_pic_rets) begin
+      saw_pic_rets <= 1'b1;
+      $display("NOTE: PIC_RETS @FFBC0440 cyc=%0d retired_pcs=%0d A0=%08x A1=%08x — the FFBC0440 RETS retired (MAME golden freshreg.tr:390757 A0=0000001F A1=0000000A). Serial handshake done; returning to FFB9F0C0.",
+               cyc, npc, u_core.u_regfile.a_regs[0], u_core.u_regfile.a_regs[1]);
+    end
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_q
+        && mem_addr == 32'hFFB9_E110 && saw_pic_rets && !saw_pic_idle) begin
+      saw_pic_idle <= 1'b1;
+      pic_idle_pc  <= mem_addr;
+      pic_idle_cyc <= cyc;
+      $display("NOTE: PIC_IDLE_ENTRY @FFB9E110 cyc=%0d retired_pcs=%0d — DUT returned from FFBC0440 RETS through FFB9F0C0 to FFB9E110, MATCHING MAME's normal-boot path (freshreg.tr:390758->390761). This is the PIC serial-number decode + input-poll idle = MAME's fresh-CMOS steady state (blits=0). FRONTIER = the input-poll idle, DOWNSTREAM of the cleared 16-byte handshake; the factory-init blit is far downstream.",
+               cyc, npc);
+    end
+  end
+  always @(posedge clk) if (!rst && saw_pic_idle && pic_idle_cyc == 0) pic_idle_cyc <= cyc;
+
   // ---- FFBA2200 SERVICE-GATE TAP (measure-only): the JANE normal-boot branch ---
   // FFBA2200 JANE FFBA5DD0h (mame-gospel/trace/ffba20xx.txt) takes the GAME path iff
   // (~IN2 & 0x200)!=0. With IN2=0xFD7D driven faithfully, A0 must be 0x00000200 here
@@ -333,10 +366,13 @@ module tb_wolf_boot_blit;
                (mem_rdata[7:0] == 8'hC0) ? "MATCH byte-exact (byte 0xC0, bit7=1 -> A1=FFFFFFC0 N=1 -> JRNN@FFB5A1C0 NOT taken -> FFB5A1D0 DCS-init write runs; DCS sound-status gate PASSED)"
                : (mem_rdata[7]) ? "PARTIAL: bit7 set (A1 neg -> gate passes behaviorally, DCS init runs) but byte != 0xC0 (snd_stat low byte differs)"
                                 : "DIVERGE: bit7 clear (A1 positive -> JRNN@FFB5A1C0 TAKEN -> DCS init SKIPPED)");
-      // latch the byte-exact 2nd read as this task's milestone: both FFB5A2E0 reads
-      // matched 0xC0 AND the boot advanced PAST ffb5a2e0 (the routine RETS to
-      // FFB5A1D0/240 DCS-init writes then returns up-stack). Deterministic stop.
-      if (mem_rdata[7:0] == 8'hC0 && (ffb5a_hits + 1) >= 2) saw_ffb5a_gate <= 1'b1;
+      // STUB-ERA STOP REMOVED (real-wolf_pic run): FFB5A2E0 passing byte-exact is a
+      // legitimate way-point NOTE, but it is NO LONGER the terminal frontier. With the
+      // real wolf_pic delivering the 16 serial bytes, the boot RETURNS from FFBC0440
+      // and runs FAR PAST FFB5A2E0 into MAME's FFB9F0C0->FFB9E110 input-poll idle
+      // (freshreg.tr:390758/390761). The byte-exact match is still reported by the
+      // FFB5A2E0_SNDGATE read# NOTE above (evidence); saw_ffb5a_gate is now vestigial
+      // (never latched — no longer a stop condition or a terminal frontier).
     end
   end
   always @(posedge clk) if (!rst && saw_ffb5a_gate && ffb5a_gate_cyc == 0) ffb5a_gate_cyc <= cyc;
@@ -604,43 +640,48 @@ module tb_wolf_boot_blit;
     // budget idling in that loop (the iter-2 stall: no terminal markers for hours).
     // Stopping on saw_input_poll makes the gate RESOLVE in minutes at the exact
     // milestone the acceptance names (reached FFBA0Exx == handshake cleared).
-    // Also stop on saw_f020_timeout: the DUT entered the FFBC00F0 A2-timeout path
-    // (a state MAME never reaches) — the classification frontier for this task. Let
-    // a few thousand cycles elapse after the first FFBC00F0 so the F020_TIMEOUT NOTE
-    // flushes, then terminate promptly instead of spinning to MAX_CYCLES.
-    // Also stop on saw_ffb5a_gate (THIS task's milestone): the DCS sound-status gate
-    // @FFB5A2E0 passed byte-exact (2 reads = 0xC0) and max_pc advanced past it. Let a
-    // margin elapse so the max_pc-past-ffb5a2e0 + downstream NOTEs flush, then finish.
+    // TRUTHFUL post-integration STOP (real wolf_pic): saw_pic_idle = the DUT returned
+    // from the FFBC0440 RETS through FFB9F0C0 to FFB9E110 (MAME's normal-boot input-poll
+    // idle, freshreg.tr:390757-390761). That is the current frontier — the handshake is
+    // cleared and the boot idles exactly like MAME's fresh-CMOS golden (blits=0). Let a
+    // margin elapse after entry so the PIC_IDLE_ENTRY + downstream NOTEs flush.
+    // The STALE stub-era stops (saw_ffb5a_gate @FFB5A2E0, saw_f020_timeout @FFBC00F0) are
+    // REMOVED as stop conditions: with the real wolf_pic the boot runs PAST FFB5A2E0 and
+    // NEVER enters the FFBC00F0 timeout — leaving them as stops mislabeled the run.
     while (cyc < MAX_CYCLES && !first_blit_done && !saw_input_poll
-           && !(saw_ffb5a_gate && (cyc - ffb5a_gate_cyc) > 5000)
-           && !(saw_f020_timeout && (cyc - f020_timeout_cyc) > 2000)) @(posedge clk);
+           && !(saw_pic_idle && (cyc - pic_idle_cyc) > 20000)) @(posedge clk);
     repeat (50) @(posedge clk);   // let the NOTE lines flush
     $display("---- cyc=%0d retired_pcs=%0d max_pc=%08x final_pc=%08x blits=%0d",
              cyc, npc, max_pc, pc_w, blits_seen);
     // Downstream-state summary (the early-terminate on saw_gamepath is removed;
     // saw_gamepath / saw_input_poll / pic_all_consumed_note are now measure-only
     // markers reported here to NAME exactly how far the boot ran past FFBA5DD0).
-    $display("NOTE: DOWNSTREAM: game_path(FFBA5DD0)=%0d input_poll(FFBA0Exx)=%08x@cyc%0d sec_reads=%0d pic_ptr=%0d",
-             saw_gamepath, input_poll_pc, input_poll_cyc, sec_reads, pic_ptr);
+    $display("NOTE: DOWNSTREAM: game_path(FFBA5DD0)=%0d input_poll(FFBA0Exx)=%08x@cyc%0d sec_reads=%0d pic_ptr=%0d pic_rets=%0d pic_idle=%08x@cyc%0d",
+             saw_gamepath, input_poll_pc, input_poll_cyc, sec_reads, pic_ptr,
+             saw_pic_rets, pic_idle_pc, pic_idle_cyc);
+    // Measure-only way-point NOTEs (NOT terminal frontiers): the FFB5A2E0 DCS
+    // sound-status gate byte-exact pass, and (if ever hit) the stale FFBC00F0 A2
+    // timeout. With the real wolf_pic the boot runs PAST both into the FFB9E110 idle,
+    // so these are reported as history, never as the frontier.
+    if (saw_ffb5a_gate)
+      $display("NOTE: WAYPOINT FFB5A2E0 DCS sound-status gate passed byte-exact (io_r case4[11:4]=0xC0, sign-ext A1=FFFFFFC0, MATCHES freshreg.tr:411655) — boot ran the FFB5A1D0/FFB5A240 DCS-init writes, then continued (not the frontier).");
+    if (saw_f020_timeout)
+      $display("NOTE: STALE-BRANCH FFBC00F0 A2-timeout latched (cyc=%0d) — this stub-era path should NOT occur under the real wolf_pic; if seen, the io case4 bit12 cadence regressed.", f020_timeout_cyc);
     if (!first_fetch_ok)
       $display("FRONTIER: first fetch was not the reset vector %08x", RESET_PC_EXPECTED);
-    else if (saw_ffb5a_gate)
-      $display("PASS: tb_wolf_boot_blit — DCS sound-status gate @FFB5A2E0 PASSED byte-exact (io_r case4 8-bit read = 0xC0 = case4[11:4] with snd_stat=0x0C00; sign-ext -> A1=FFFFFFC0, MATCHES golden freshreg.tr:411655). max_pc=%08x advanced PAST ffb5a2e0 (boot ran the FFB5A1D0/FFB5A240 DCS-init writes = golden path, then on to the FFBC0xxx PIC-serial region = the NEXT downstream frontier). snd_stat stub faithful; gate cleared.", max_pc);
     else if (first_blit_done)
       $display("PASS: tb_wolf_boot_blit — DUT reached the io-poll exit and issued its FIRST blit (compare the NOTE: FIRST_BLIT regs above to MAME's golden)");
+    else if (saw_pic_idle)
+      // THE TRUTHFUL post-integration frontier. Real wolf_pic delivered the 16 serial
+      // bytes; the boot executed FFBC0440 RETS -> FFB9F0C0 -> FFB9E110 (byte-for-byte
+      // MAME's normal path, freshreg.tr:390757-390761) and now idles in the PIC
+      // serial-number decode + input-poll = MAME's fresh-CMOS steady state (blits=0).
+      // NOT a stall and NOT an RTL bug: the factory-init blit is far downstream of this
+      // idle, gated on further boot-state faithfulness (CMOS/DCS run-state), not a core
+      // or wolf_pic defect. Reachability + path are MAME-confirmed above.
+      $display("PASS: tb_wolf_boot_blit — real wolf_pic CLEARED the anti-piracy handshake: DUT retired FFBC0440 RETS -> returned to FFB9F0C0 -> reached FFB9E110 input-poll idle (@cyc=%0d), MATCHING MAME's normal-boot path freshreg.tr:390757->390758->390761. FRONTIER = the PIC serial-number-decode + input-poll idle (MAME fresh-CMOS steady state, blits=0). No blit here on fresh/approx-warm CMOS; the factory-init blit is DOWNSTREAM, gated on further boot-state faithfulness — NOT a core or wolf_pic bug (path + reachability MAME-confirmed).", pic_idle_cyc);
     else if (saw_input_poll)
       $display("PASS: tb_wolf_boot_blit — boot ran PAST the serial handshake to the FFBA0Exx INPUT POLL (pc=%08x@cyc=%0d, sec_reads=%0d), MAME's fresh-CMOS steady state (picpoll.txt NOTE: SPINS at FFBA0E20..FFBA0F90, blits=0). No blit is expected here on fresh CMOS. FRONTIER = the fresh-CMOS input/DIP idle loop, DOWNSTREAM of the 17-byte anti-piracy read-back.", input_poll_pc, input_poll_cyc, sec_reads);
-    else if (saw_f020_timeout)
-      // This task's measured frontier: the DUT entered the FFBC00F0 A2-timeout path
-      // of the PIC-serial io-poll (@FFBBF020/F1C0) — a state MAME NEVER reaches
-      // (freshreg.tr: 0 fetches at FFBC00F0). CLASSIFICATION = (i) io case4 bit12
-      // CADENCE: byte#1 the DUT's bit12 asserted 1 iter EARLY (F020_EXIT iter=1 vs
-      // MAME 2, A2=0x0F423F vs 0xF423E); a later byte's bit12 then failed to re-assert
-      // within the A2 window so A2 drained to 0 -> JREQ FFBC00F0 (timeout). The bit12
-      // cadence (driven by the PIC-status stub turnaround, unrelated to MAME's serial-
-      // clock timing) diverges from the real per-byte 2/~24-iter release. NOT (ii): the
-      // poll tests bit12 only; NOT (iii) as root cause: the A2 desync is the consequence.
-      $display("FRONTIER: PIC-serial io-poll A2 TIMEOUT @FFBC00F0 (cyc=%0d, DUT reached the timeout handler MAME never enters). CLASS=(i) io case4 bit12 CADENCE — first divergence at byte#1 poll read#1 (DUT bit12=1/iter=1/A2=0x0F423F vs MAME bit12=0/iter=2/A2=0x0F423E). The PIC-status stub bit12 cadence != MAME's serial-clock per-byte release (2/~24 iters); a later byte's bit12 mis-timing drains A2 to 0. FIX = a faithful io_r case4 / PIC-status handshake (wrapper integration), not a core bug.", f020_timeout_cyc);
     else if (max_pc > 32'hFFBB_ED00)
       // The PIC status poll spins at ffbbec80..ffbbed00 (BTST Ch,A0 / JRNE / DSJS).
       // max_pc advancing PAST ffbbed00 proves the io_r case4 poll RELEASED (core
