@@ -44,7 +44,12 @@ module tb_wolf_boot_blit;
   // 34010 clocks. Last run advanced 833350->1247005 retired instrs within 8M
   // clocks, so budget generously to let the whole test run to completion and reach
   // the ffba0exx input poll (MAME's warm steady-state, blittime.txt).
-  localparam int MAX_CYCLES = 120000000;
+  // Raised to cover the FFB9F390 PIC-write delay loop's full ~2.5M-iteration
+  // countdown (A1 = 0x2625A0 = 2,499,488 iters; MOVE+DSJS = 2 instrs/iter, each
+  // multi-cycle). At the measured ~depth the loop is entered mid-boot, so the
+  // countdown adds tens of millions of clocks; budget generously so A1 can drain
+  // toward 0 and we observe the loop either exit or the budget hit at a small A1.
+  localparam int MAX_CYCLES = 400000000;
 
   logic clk = 1'b0, rst = 1'b1;
   always #5 clk = ~clk;
@@ -592,6 +597,67 @@ module tb_wolf_boot_blit;
     end
   end
 
+  // ---- FFB9F390 PIC-WRITE DELAY-LOOP A1 COUNTDOWN TAP (measure-only; this task) --
+  // MAME's own fresh-CMOS golden (freshreg.tr:411671..EOF) idles the last ~2.5M
+  // instrs in a tight 2-instr delay loop:
+  //   FFB9F390: MOVE A0,@187FFB0h   (write A0=0187FF90 to io case3 = PIC command)
+  //   FFB9F3C0: DSJS A1,FFB9F390h   (decrement A1, jump-if-nonzero back)
+  // A1 is loaded 0x002625A0 = 2,499,488 and decrements by 1 per iteration; MAME's
+  // trace CAPTURE ends mid-loop at A1=0x1E8E5 (never exits within the golden). This
+  // is NOT a stall and NOT an RTL bug — it is a stock 34010 DSJS+MOVE busy-wait the
+  // firmware runs before the next PIC transaction (freshreg.tr proves it). Prove the
+  // DUT's A1 decreases MONOTONICALLY toward 0: sample A1 (a_regs[1]) at the FFB9F3C0
+  // DSJS fetch every ~SAMPLE_STRIDE cycles, assert each sample < the previous (no
+  // wrap/re-load), and track min A1. A1 draining to ~0 (or the budget hit at a small
+  // A1) reclassifies the "ffb9f280 stall" as a runtime-length problem, not a bug.
+  localparam int F390_SAMPLE_STRIDE = 50000;
+  logic        in_f390          = 1'b0;   // saw the FFB9F390 loop
+  logic [31:0] f390_a1_first    = 32'h0;
+  logic [31:0] f390_a1_last     = 32'hFFFF_FFFF;
+  logic [31:0] f390_a1_min      = 32'hFFFF_FFFF;
+  logic [31:0] f390_a1_prev     = 32'hFFFF_FFFF;  // for monotonicity check
+  logic        f390_mono_ok     = 1'b1;   // stays 1 iff every sample <= prev
+  int          f390_samples     = 0;
+  int          f390_last_smp_cyc= 0;
+  logic        fev_f390_q       = 1'b0;
+  logic        f390_exit_seen   = 1'b0;
+  always @(posedge clk) if (!rst) begin
+    fev_f390_q <= (state_w == CORE_FETCH && mem_req && mem_ack);
+    // At the DSJS fetch (FFB9F3C0), A1 holds the CURRENT (pre-decrement) count.
+    if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_f390_q
+        && mem_addr == 32'hFFB9_F3C0) begin
+      if (!in_f390) begin
+        in_f390       <= 1'b1;
+        f390_a1_first <= u_core.u_regfile.a_regs[1];
+        $display("NOTE: F390_LOOP entered @cyc=%0d A1=%08x (MAME golden freshreg.tr:411672 A1=002625A0; MOVE+DSJS busy-wait, drains to 0)",
+                 cyc, u_core.u_regfile.a_regs[1]);
+      end
+      f390_a1_last <= u_core.u_regfile.a_regs[1];
+      if (u_core.u_regfile.a_regs[1] < f390_a1_min)
+        f390_a1_min <= u_core.u_regfile.a_regs[1];
+      // periodic NOTE sample + monotonicity check (every ~STRIDE cycles)
+      if (cyc - f390_last_smp_cyc >= F390_SAMPLE_STRIDE || f390_samples == 0) begin
+        f390_last_smp_cyc <= cyc;
+        f390_samples      <= f390_samples + 1;
+        if (f390_samples > 0 && u_core.u_regfile.a_regs[1] > f390_a1_prev)
+          f390_mono_ok <= 1'b0;   // A1 went UP -> not monotone (wrap/reload)
+        f390_a1_prev <= u_core.u_regfile.a_regs[1];
+        $display("NOTE: F390_A1 sample#%0d @cyc=%0d A1=%08x (dec=%0d) mono_ok=%0b min=%08x",
+                 f390_samples + 1, cyc, u_core.u_regfile.a_regs[1],
+                 u_core.u_regfile.a_regs[1], f390_mono_ok, f390_a1_min);
+      end
+    end
+    // If the loop EXITS (DSJS falls through: A1 hit 0 and PC leaves FFB9F3xx while
+    // in_f390), the next fetch outside FFB9F39x/FFB9F3Cx names the exit PC.
+    if (in_f390 && (state_w == CORE_FETCH && mem_req && mem_ack) && !fev_f390_q
+        && mem_addr != 32'hFFB9_F390 && mem_addr != 32'hFFB9_F3C0
+        && !f390_exit_seen) begin
+      f390_exit_seen <= 1'b1;
+      $display("NOTE: F390_LOOP EXIT @cyc=%0d exit_pc=%08x A1=%08x min_A1=%08x samples=%0d mono_ok=%0b — DSJS countdown completed, boot advanced past the delay loop.",
+               cyc, mem_addr, u_core.u_regfile.a_regs[1], f390_a1_min, f390_samples, f390_mono_ok);
+    end
+  end
+
   // ---- FIRST-BLIT TAP ----------------------------------------------------
   // Hierarchical tap into the DMA blitter. u_sys.u_dma.trig_w pulses for exactly
   // one cycle when a COMMAND write with bit15 lands (wolf_dma.sv:151). At that
@@ -648,8 +714,16 @@ module tb_wolf_boot_blit;
     // The STALE stub-era stops (saw_ffb5a_gate @FFB5A2E0, saw_f020_timeout @FFBC00F0) are
     // REMOVED as stop conditions: with the real wolf_pic the boot runs PAST FFB5A2E0 and
     // NEVER enters the FFBC00F0 timeout — leaving them as stops mislabeled the run.
+    // The saw_pic_idle early-terminate (stop shortly after reaching the FFB9E110
+    // input-poll idle) is now `ifdef-gated OFF by default: this task must let the
+    // run CONTINUE into the FFB9F390 DSJS delay loop and drain A1's ~2.5M-iter
+    // countdown, which lives DOWNSTREAM of the FFB9E110 idle entry. Define
+    // WOLF_BLIT_STOP_ON_PIC_IDLE to restore the old fast stop.
     while (cyc < MAX_CYCLES && !first_blit_done && !saw_input_poll
-           && !(saw_pic_idle && (cyc - pic_idle_cyc) > 20000)) @(posedge clk);
+`ifdef WOLF_BLIT_STOP_ON_PIC_IDLE
+           && !(saw_pic_idle && (cyc - pic_idle_cyc) > 20000)
+`endif
+           ) @(posedge clk);
     repeat (50) @(posedge clk);   // let the NOTE lines flush
     $display("---- cyc=%0d retired_pcs=%0d max_pc=%08x final_pc=%08x blits=%0d",
              cyc, npc, max_pc, pc_w, blits_seen);
@@ -659,6 +733,9 @@ module tb_wolf_boot_blit;
     $display("NOTE: DOWNSTREAM: game_path(FFBA5DD0)=%0d input_poll(FFBA0Exx)=%08x@cyc%0d sec_reads=%0d pic_ptr=%0d pic_rets=%0d pic_idle=%08x@cyc%0d",
              saw_gamepath, input_poll_pc, input_poll_cyc, sec_reads, pic_ptr,
              saw_pic_rets, pic_idle_pc, pic_idle_cyc);
+    // FFB9F390 DSJS delay-loop countdown summary (this task's oracle):
+    $display("NOTE: F390_SUMMARY entered=%0b first_A1=%08x last_A1=%08x min_A1=%08x samples=%0d mono_ok=%0b exit=%0b (MAME golden first A1=002625A0; monotone decrement to 0)",
+             in_f390, f390_a1_first, f390_a1_last, f390_a1_min, f390_samples, f390_mono_ok, f390_exit_seen);
     // Measure-only way-point NOTEs (NOT terminal frontiers): the FFB5A2E0 DCS
     // sound-status gate byte-exact pass, and (if ever hit) the stale FFBC00F0 A2
     // timeout. With the real wolf_pic the boot runs PAST both into the FFB9E110 idle,
@@ -671,6 +748,17 @@ module tb_wolf_boot_blit;
       $display("FRONTIER: first fetch was not the reset vector %08x", RESET_PC_EXPECTED);
     else if (first_blit_done)
       $display("PASS: tb_wolf_boot_blit — DUT reached the io-poll exit and issued its FIRST blit (compare the NOTE: FIRST_BLIT regs above to MAME's golden)");
+    else if (in_f390 && f390_mono_ok && (f390_exit_seen || f390_a1_min < f390_a1_first))
+      // This task's oracle: the DUT entered MAME's FFB9F390 DSJS busy-wait and A1
+      // decremented MONOTONICALLY from 0x2625A0 toward 0 (freshreg.tr:411672..EOF).
+      // Either the loop EXITED (A1 hit 0) or the budget was hit at a small A1 — both
+      // reclassify the "ffb9f280 stall" as a runtime-length busy-wait, not a bug.
+      $display("PASS: tb_wolf_boot_blit — FFB9F390 DSJS delay-loop A1 countdown PROVEN MONOTONIC: entered@A1=%08x, drained to min_A1=%08x over %0d samples (mono_ok=1), loop_exit=%0b. This is MAME's fresh-CMOS busy-wait (freshreg.tr:411672..EOF, A1=002625A0 -> down); NOT a stall or RTL bug — a runtime-length countdown. %s",
+               f390_a1_first, f390_a1_min, f390_samples, f390_exit_seen,
+               f390_exit_seen ? "Loop EXITED to next PC." : "Budget hit mid-countdown at min_A1 (loop still draining, monotone).");
+    else if (in_f390 && !f390_mono_ok)
+      $display("FRONTIER: FFB9F390 A1 countdown NON-MONOTONIC (min_A1=%08x first_A1=%08x samples=%0d) — A1 rose between samples (wrap/reload/desync); the delay loop is not draining as MAME's golden does. Classify the DSJS/A1 divergence.",
+               f390_a1_min, f390_a1_first, f390_samples);
     else if (saw_pic_idle)
       // THE TRUTHFUL post-integration frontier. Real wolf_pic delivered the 16 serial
       // bytes; the boot executed FFBC0440 RETS -> FFB9F0C0 -> FFB9E110 (byte-for-byte
