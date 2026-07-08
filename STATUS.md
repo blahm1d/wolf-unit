@@ -108,6 +108,26 @@ Smash TV = Y-unit, UMK3 = Wolf-unit — same lineage, so most of the core transf
   nodelock guardrail + a verifier coverage-check (a gate that passes without discriminating the
   change = PARTIAL, not CONFIRMED; deck `39189d8`).
 
+  **★ FFBA6370 RESOLVED (2026-07-07) = ORACLE/HARNESS ARTIFACT — the THIRD frontier-artifact in a row,
+  NOT a wolf_mem bug.** MAME-diff (3 blind agents + my independent re-verify): (1) **MAME NEVER executes
+  FFBA6xxx** — 0 hits in a 2.65M-instr unconditional trace (io-poll FFBBEC80 = 21,566 hits for contrast;
+  golden 8000-PC ref has 0 FFBA6). It is a **DIP/service-gated RAM self-test** (gate @FFBA2200 `JANE`,
+  bit9 of IO word 0x0187FFA0) that real hardware skips → there is NO oracle for "expected 0xb6"; the
+  harness's "expected" is self-referential (the DUT's own A6). (2) The "0xb6 vs 0xb4 = bit1 error" is a
+  **BYTE-vs-HALFWORD capture artifact**: the routine writes FS1=32-bit and reads FS0=16-bit-ZEXT; the
+  true iter-0 pattern is `0xB4B6` (`0x5A5A5A5A<<1|2`, ZEXT16) and `0xb6`/`0xb4` are its byte0/byte1 — the
+  tap compared the two bytes of the SAME correct value. (3) The DUT reached this dead code ONLY via its
+  APPROXIMATE warm-CMOS seed + PIC stub (upstream boot-gate divergence — same class as DSJS + CMP@FFB90080).
+  **LATENT, recorded (unreachable): `vram_sdram.sv` S_FIN builds `vword` from 2 entries (documented
+  "reads never straddle, measured", :7/66/70) → a boff=8 read truncates `0xb4b4`→`0x00b4`; only poked here
+  because the dead RAM-test writes VRAM (A8=0x38 decodes R_VRAM 0x000, wolf_mem.sv:346) with a linear
+  sweep — no REACHABLE path does a straddling VRAM read, so not a bug today.** **REAL NEXT STEP for the
+  boot bring-up: the blit harness wandered into diagnostic code because its boot inputs/CMOS diverge from
+  MAME — reaching the factory-init blit is gated on FAITHFUL boot-state (IO/DIP @0x0187FFA0 + CMOS + the
+  PIC handshake matching MAME's normal-boot path past FFBA2200), the actual integration work, NOT a
+  wolf_mem or 34010 bug.** Also: the RAM_TEST_FAIL tap in `tb_wolf_boot_blit.sv` has a mislabeled
+  byte/halfword capture — fix or drop it if the harness is reworked to follow the normal-boot path.
+
 ## Roadmap
 0. ✓ Fork Smash TV core; DCS core in progress (`../dcs-core`).
 1. **Finish the DCS core** — ✓ autobuffer (2.6M) ✓ F19 ✓ synth-refactor SCOPED (D14) ✓
