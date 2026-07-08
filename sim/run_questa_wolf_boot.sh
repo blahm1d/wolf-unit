@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Run the Wolf boot smoke (real TMS34010 core + wolf_memsys) under Questa FSE.
-#   ./run_questa_wolf_boot.sh
-# The core needs Questa (SV struct-literals iverilog can't parse). See run_questa.sh.
 set -e
 TB="tb_wolf_boot_memsys"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE="$ROOT/rtl/tms34010"
+
+# --- single-instance lock + orphan reaper + real pass/fail (nodelocked FSE) ---
+. "$(dirname "$0")/questa_lock.sh"
 
 find_bin() {
   local name="$1"; local env="$2"
@@ -26,17 +27,22 @@ if [ -z "$VLOG" ] || [ -z "$VSIM" ]; then
 fi
 echo "using: $VLOG"
 unset LM_LICENSE_FILE MGLS_LICENSE_FILE
-# Questa FSE 25.1std uses SALT licensing. Default to the machine's free FSE license
-# files (Altera Self-Service Licensing) unless the caller already set SALT_LICENSE_SERVER.
 : "${SALT_LICENSE_SERVER:=C:\\altera\\LR-175212_License.dat;C:\\altera\\LR-175213_License.dat}"
 export SALT_LICENSE_SERVER
+
+# Acquire the single nodelocked-license slot BEFORE any vlib/vlog/vsim, and make
+# sure we release it (and reap our own vsim) on ANY exit — timeout, kill, error.
+trap questa_release EXIT
+if ! questa_acquire; then
+  echo "BLOCKED: could not acquire the Questa nodelocked license (orphan vsim?)."
+  exit 75   # EX_TEMPFAIL — BLOCKED, distinct from a real test FAIL. Never a fake pass.
+fi
 
 VLOG_FLAGS="-sv -quiet -svinputport=var ${EXTRA_VLOG:-}"
 
 cd "$ROOT/sim"
 rm -rf work; "$VLIB" work >/dev/null
 
-# core pkg first, then all core rtl, then wolf_pkg + the wolf blocks + the TB.
 SRC=( "$CORE/rtl/tms34010_pkg.sv" )
 while IFS= read -r f; do SRC+=( "$f" ); done < <(find "$CORE/rtl" -name '*.sv' ! -name 'tms34010_pkg.sv' | sort)
 SRC+=( "$ROOT/rtl/pkg/wolf_pkg.sv" \
@@ -47,4 +53,16 @@ echo "compiling ${#SRC[@]} sources ..."
 "$VLOG" $VLOG_FLAGS "${SRC[@]}"
 
 echo "simulating $TB ..."
-"$VSIM" -c -quiet -do "run -all; quit" "$TB" 2>&1 | grep -iE "PASS|FAIL|FRONTIER|golden|NOTE|----|Error|license"
+# Capture the FULL vsim output to a log for questa_check_result, while still
+# showing the filtered lines. set +e so a vsim/grep failure does not abort
+# before we inspect the log.
+LOG="$ROOT/sim/build/${TB}.vsim.log"
+mkdir -p "$ROOT/sim/build"
+set +e
+"$VSIM" -c -quiet -do "run -all; quit" "$TB" 2>&1 | tee "$LOG" | grep -iE "PASS|FAIL|FRONTIER|golden|NOTE|----|Error|license"
+set -e
+
+# Propagate vsim's REAL pass/fail. exit code reflects the true outcome; a
+# license error / elaboration error / FAIL / missing PASS is NON-zero.
+questa_check_result "$LOG" "PASS"
+exit $?

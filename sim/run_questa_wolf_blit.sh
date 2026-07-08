@@ -14,6 +14,9 @@ TB="tb_wolf_boot_blit"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE="$ROOT/rtl/tms34010"
 
+# --- single-instance lock + orphan reaper + real pass/fail (nodelocked FSE) ---
+. "$(dirname "$0")/questa_lock.sh"
+
 find_bin() {
   local name="$1"; local env="$2"
   if [ -n "$env" ] && [ -x "$env" ]; then echo "$env"; return; fi
@@ -36,6 +39,14 @@ unset LM_LICENSE_FILE MGLS_LICENSE_FILE
 : "${SALT_LICENSE_SERVER:=C:\\altera\\LR-175212_License.dat;C:\\altera\\LR-175213_License.dat}"
 export SALT_LICENSE_SERVER
 
+# Acquire the single nodelocked-license slot BEFORE any vlib/vlog/vsim, and make
+# sure we release it (and reap our own vsim) on ANY exit — timeout, kill, error.
+trap questa_release EXIT
+if ! questa_acquire; then
+  echo "BLOCKED: could not acquire the Questa nodelocked license (orphan vsim?)."
+  exit 75   # EX_TEMPFAIL — BLOCKED, distinct from a real test FAIL. Never a fake pass.
+fi
+
 # +define+WOLF_CMOS_SEED enables the sim-only warm-CMOS $readmemh in wolf_mem.
 VLOG_FLAGS="-sv -quiet -svinputport=var +define+WOLF_CMOS_SEED ${EXTRA_VLOG:-}"
 
@@ -52,4 +63,16 @@ echo "compiling ${#SRC[@]} sources (+define+WOLF_CMOS_SEED) ..."
 "$VLOG" $VLOG_FLAGS "${SRC[@]}"
 
 echo "simulating $TB ..."
-"$VSIM" -c -quiet -do "run -all; quit" "$TB" 2>&1 | grep -iE "PASS|FAIL|FRONTIER|golden|NOTE|----|Error|license"
+# Capture the FULL vsim output to a log for questa_check_result, while still
+# showing the filtered lines. set +e so a vsim/grep failure does not abort
+# before we inspect the log.
+LOG="$ROOT/sim/build/${TB}.vsim.log"
+mkdir -p "$ROOT/sim/build"
+set +e
+"$VSIM" -c -quiet -do "run -all; quit" "$TB" 2>&1 | tee "$LOG" | grep -iE "PASS|FAIL|FRONTIER|golden|NOTE|----|Error|license"
+set -e
+
+# Propagate vsim's REAL pass/fail. exit code reflects the true outcome; a
+# license error / elaboration error / FAIL / missing PASS is NON-zero.
+questa_check_result "$LOG" "PASS"
+exit $?

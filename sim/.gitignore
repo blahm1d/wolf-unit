@@ -1,0 +1,5 @@
+*.vsim.log
+compile.log
+model_gen.log
+run.log
+transcript
