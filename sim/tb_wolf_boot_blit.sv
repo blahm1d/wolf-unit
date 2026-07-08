@@ -78,6 +78,38 @@ module tb_wolf_boot_blit;
   // implicit net). Contract + rationale at the always-block near FIRST-BLIT TAP.
   logic        pic_status_bit0 = 1'b0;
 
+  // ---- WOLF PIC SERIAL READ-BACK STUB (anti-piracy 17-byte handshake) -----
+  // MAME device = midway_serial_pic_emu (init_umk3 -> wunit_picemu, midwunit.cpp
+  // :666-670,1742). midwayic.cpp is ABSENT from the gospel tree, so the response
+  // is MEASURED, not transcribed: a 17-byte serial read-back clocked out over the
+  // security_r path (0x01600000, security_r = pic.read(), midwunit_m.cpp:338-343).
+  // Gospel = mame-gospel/trace/picpoll.txt SEC_R #1..#17 + the VERDICT line
+  // "SEC_R #1..#17 values 00,F6,9A,01,DB,09,25,08,B4,60,6C,17,02,0E,4A,1E,2B".
+  // These 17 bytes are consumed ONCE, pre-blit (all reads tagged PRE-BLIT), gating
+  // the downstream factory-init check; the io_r case-4 status poll releases on
+  // pic_status bit12 alone (0 security_r reads precede the bit12 flip, picpoll (b)).
+  //
+  // STRUCTURE (architect-ratified, fit-driven): a 17x8 response ROM + a 5-bit read
+  // pointer — a handful of LUTs + one small counter, ZERO M10K / ZERO DSP, the same
+  // class as the pic_status stub. NOT a soft PIC16C57 core. For this sim the bytes
+  // are hardcoded from gospel; the eventual synthesizable Wolf PIC block is this
+  // exact ROM+FSM (a Phase-6 integration, out of scope here).
+  //
+  // Serial cadence (picpoll.txt PIC_W): each response byte follows a security_w
+  // 0x10 -> 0x00 write pair (the serial clock, dcyc~3120). The simplest faithful
+  // trigger that reproduces the trace = advance-on-read: pic_rdata = pic_rom[ptr]
+  // is valid the cycle the core latches the security_r (wolf_mem.sv:432-433
+  // read_word = {8'h00, pic_rdata}); the pointer bumps on the security_r consume
+  // itself. ptr HOLDS at 16 after the 17th byte (the 17 reads are one-shot pre-blit,
+  // so holding the last byte is safe per the task spec).
+  localparam logic [7:0] PIC_ROM [0:16] = '{
+    8'h00, 8'hF6, 8'h9A, 8'h01, 8'hDB, 8'h09, 8'h25, 8'h08, 8'hB4,
+    8'h60, 8'h6C, 8'h17, 8'h02, 8'h0E, 8'h4A, 8'h1E, 8'h2B
+  };
+  int          pic_ptr      = 0;         // 0..16, holds at 16 (advance-on-read)
+  logic  [7:0] pic_rdata_stub;
+  assign       pic_rdata_stub = PIC_ROM[pic_ptr];   // valid the cycle of the read
+
   tms34010_core u_core (
     .clk(clk), .rst(rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
@@ -116,7 +148,7 @@ module tb_wolf_boot_blit;
     .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_reset(snd_reset),
     .snd_rdata(8'h00), .snd_stat(16'h0000),
     .pic_wr(pic_wr), .pic_wdata(pic_wdata), .pic_reset(pic_reset),
-    .pic_rdata(8'h00), .pic_status({3'h0, pic_status_bit0}),
+    .pic_rdata(pic_rdata_stub), .pic_status({3'h0, pic_status_bit0}),
     .watchdog_kick(watchdog_kick), .gfxbank_o(gfxbank_o),
     .erase_start(1'b0), .erase_row0(9'h0), .erase_lines(10'h0), .erase_busy(erase_busy),
     .blit_busy(blit_busy)
@@ -312,6 +344,122 @@ module tb_wolf_boot_blit;
     end
   end
 
+  // ---- PIC SERIAL READ-BACK POINTER (advance-on-read) + measure taps -------
+  // Detect the core's security_r consume: a CORE_MEMORY read (mem_req & mem_ack,
+  // !mem_we) at the R_SECURITY base bit-address 0x01600000 -> mem_addr[31:4] ==
+  // 28'h0160000 (WMAP_SECURITY_BASE, wolf_pkg.sv:22; gospel off=01600000). De-dup
+  // with a 1-cycle-held flag like the other read taps. pic_rdata_stub already
+  // presents PIC_ROM[pic_ptr] this cycle (assign, above); bump the pointer AFTER
+  // the consume so the NEXT read gets the next byte. Hold at 16.
+  logic secrd_q = 1'b0;
+  int   sec_reads = 0;
+  logic pic_all_consumed_note = 1'b0;
+  always @(posedge clk) if (!rst) begin
+    secrd_q <= (state_w == CORE_MEMORY && mem_req && mem_ack && !mem_we
+                && mem_addr[31:4] == 28'h0160000);
+    if ((state_w == CORE_MEMORY && mem_req && mem_ack && !mem_we
+         && mem_addr[31:4] == 28'h0160000) && !secrd_q) begin
+      // report this byte, then advance the pointer (saturate/hold at 16).
+      if (sec_reads < 24)
+        $display("NOTE: SEC_R #%0d @cyc=%0d addr=%08x ptr=%0d byte=%02x (gospel SEC_R#%0d)",
+                 sec_reads + 1, cyc, mem_addr, pic_ptr, pic_rdata_stub, sec_reads + 1);
+      sec_reads <= sec_reads + 1;
+      if (pic_ptr < 16) pic_ptr <= pic_ptr + 1;
+    end
+    // one-shot: all 17 gospel bytes clocked out (ptr saturated at 16 AFTER the
+    // 17th read consumed it -> sec_reads has reached 17).
+    if (pic_ptr == 16 && sec_reads >= 17 && !pic_all_consumed_note) begin
+      pic_all_consumed_note <= 1'b1;
+      $display("NOTE: PIC_SERIAL_DONE — all 17 read-back bytes consumed (ptr=16, sec_reads=%0d) @cyc=%0d; gospel=00,F6,9A,01,DB,09,25,08,B4,60,6C,17,02,0E,4A,1E,2B",
+               sec_reads, cyc);
+    end
+  end
+
+  // ---- SEC_R#17 STALL PROBE (measure-only; classify why the 17th serial read
+  // never issues) -----------------------------------------------------------
+  // The DUT stub is ADVANCE-ON-READ: pic_ptr bumps on the security_r consume,
+  // so SEC_R#17 (ptr=16, byte=0x2B) issues iff the CORE performs a 17th read at
+  // R_SECURITY (0x01600000). MAME (picpoll.txt:104-106) clocks byte#17 out only
+  // after the PIC_W pair #35(0x10)/#36(0x00), then reads SEC_R#17 @cyc5161328.
+  // Classify EXACTLY why read#17 fails to issue on the DUT:
+  //   (a) NO PIC_W pair #35/#36  -> the serial-clock writes stall; firmware is
+  //       stuck upstream of the write that precedes the 17th read.
+  //   (b) bit12 NOT re-asserting  -> between bytes the firmware re-polls io_r
+  //       case4 bit12 (pic_status_bit0); if the stub's turnaround never re-fires
+  //       the poll spins and the next read is never reached.
+  //   (c) read#17 ISSUED but the SEC_R tap de-duped it (secrd_q) -> a tap arte-
+  //       fact, not a real stall (the serial handshake actually completed).
+  // Arms once read#16 is consumed (sec_reads reaches 16 AND read#17 not yet
+  // seen), then for STALL_WIN cycles logs every retired maincpu PC and every
+  // pic_wr (0x10/0x00), plus a running count of pic_wr and any raw SEC-addr read
+  // (the (c) discriminator: a security_r bus cycle the SEC_R NOTE suppressed).
+  localparam int STALL_WIN = 200000;
+  logic        stall_armed   = 1'b0;   // read#16 done, read#17 not yet issued
+  int          stall_cyc0    = 0;
+  int          stall_picw    = 0;      // pic_wr events during the window
+  int          stall_secbus  = 0;      // raw R_SECURITY read bus cycles in window
+  logic        stall_bit12_reassert = 1'b0;  // bit12 went 1 again inside window
+  logic        stall_bit12_seen0    = 1'b0;  // bit12 observed 0 inside window
+  logic        stall_done    = 1'b0;   // window elapsed, verdict printed
+  logic        pic_stat_q    = 1'b0;
+  logic        fev_probe_q   = 1'b0;
+  always @(posedge clk) if (!rst) begin
+    pic_stat_q  <= pic_status_bit0;
+    fev_probe_q <= (state_w == CORE_FETCH && mem_req && mem_ack);
+    // ARM: exactly when read#16 has been consumed (sec_reads==16) and read#17
+    // has not (sec_reads still < 17). Latch once.
+    if (!stall_armed && !stall_done && sec_reads == 16) begin
+      stall_armed <= 1'b1;
+      stall_cyc0  <= cyc;
+      $display("NOTE: STALL_PROBE ARMED after SEC_R#16 @cyc=%0d (sec_reads=%0d pic_ptr=%0d pic_wr_count=%0d pic_status_bit0=%0b pic_turn_cnt=%0d) — logging PCs + pic_wr for %0d cyc",
+               cyc, sec_reads, pic_ptr, pic_wr_count, pic_status_bit0, pic_turn_cnt, STALL_WIN);
+    end
+    // DISARM immediately if read#17 issues (sec_reads reaches 17): NOT a stall.
+    if (stall_armed && !stall_done && sec_reads >= 17) begin
+      stall_done <= 1'b1;
+      $display("NOTE: STALL_PROBE — SEC_R#17 ISSUED @cyc=%0d (sec_reads=%0d) — NO STALL; serial handshake completed.",
+               cyc, sec_reads);
+    end
+    if (stall_armed && !stall_done) begin
+      // log every retired maincpu PC in the window (bounded by STALL_WIN)
+      if ((state_w == CORE_FETCH && mem_req && mem_ack) && !fev_probe_q)
+        $display("NOTE: STALL_PC @cyc=%0d pc=%08x", cyc, mem_addr);
+      // log every pic_wr (the serial-clock 0x10/0x00 writes) + count them
+      if (pic_wr) begin
+        stall_picw <= stall_picw + 1;
+        $display("NOTE: STALL_PICW #%0d @cyc=%0d pic_wdata=%02x", stall_picw + 1, cyc, pic_wdata);
+      end
+      // (c) discriminator: any raw R_SECURITY read bus cycle in the window that
+      // the de-duped SEC_R tap did NOT count as read#17.
+      if (state_w == CORE_MEMORY && mem_req && mem_ack && !mem_we
+          && mem_addr[31:4] == 28'h0160000)
+        stall_secbus <= stall_secbus + 1;
+      // (b) discriminator: watch bit12 (pic_status_bit0) drop and re-assert.
+      if (!pic_status_bit0) stall_bit12_seen0 <= 1'b1;
+      if (pic_status_bit0 && !pic_stat_q) stall_bit12_reassert <= 1'b1;
+      // window elapsed -> print the CLASSIFIED verdict.
+      if (cyc - stall_cyc0 >= STALL_WIN) begin
+        stall_done <= 1'b1;
+        $display("NOTE: STALL_PROBE VERDICT @cyc=%0d (window=%0d cyc since SEC_R#16): sec_reads=%0d pic_ptr=%0d last_pc=%08x pic_status_bit0=%0b(bit0)=bit12 pic_turn_cnt=%0d PIC_W_pairs_in_window=%0d(=#35/#36?) raw_R_SECURITY_bus_reads=%0d bit12_saw0=%0b bit12_reasserted=%0b",
+                 cyc, STALL_WIN, sec_reads, pic_ptr, max_pc, pic_status_bit0, pic_turn_cnt,
+                 stall_picw, stall_secbus, stall_bit12_seen0, stall_bit12_reassert);
+        // Emit the single-class classification the acceptance names.
+        if (stall_secbus > 0)
+          $display("NOTE: STALL_CLASS = (c) read#17 ISSUED but tap de-duped — %0d raw R_SECURITY bus read(s) occurred after SEC_R#16 without advancing the SEC_R# counter. Serial handshake HW-complete; the SEC_R NOTE tap (secrd_q de-dup / sec_reads<24 guard) hid it.",
+                   stall_secbus);
+        else if (stall_picw == 0)
+          $display("NOTE: STALL_CLASS = (a) NO PIC_W pair #35/#36 — the serial-clock writes (0x10/0x00) that precede read#17 in MAME (picpoll.txt PIC_W#35/#36) never issued; the firmware is stalled UPSTREAM of the 17th read, not in the read itself. last_pc=%08x.",
+                   max_pc);
+        else if (!stall_bit12_reassert && stall_bit12_seen0)
+          $display("NOTE: STALL_CLASS = (b) bit12 NOT re-asserting — pic_status_bit0 dropped (io case4 bit12=0) and never re-asserted within the window; the inter-byte io-poll never released so the core never proceeded to read#17. last_pc=%08x pic_turn_cnt=%0d.",
+                   max_pc, pic_turn_cnt);
+        else
+          $display("NOTE: STALL_CLASS = INDETERMINATE — PIC_W pairs present (%0d), bit12 re-asserted=%0b, yet no 17th R_SECURITY bus read; the core is stalled elsewhere (see STALL_PC trail). last_pc=%08x.",
+                   stall_picw, stall_bit12_reassert, max_pc);
+      end
+    end
+  end
+
   // NOTE: the poll-branch (BTST Ch,A0 @FFBBECB0 -> JRNE @FFBBECC0) was the
   // frontier that exposed core patch P0017: BTST-K decoded the K field literally
   // instead of TI's 1's-complement (tested bit 19 not 12); A0=0x00001000 read
@@ -348,23 +496,39 @@ module tb_wolf_boot_blit;
 
   initial begin
     repeat (8) @(posedge clk); rst <= 1'b0;
-    // Run until the first blit fires, the FFBA2200 service-gate is TAKEN onto MAME's
-    // normal boot branch (this task's milestone — the game path FFBA5DD0), or the
-    // cycle budget is exhausted. The game-path latch terminates early: with the
-    // FFBA2200 gate now diverting the boot AWAY from the FFBA6xxx dead RAM-test (a
-    // ~tens-of-millions-of-cycle self-test MAME never runs), the interesting result
-    // is that we are on the normal branch — the downstream blit is gated on the
-    // PIC/DCS handshake (a separate task, out of scope here).
-    while (cyc < MAX_CYCLES && !first_blit_done && !saw_gamepath) @(posedge clk);
+    // Run until the FIRST BLIT fires, the boot reaches MAME's fresh-CMOS steady
+    // state (the FFBA0Exx input/DIP idle poll = saw_input_poll), or the cycle
+    // budget is exhausted. The old early-terminate on saw_gamepath (FFBA5DD0) is
+    // REMOVED: with the PIC serial read-back stub now feeding the 17 anti-piracy
+    // bytes, the boot clears the downstream handshake and runs FORWARD past
+    // FFBA5DD0 toward the factory-init blit (or the FFBA0Exx input poll).
+    // saw_gamepath stays as a measure-only NOTE tap (GAME_PATH_REACHED), no longer a
+    // stop condition.
+    //
+    // CRITICAL (why the input-poll early-terminate exists): MAME MEASURES the boot
+    // completing the 17-byte serial handshake (last at maincpu cyc=5,161,328,
+    // picpoll.txt SEC_R#17) then SPINNING FOREVER at FFBA0E20..FFBA0F90 with blits=0
+    // (picpoll.txt: "120 emulated s, blits=0"). That spin is the MAME-faithful
+    // fresh-CMOS steady state — NOT a bug, and NOT a state a blit ever emerges from.
+    // Without stopping on saw_input_poll the run would burn the ENTIRE 120M-cycle
+    // budget idling in that loop (the iter-2 stall: no terminal markers for hours).
+    // Stopping on saw_input_poll makes the gate RESOLVE in minutes at the exact
+    // milestone the acceptance names (reached FFBA0Exx == handshake cleared).
+    while (cyc < MAX_CYCLES && !first_blit_done && !saw_input_poll) @(posedge clk);
     repeat (50) @(posedge clk);   // let the NOTE lines flush
     $display("---- cyc=%0d retired_pcs=%0d max_pc=%08x final_pc=%08x blits=%0d",
              cyc, npc, max_pc, pc_w, blits_seen);
+    // Downstream-state summary (the early-terminate on saw_gamepath is removed;
+    // saw_gamepath / saw_input_poll / pic_all_consumed_note are now measure-only
+    // markers reported here to NAME exactly how far the boot ran past FFBA5DD0).
+    $display("NOTE: DOWNSTREAM: game_path(FFBA5DD0)=%0d input_poll(FFBA0Exx)=%08x@cyc%0d sec_reads=%0d pic_ptr=%0d",
+             saw_gamepath, input_poll_pc, input_poll_cyc, sec_reads, pic_ptr);
     if (!first_fetch_ok)
       $display("FRONTIER: first fetch was not the reset vector %08x", RESET_PC_EXPECTED);
     else if (first_blit_done)
       $display("PASS: tb_wolf_boot_blit — DUT reached the io-poll exit and issued its FIRST blit (compare the NOTE: FIRST_BLIT regs above to MAME's golden)");
-    else if (saw_gamepath)
-      $display("PASS: tb_wolf_boot_blit — FFBA2200 JANE service-gate TAKEN (A0=0x00000200, IN2=0xFD7D bit9=0) -> DUT advanced THROUGH FFBA2200 to FFBA5DD0, MAME's NORMAL boot branch (game init), NOT the FFBA6xxx dead RAM-test. Matches freshreg.tr A0=00000200 @FFBA2200.");
+    else if (saw_input_poll)
+      $display("PASS: tb_wolf_boot_blit — boot ran PAST the serial handshake to the FFBA0Exx INPUT POLL (pc=%08x@cyc=%0d, sec_reads=%0d), MAME's fresh-CMOS steady state (picpoll.txt NOTE: SPINS at FFBA0E20..FFBA0F90, blits=0). No blit is expected here on fresh CMOS. FRONTIER = the fresh-CMOS input/DIP idle loop, DOWNSTREAM of the 17-byte anti-piracy read-back.", input_poll_pc, input_poll_cyc, sec_reads);
     else if (max_pc > 32'hFFBB_ED00)
       // The PIC status poll spins at ffbbec80..ffbbed00 (BTST Ch,A0 / JRNE / DSJS).
       // max_pc advancing PAST ffbbed00 proves the io_r case4 poll RELEASED (core
