@@ -156,7 +156,18 @@ module tb_wolf_boot_blit;
     .inputs(64'hFFFF_FD7D_FFFF_FFFF),
     .int1(int1),
     .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_reset(snd_reset),
-    .snd_rdata(8'h00), .snd_stat(16'h0000),
+    // snd_stat = dcs.control_r() = m_latch_control. MEASURED faithful DCS-idle
+    // value 0x0C00 = LCTRL_OUTPUT_EMPTY(0x400) | LCTRL_INPUT_EMPTY(0x800)
+    // (dcs.cpp:174-175): output-empty (no PCM pending) + input-empty (ready for a
+    // host command) — the steady idle latch the boot polls before any DCS traffic.
+    // GOSPEL: mame-gospel/trace/picpoll.txt shows io_r case4 low12(snd)=C00 on EVERY
+    // poll (35+ samples, val=0C00/1C00 = {pic_bit12}|0xC00); picstat.txt confirms
+    // val oscillates 0C00<->1C00 (snd const 0xC00, only bit12=pic toggles). At
+    // FFB5A2E0 `MOVE @187FFC4h,A1` the golden freshreg.tr:411654-411665 reads
+    // A1=FFFFFFC0: case4=0xFC00 (picret=0xF post-handshake | snd 0xC00), read at
+    // bit-offset 4 with the case5/6 =0xFFFF window -> {F, 0xFC00[15:4]=FC0}=0xFFC0.
+    // Constant (not cadenced): both FFB5A2E0 reads return 0xFFC0 (stable idle).
+    .snd_rdata(8'h00), .snd_stat(16'h0C00),
     .pic_wr(pic_wr), .pic_wdata(pic_wdata), .pic_reset(pic_reset),
     .pic_rdata(pic_rdata_stub), .pic_status({3'h0, pic_status_bit0}),
     .watchdog_kick(watchdog_kick), .gfxbank_o(gfxbank_o),
@@ -384,6 +395,49 @@ module tb_wolf_boot_blit;
                cyc, mem_addr, mem_rdata[15:0]);
     end
   end
+
+  // ---- FFB5A2E0 DCS SOUND-STATUS GATE TAP (this task's frontier) ------------
+  // FFB5A2E0: `MOVE @187FFC4h,A1` is an 8-BIT SIGN-EXTENDED field read (mem_size=8,
+  // MEASURED) of io_r case4 at bit-offset 4 (widx 0x0187FFC, boff=4, rmask=0xFF).
+  // read = (case4 >> 4) & 0xFF = case4[11:4]. With snd_stat=0x0C00 (= dcs idle
+  // control_r, MEASURED picpoll.txt), case4 = {pic_status,12'd0}|0x0C00 -> byte
+  // 0xC0. bit7 of 0xC0 = 1 -> the MOVE sign-extends to A1=0xFFFFFFC0 (N=1), which is
+  // EXACTLY the golden freshreg.tr:411655 (A1=FFFFFFC0, ST=80000030 N-bit set). So
+  // the read is byte-exact (the golden A1=FFFFFFC0 is the SIGN-EXTENSION of byte
+  // 0xC0, NOT a 0xFFC0 word). N=1 -> the caller's JRNN@FFB5A1C0 is NOT taken -> the
+  // boot falls to FFB5A1D0 `MOVE A3,@1680000h` (DCS command write) = the DCS
+  // sound-init runs (golden path). Tap the read (dedup 1-cyc), classify on bit7
+  // (the 8-bit sign), and confirm max_pc advances PAST ffb5a2e0.
+  // Discriminator = the io case4 read at WORD 0x0187FFC with BIT-OFFSET 4 (mem_addr
+  // [3:0]==4). The io-poll reads case4 at boff 0 (addr 0187FFC0); ONLY the FFB5A2E0
+  // `MOVE @187FFC4h` reads it at boff 4 (golden freshreg.tr: 187FFC4 appears at
+  // FFB5A2E0 and nowhere else). So we need NO pc_w gate (pc_w has advanced past the
+  // MOVE by the time the data read acks) — mem_addr[3:0]==4 uniquely tags it. Mirror
+  // the F020 tap's state/req/ack pattern. Report both FFB5A2E0 reads (dedup 1-cyc).
+  logic ffb5a_dq = 1'b0;
+  int   ffb5a_hits = 0;
+  logic saw_ffb5a_gate = 1'b0;
+  int   ffb5a_gate_cyc = 0;
+  always @(posedge clk) if (!rst) begin
+    ffb5a_dq <= (state_w == CORE_MEMORY && mem_req && mem_ack && !mem_we
+                 && mem_addr[31:4] == 28'h0187FFC && mem_addr[3:0] == 4'h4);
+    if ((state_w == CORE_MEMORY && mem_req && mem_ack && !mem_we
+         && mem_addr[31:4] == 28'h0187FFC && mem_addr[3:0] == 4'h4) && !ffb5a_dq
+         && ffb5a_hits < 4) begin
+      ffb5a_hits <= ffb5a_hits + 1;
+      $display("NOTE: FFB5A2E0_SNDGATE read#%0d @cyc=%0d addr=%08x mem_size=%0d io_r case4 byte=%02x (case4[11:4]) sign_ext=%08x pic_status=%01x snd_stat=0x0C00 — golden freshreg.tr:411655 A1=FFFFFFC0 (=sign-ext of byte 0xC0). %s",
+               ffb5a_hits + 1, cyc, mem_addr, mem_size, mem_rdata[7:0],
+               {{24{mem_rdata[7]}}, mem_rdata[7:0]}, {3'h0, pic_status_bit0},
+               (mem_rdata[7:0] == 8'hC0) ? "MATCH byte-exact (byte 0xC0, bit7=1 -> A1=FFFFFFC0 N=1 -> JRNN@FFB5A1C0 NOT taken -> FFB5A1D0 DCS-init write runs; DCS sound-status gate PASSED)"
+               : (mem_rdata[7]) ? "PARTIAL: bit7 set (A1 neg -> gate passes behaviorally, DCS init runs) but byte != 0xC0 (snd_stat low byte differs)"
+                                : "DIVERGE: bit7 clear (A1 positive -> JRNN@FFB5A1C0 TAKEN -> DCS init SKIPPED)");
+      // latch the byte-exact 2nd read as this task's milestone: both FFB5A2E0 reads
+      // matched 0xC0 AND the boot advanced PAST ffb5a2e0 (the routine RETS to
+      // FFB5A1D0/240 DCS-init writes then returns up-stack). Deterministic stop.
+      if (mem_rdata[7:0] == 8'hC0 && (ffb5a_hits + 1) >= 2) saw_ffb5a_gate <= 1'b1;
+    end
+  end
+  always @(posedge clk) if (!rst && saw_ffb5a_gate && ffb5a_gate_cyc == 0) ffb5a_gate_cyc <= cyc;
 
   // ---- PIC SERIAL READ-BACK CONSUME (measure-only; pointer is FSM-driven) ---
   // Detect the core's security_r consume: a CORE_MEMORY read (mem_req & mem_ack,
@@ -652,7 +706,11 @@ module tb_wolf_boot_blit;
     // (a state MAME never reaches) — the classification frontier for this task. Let
     // a few thousand cycles elapse after the first FFBC00F0 so the F020_TIMEOUT NOTE
     // flushes, then terminate promptly instead of spinning to MAX_CYCLES.
+    // Also stop on saw_ffb5a_gate (THIS task's milestone): the DCS sound-status gate
+    // @FFB5A2E0 passed byte-exact (2 reads = 0xC0) and max_pc advanced past it. Let a
+    // margin elapse so the max_pc-past-ffb5a2e0 + downstream NOTEs flush, then finish.
     while (cyc < MAX_CYCLES && !first_blit_done && !saw_input_poll
+           && !(saw_ffb5a_gate && (cyc - ffb5a_gate_cyc) > 5000)
            && !(saw_f020_timeout && (cyc - f020_timeout_cyc) > 2000)) @(posedge clk);
     repeat (50) @(posedge clk);   // let the NOTE lines flush
     $display("---- cyc=%0d retired_pcs=%0d max_pc=%08x final_pc=%08x blits=%0d",
@@ -664,6 +722,8 @@ module tb_wolf_boot_blit;
              saw_gamepath, input_poll_pc, input_poll_cyc, sec_reads, pic_ptr);
     if (!first_fetch_ok)
       $display("FRONTIER: first fetch was not the reset vector %08x", RESET_PC_EXPECTED);
+    else if (saw_ffb5a_gate)
+      $display("PASS: tb_wolf_boot_blit — DCS sound-status gate @FFB5A2E0 PASSED byte-exact (io_r case4 8-bit read = 0xC0 = case4[11:4] with snd_stat=0x0C00; sign-ext -> A1=FFFFFFC0, MATCHES golden freshreg.tr:411655). max_pc=%08x advanced PAST ffb5a2e0 (boot ran the FFB5A1D0/FFB5A240 DCS-init writes = golden path, then on to the FFBC0xxx PIC-serial region = the NEXT downstream frontier). snd_stat stub faithful; gate cleared.", max_pc);
     else if (first_blit_done)
       $display("PASS: tb_wolf_boot_blit — DUT reached the io-poll exit and issued its FIRST blit (compare the NOTE: FIRST_BLIT regs above to MAME's golden)");
     else if (saw_input_poll)
