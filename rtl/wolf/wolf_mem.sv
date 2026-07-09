@@ -196,6 +196,20 @@ module wolf_mem
   , input  logic [17:0] scan_addr   // VRAM entry to read
   , output logic [15:0] scan_data   // scanout read data (valid at scan_ack)
   , output logic        scan_ack
+`ifdef USE_DDR3_VRAM
+  // VRAM off the shared SDRAM -> HPS DDR3 Avalon master (stv_vram_ddr_top). This is the
+  // scanout-starvation fix: scanout + CPU-VRAM + fb no longer contend for SDRAM.
+  , input  logic        sdram_por   // P0022 power-on reset for the persistent DDR3 agent
+  , output logic [28:0] ddram_addr
+  , output logic [7:0]  ddram_burstcnt
+  , output logic        ddram_rd
+  , output logic        ddram_we
+  , output logic [63:0] ddram_din
+  , output logic [7:0]  ddram_be
+  , input  logic        ddram_busy
+  , input  logic [63:0] ddram_dout
+  , input  logic        ddram_dout_ready
+`else
   , output logic [24:0] vsd_addr    // VRAM SDRAM word address (channel out)
   , output logic [15:0] vsd_din
   , output logic [1:0]  vsd_be
@@ -203,6 +217,7 @@ module wolf_mem
   , output logic        vsd_wr
   , input  logic [15:0] vsd_dout
   , input  logic        vsd_ack
+`endif
 `endif
 `ifdef USE_SDRAM_RAM
   // Main RAM (0x40000 words = 4 Mbit) lives in SDRAM too — it won't fit BRAM alongside the
@@ -770,6 +785,24 @@ module wolf_mem
   // M_ACK FSM: pulse vsd_req, M_VSD waits for vsd_done. VRAM_BASE = VRAM's word offset in
   // SDRAM (0 here — a dedicated sim model; the unified controller sets the real base).
   logic        vsd_req; logic vsd_done; logic [31:0] vsd_rdata;
+`ifdef USE_DDR3_VRAM
+  // VRAM in HPS DDR3: same accessor interface (req/done/fb/erase/scan), but the memory
+  // channel is the DDRAM_* Avalon master (row-burst scanout + single-beat CPU/fb/autoerase,
+  // 4:1 packed). Reset = sdram_por (P0022). This LIFTS the scanout+CPU-VRAM traffic OFF the
+  // shared SDRAM, so scanout no longer starves the CPU (the cab boot-hang root cause). Proven
+  // bit-exact vs the SDRAM path (tb_vram_ddr_xdiff). Ported from STV yunit_mem:653-667.
+  stv_vram_ddr_top #(.VRAMW(VRAM_WORDS), .VRAM_DDR_BASE(29'h6400000)) u_vram_sdram (
+    .clk(clk), .rst(rst), .sdram_por(sdram_por),
+    .req(vsd_req), .we(we_q), .widx(widx), .boff(boff), .sz(sz_q), .wd(wd_q),
+    .videobank(videobank), .dma_palette(dma_palette), .rdata(vsd_rdata), .done(vsd_done),
+    .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(fb_ack),
+    .erase_start(erase_start), .erase_row0(erase_row0), .erase_lines(erase_lines),
+    .erase_busy(erase_busy),
+    .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
+    .ddram_addr(ddram_addr), .ddram_burstcnt(ddram_burstcnt), .ddram_rd(ddram_rd), .ddram_we(ddram_we),
+    .ddram_din(ddram_din), .ddram_be(ddram_be),
+    .ddram_busy(ddram_busy), .ddram_dout(ddram_dout), .ddram_dout_ready(ddram_dout_ready));
+`else
   vram_sdram_top #(.VRAMW(VRAM_WORDS), .SD_AW(25), .VRAM_BASE(25'd0)) u_vram_sdram (
     .clk(clk), .rst(rst),
     .req(vsd_req), .we(we_q), .widx(widx), .boff(boff), .sz(sz_q), .wd(wd_q),
@@ -780,6 +813,7 @@ module wolf_mem
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
     .sd_addr(vsd_addr), .sd_din(vsd_din), .sd_be(vsd_be), .sd_rd(vsd_rd), .sd_wr(vsd_wr),
     .sd_dout(vsd_dout), .sd_ack(vsd_ack));
+`endif
 `endif
 
 `ifdef USE_SDRAM_RAM

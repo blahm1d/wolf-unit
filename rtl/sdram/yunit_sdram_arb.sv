@@ -92,10 +92,22 @@ module yunit_sdram_arb #(
     if (gnt_held)     gnt = gnt_r;
     else if (bubble)  gnt = G_NONE;
     else if (iol_req) gnt = G_IOL;
+`ifdef DIAG_CPU_FIRST
+    // DIAG boot layer-scope proof: the display is the hex overlay, so the game
+    // scanout is not needed. Give the CPU (cgfx code/ROM + rsd RAM) priority OVER
+    // the scanout so it is not starved during active lines (the shared-SDRAM
+    // scanout-starvation that hangs the boot into FFBAxxxx). If this boots the CPU
+    // to the io-poll, starvation is confirmed -> the durable fix is VRAM->DDR3.
+    else if (cgfx_rd) gnt = G_CGFX;
+    else if (rsd_req) gnt = G_RSD;
+    else if (vsd_req) gnt = G_VSD;
+    else if (src_rd)  gnt = G_SRC;
+`else
     else if (vsd_req) gnt = G_VSD;
     else if (cgfx_rd) gnt = G_CGFX;
     else if (rsd_req) gnt = G_RSD;
     else if (src_rd)  gnt = G_SRC;
+`endif
     else              gnt = G_NONE;
   end
   always_ff @(posedge clk) begin

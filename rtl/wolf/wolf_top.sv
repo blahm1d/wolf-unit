@@ -204,8 +204,12 @@ module wolf_top
   // main-RAM SDRAM channel (USE_SDRAM_RAM: the 4 Mbit RAM lives in SDRAM @RAMW_BASE, not BRAM)
   logic [24:0] rsd_addr; logic [15:0] rsd_din, rsd_dout; logic [1:0] rsd_be;
   logic        rsd_rd, rsd_wr, rsd_ack;
+`ifndef USE_DDR3_VRAM
+  // No DDR3 VRAM -> the DDRAM_* Avalon master is unused; tie it off. Under USE_DDR3_VRAM
+  // the memsys's DDR VRAM agent drives these (see the u_sys instantiation below).
   assign DDRAM_ADDR=29'd0; assign DDRAM_BURSTCNT=8'd0; assign DDRAM_RD=1'b0;
   assign DDRAM_DIN=64'd0;  assign DDRAM_BE=8'd0;       assign DDRAM_WE=1'b0;
+`endif
   logic        erase_busy, blit_busy;
   // palette write-tap (wolf: 15-bit palette index, 32768-color)
   logic        palv_we_a, palv_we_b; logic [14:0] palv_aa, palv_ba; logic [15:0] palv_awd, palv_bwd;
@@ -242,8 +246,15 @@ module wolf_top
     .cpu_gfx_rd(cgfx_rd), .cpu_gfx_raddr(cgfx_addr), .cpu_gfx_rdata(cgfx_data), .cpu_gfx_rack(cgfx_ack),
     // VRAM SDRAM channel + video scanout (memsys's fb_ack is internal — not a port)
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
+`ifdef USE_DDR3_VRAM
+    .sdram_por(sdram_por),
+    .ddram_addr(DDRAM_ADDR), .ddram_burstcnt(DDRAM_BURSTCNT), .ddram_rd(DDRAM_RD), .ddram_we(DDRAM_WE),
+    .ddram_din(DDRAM_DIN), .ddram_be(DDRAM_BE),
+    .ddram_busy(DDRAM_BUSY), .ddram_dout(DDRAM_DOUT), .ddram_dout_ready(DDRAM_DOUT_READY),
+`else
     .vsd_addr(vsd_addr), .vsd_din(vsd_din), .vsd_be(vsd_be), .vsd_rd(vsd_rd), .vsd_wr(vsd_wr),
     .vsd_dout(vsd_dout), .vsd_ack(vsd_ack),
+`endif
     // main-RAM SDRAM channel (USE_SDRAM_RAM)
     .rsd_addr(rsd_addr), .rsd_din(rsd_din), .rsd_be(rsd_be), .rsd_rd(rsd_rd), .rsd_wr(rsd_wr),
     .rsd_dout(rsd_dout), .rsd_ack(rsd_ack),

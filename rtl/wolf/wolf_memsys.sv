@@ -151,6 +151,18 @@ module wolf_memsys
   , input  logic [17:0] scan_addr
   , output logic [15:0] scan_data
   , output logic        scan_ack
+`ifdef USE_DDR3_VRAM
+  , input  logic        sdram_por   // P0022 POR for the DDR3 VRAM agent (scanout off SDRAM)
+  , output logic [28:0] ddram_addr
+  , output logic [7:0]  ddram_burstcnt
+  , output logic        ddram_rd
+  , output logic        ddram_we
+  , output logic [63:0] ddram_din
+  , output logic [7:0]  ddram_be
+  , input  logic        ddram_busy
+  , input  logic [63:0] ddram_dout
+  , input  logic        ddram_dout_ready
+`else
   , output logic [24:0] vsd_addr
   , output logic [15:0] vsd_din
   , output logic [1:0]  vsd_be
@@ -158,6 +170,7 @@ module wolf_memsys
   , output logic        vsd_wr
   , input  logic [15:0] vsd_dout
   , input  logic        vsd_ack
+`endif
 `endif
 `ifdef USE_SDRAM_RAM
   // main-RAM SDRAM channel (from wolf_mem/ram_sdram) -> the top controller's arbiter
@@ -247,8 +260,15 @@ module wolf_memsys
 `ifdef USE_SDRAM_VRAM
     , .fb_ack(mem_fb_ack)
     , .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack)
+`ifdef USE_DDR3_VRAM
+    , .sdram_por(sdram_por)
+    , .ddram_addr(ddram_addr), .ddram_burstcnt(ddram_burstcnt), .ddram_rd(ddram_rd), .ddram_we(ddram_we)
+    , .ddram_din(ddram_din), .ddram_be(ddram_be)
+    , .ddram_busy(ddram_busy), .ddram_dout(ddram_dout), .ddram_dout_ready(ddram_dout_ready)
+`else
     , .vsd_addr(vsd_addr), .vsd_din(vsd_din), .vsd_be(vsd_be), .vsd_rd(vsd_rd), .vsd_wr(vsd_wr)
     , .vsd_dout(vsd_dout), .vsd_ack(vsd_ack)
+`endif
 `endif
 `ifdef USE_SDRAM_RAM
     , .rsd_addr(rsd_addr), .rsd_din(rsd_din), .rsd_be(rsd_be), .rsd_rd(rsd_rd), .rsd_wr(rsd_wr)

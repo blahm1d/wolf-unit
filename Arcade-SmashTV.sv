@@ -353,7 +353,12 @@ wire [31:0] dl_diag = {dl_rst_during, 11'b0, dl_ytwr_cnt[19:0]};
 wire [15:0] in0 = 16'hFFFF;
 wire [15:0] in1 = 16'hFFFF;
 wire [15:0] in2 = 16'hFFFF;
-wire [15:0] dsw = {sw[1], sw[0]};    // DIP switches from the MRA (ioctl_index 254)
+// DSW is ACTIVE-LOW (idle=all-ones). The MRA has no <dip> defaults, so sw[]=0 ->
+// {sw[1],sw[0]}=0x0000 = "all DIPs ON" = the service/self-test path: the CPU snapshots
+// the inputs and spins in the FFBAxxxx diag wait-loop (cab-measured: frozen @FFBA0F90).
+// Held INACTIVE (0xFFFF) here matches the sim TB (inputs=all-ones -> reaches io-poll) and
+// the intent above. Real DIP mapping (with correct polarity) is deferred with the input map.
+wire [15:0] dsw = 16'hFFFF;
 
 wire [63:0] inputs = {dsw, in2, in1, in0};
 

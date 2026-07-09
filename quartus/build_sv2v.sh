@@ -27,6 +27,7 @@ while IFS= read -r f; do SV+=("$f"); done \
   < <(find "$ROOT/rtl/tms34010/rtl" -name '*.sv' ! -name 'tms34010_pkg.sv' | sort)
 SV+=( "$ROOT/rtl/wolf/wolf_mem.sv" "$ROOT/rtl/wolf/wolf_dma.sv" "$ROOT/rtl/wolf/wolf_pic.sv" \
       "$ROOT/rtl/yunit/vram_sdram.sv" "$ROOT/rtl/yunit/vram_sdram_top.sv" "$ROOT/rtl/wolf/ram_sdram.sv" \
+      "$ROOT/rtl/sdram/stv_vram_ddr_agent.sv" "$ROOT/rtl/sdram/stv_vram_ddr_top.sv" \
       "$ROOT/rtl/wolf/wolf_memsys.sv" \
       "$ROOT/rtl/wolf/wolf_video.sv" "$ROOT/rtl/yunit/yunit_scanline.sv" \
       "$ROOT/rtl/wolf/wolf_video_top.sv" "$ROOT/rtl/wolf/wolf_palram.sv" \
@@ -37,6 +38,6 @@ SV+=( "$ROOT/rtl/wolf/wolf_mem.sv" "$ROOT/rtl/wolf/wolf_dma.sv" "$ROOT/rtl/wolf/
 # wolf_top from this blob + smashtv_diag2_overlay + sys/ modules by name; in files.qip.
 
 echo "sv2v: ${#SV[@]} SV files -> $OUT"
-"$SV2V" -DSYNTHESIS "${SV[@]}" > "$OUT"
+"$SV2V" -DSYNTHESIS ${SV2V_EXTRA:-} "${SV[@]}" > "$OUT"
 echo "  $(wc -l < "$OUT") lines; size-casts remaining: $(grep -cE "[0-9A-Za-z_]+'\(" "$OUT")"
 echo "Quartus reads build_syn/smashtv_core.v (Verilog) + the VHDL sound board + jt51/mc6809/pia (Verilog/VHDL)."
