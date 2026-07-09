@@ -26,6 +26,21 @@ REDIRECT to the near-blit **GATE** (isolates the 105M→167M blit-issuance stret
 
 Everything up to the input-poll idle is byte-exact MAME-verified; this gate is the last sim proof before HW.
 
+**★ UPDATE (gate ran, NOT green — director's refined call, 2026-07-08):** The near-blit DUMP works
+(`75cf991`: MAME pre-blit state @cyc 166.3M — VRAM/RAM/CMOS/PAL + CPU A0-A14/PC=FF807260/ST). But the
+seed CONSUME did NOT fire the blit (ran 130M cyc, blits=0). ROOT CAUSE: the dump captured only the
+34010 **A-file** (A0-A14); the **B-file (B0-B14)** — the graphics-context regs the blit/PIXBLT uses —
+was NOT dumped, so the DUT can't issue the factory blit. **ONE bounded refined attempt:** re-dump
+INCLUDING B0-B14 (+ the real SP), re-seed (force A+B files + PC=FF807260 + ST at reset-release, and
+OVERRIDE the reset vector so the DUT STARTS at the near-blit state instead of re-booting from reset),
+run the ~1-2M-cycle tail, check blits>0 with gospel CMD=C002 W=10 H=12 OFFLO=AFE6. **EITHER OUTCOME →
+PIVOT TO HW:** if blits>0 → gate GREEN, boot DONE → pivot; if the seed STILL can't reproduce (would need
+device-internal state beyond the CPU — wolf_dma/video regfiles, PIC/DCS — impractical to capture), then
+the byte-exact boot-PATH match (proven through the game path to FFB9E110, freshreg.tr) + the proven blit
+MACHINERY (wolf_dma 160/160 incl real blits) is SUFFICIENT proof — mark the boot campaign DONE and pivot
+to the Partition-C HW realization. **Do NOT chase the seed past this one attempt; do NOT grind 167M.**
+The core is validated; the next real first-frame is on the DE10 anyway.
+
 ---
 
 **Ultimate Mortal Kombat 3 (Midway Wolf unit, 1995) open MiSTer core.** Forked from
