@@ -19,6 +19,10 @@ module yunit_mem_cdc #(
 )(
   // ---- CPU domain (clk_cpu) ----
   input  logic          clk_cpu,
+  input  logic          ce_cpu,   // P0019: CPU clock-enable. yunit_top now drives clk_cpu=clk_sys
+                                   // and pulses ce_cpu 1-in-4, so this side steps in lockstep with
+                                   // the CE-gated core — behaviorally identical to the old real /4
+                                   // clk_cpu, but SINGLE-CLOCK so STA times it and no CDC metastability.
   input  logic          rst_cpu,
   input  logic          c_req,
   input  logic          c_we,
@@ -53,7 +57,7 @@ module yunit_mem_cdc #(
   typedef enum logic [1:0] { C_IDLE, C_WAIT, C_COOL } cstate_t;
   cstate_t cst;
   logic [2:0] ackt_sync;               // ack_tgl into clk_cpu (2-FF + prev)
-  always_ff @(posedge clk_cpu) begin
+  always_ff @(posedge clk_cpu) if (ce_cpu !== 1'b0) begin
     if (rst_cpu) begin
       cst <= C_IDLE; req_tgl <= 1'b0; c_ack <= 1'b0; ackt_sync <= 3'b0;
     end else begin

@@ -3,7 +3,8 @@
 #   ./build_hw.sh [VERILOG_MACRO] [OUTNAME]
 # e.g.  ./build_hw.sh DIAG_SDRAM=1 Arcade-SmashTV_diag     (SDRAM loopback diagnostic)
 #       ./build_hw.sh "" Arcade-SmashTV_stocksdram          (normal core)
-set -e
+set -eo pipefail   # pipefail: a failed quartus_* stage now stops the build (the tee|grep|tail
+                   # pipe used to mask the map exit code -> a failed map wrongly ran fit/asm).
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 QBIN=/c/intelFPGA_lite/17.0/quartus/bin64
 REV=Arcade-SmashTV

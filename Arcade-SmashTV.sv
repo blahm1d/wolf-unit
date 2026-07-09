@@ -1,14 +1,18 @@
 //============================================================================
-//  Arcade: Smash T.V. (Williams Y-unit) for MiSTer — emu wrapper
+//  Arcade: Ultimate Mortal Kombat 3 (Midway Wolf-unit) for MiSTer — emu wrapper
 //
-//  Open, anti-paywall TMS34010 Y-unit core. This emu wraps rtl/yunit/yunit_top.sv
-//  (the whole synthesizable core: TMS34010 + memory map + DMA blitter + video +
-//  palette + CVSD sound + SDRAM controller) in the standard Template_MiSTer chassis.
-//  yunit_top OWNS the SDRAM controller, so this wrapper just passes the SDRAM pins
-//  through (assign SDRAM_CLK = clk_sdram) and feeds it clocks, inputs, ioctl ROM
-//  data, and takes RGB + audio back out.
+//  Open, anti-paywall TMS34010 Wolf-unit core. This emu wraps rtl/wolf/wolf_top.sv
+//  (the whole synthesizable core: TMS34010 + wolf memory map + wolf_dma blitter +
+//  video + 15-bit palette + internal PIC + SDRAM controller) in the standard
+//  Template_MiSTer chassis. wolf_top OWNS the SDRAM controller, so this wrapper just
+//  passes the SDRAM pins through and feeds it clocks, inputs, ioctl ROM data, RGB out.
 //
-//  GPL (jt51 + darfpga CVSD + 6809 are GPL). No ROM data distributed. See VENDOR.md.
+//  FIRST FLASH SCOPE: program ROM only (u54/u63). gfx + DCS (ADSP-2105) sound are
+//  DEFERRED — the goal is a DIAG_BOOT plumbing validation (reset-vector + PC advance),
+//  mirroring the Smash T.V. bring-up. Silicon fixes P0019 + P0022 are baked into
+//  wolf_top from day one.
+//
+//  GPL. No ROM data distributed. See VENDOR.md.
 //============================================================================
 module emu
 (
@@ -120,7 +124,12 @@ assign HDMI_BOB_DEINT = 0;
 assign FB_FORCE_BLANK = 0;
 assign {FB_EN, FB_FORMAT, FB_WIDTH, FB_HEIGHT, FB_BASE, FB_STRIDE} = 0;
 assign {FB_PAL_CLK, FB_PAL_ADDR, FB_PAL_DOUT, FB_PAL_WR} = 0;
-assign {DDRAM_CLK, DDRAM_BURSTCNT, DDRAM_ADDR, DDRAM_RD, DDRAM_DIN, DDRAM_BE, DDRAM_WE} = 0;
+// HPS DDR3 (f2h_sdram1) hosts VRAM under USE_DDR3_VRAM (frees the SDRAM port so scanout no longer
+// starves the CPU). DDRAM_CLK is driven from clk_sys — the whole ram1 f2sdram bridge + safe-
+// terminator run off this core-supplied clock (sys_top.v:603,1811 + sysmem.sv:203,325,311,421-423),
+// so the agent on clk_sys sees NO clock-domain crossing. The 6 master outputs are driven by
+// yunit_top (tied to 0 there when USE_DDR3_VRAM is off).
+assign DDRAM_CLK = clk_sys;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 assign {UART_RTS, UART_TXD, UART_DTR} = 0;
 assign USER_OUT = '1;
@@ -147,15 +156,15 @@ assign SDRAM_CLK = clk_sdram;
 
 `include "build_id.v"
 localparam CONF_STR = {
-	"A.SMASHTV;;",
+	"A.UMK3;;",
 	"O1,Aspect Ratio,4:3,16:9;",
 	"O46,Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
 	"-;",
 	"DIP;",
 	"-;",
 	"R0,Reset;",
-	"J1,Fire Up,Fire Down,Fire Left,Fire Right,Start,Coin,Pause;",
-	"jn,A,B,X,Y,Start,Select,R;",
+	"J1,High Punch,Low Punch,Block,High Kick,Low Kick,Run,Start,Coin;",
+	"jn,X,Y,A,B,R,L,Start,Select;",
 	"V,v",`BUILD_DATE
 };
 
@@ -230,6 +239,9 @@ wire       hsync, vsync, hblank, vblank, de;
 
 // boot-instrument taps + overlay video (driven later by the core + smashtv_diag2_overlay)
 wire [31:0] dbg_pc; wire dbg_illegal, dbg_core_rst, dbg_sdram_ready, dbg_unp_done, dbg_cpu_req, dbg_mem_ack;
+wire dbg_int1, dbg_vblank_irq, dbg_cpu_ce;
+wire dbg_derailed; wire [31:0] dbg_culprit_pc, dbg_derail_pc; wire [15:0] dbg_culprit_instr;
+wire [31:0] dbg_iol_drop, dbg_iol_wrs;   // P0020 download audit (dropped / accepted FIFO pushes)
 wire [7:0] ov_r, ov_g, ov_b; wire ov_hs, ov_vs, ov_hb, ov_vb, ov_de;
 
 // arcade_video source: the boot overlay under +define+DIAG_BOOT, else the real core.
@@ -267,59 +279,39 @@ arcade_video #(.WIDTH(512), .DW(24)) arcade_video
 );
 
 ////////////////////////////////////////////////////////////////////////////////
-// ROM DOWNLOAD — one linear byte stream (hps_io) demultiplexed into 3 regions.
-//   The MRA concatenates, in order:
-//     [0x000000, 0x120000)  raw 6bpp gfx planes  -> SDRAM scratch @ SCRATCH_WBASE;
-//                            yunit_gfx_unpack expands them to flat gfx @ word 0.
-//     [0x120000, 0x160000)  program ROM (256KB)  -> SDRAM @ ROMW_BASE (0xC0000w)
-//     [0x160000, 0x190000)  CVSD sound ROMs      -> the 3 board BRAMs (byte, chip-sel)
-//   Planes/ROM pack 2 bytes -> one 16-bit SDRAM word (emit on the odd byte); sound
-//   writes each byte to the board's dual-clock ROM BRAMs (addr[17:16]=chip 0/1/2).
+// ROM DOWNLOAD — UMK3 PROGRAM ROM ONLY (gfx + DCS sound DEFERRED for the first flash).
+//   The MRA presents the 34010 maincpu region as its two raw 0x80000-byte EPROMs:
+//     [0x000000, 0x080000)  u54  -> program-ROM LOW  byte lane (34010 D0-7, EVEN)
+//     [0x080000, 0x100000)  u63  -> program-ROM HIGH byte lane (34010 D8-15, ODD)
+//   Each 34010 word j = {u63[j], u54[j]} -> SDRAM word ROMW_BASE + j. The emu writes
+//   u54 to the LOW lane (be=01) and u63 to the HIGH lane (be=10) of word j — a
+//   deterministic on-chip interleave reproducing sim/make_maindata_hex.py EXACTLY
+//   (mame-gospel midwunit.cpp:877-879, ROM_LOAD16_BYTE even/odd). No MRA interleave map.
 ////////////////////////////////////////////////////////////////////////////////
-localparam [24:0] DL_ROM_BASE   = 25'h120000;  // program ROM: u105 (low) block
-localparam [24:0] DL_ROMHI_BASE = 25'h140000;  // program ROM: u89  (high) block
-localparam [24:0] DL_SND_BASE   = 25'h160000;  // sound  ROM start  (download byte)
-localparam [24:0] DL_END        = 25'h190000;  // total download size
-localparam [24:0] SCRATCH_WBASE = 25'h120000;  // SDRAM word base for the raw planes
-localparam [24:0] ROMW_BASE_DL  = 25'h0C0000;  // SDRAM word base for program ROM
+localparam [24:0] DL_ROMHI_BASE = 25'h080000;  // u63 (high lane) block start (download byte)
+localparam [24:0] DL_END        = 25'h100000;  // total download size (2 x 0x80000)
+localparam [24:0] ROMW_BASE_DL  = 25'h0C0000;  // SDRAM word base for the program ROM
 
 wire rom_download = ioctl_download & (ioctl_index == 0);
-wire dl_is_plane  = (ioctl_addr <  DL_ROM_BASE);
-wire dl_is_romlo  = (ioctl_addr >= DL_ROM_BASE)   && (ioctl_addr < DL_ROMHI_BASE); // u105 -> low
-wire dl_is_romhi  = (ioctl_addr >= DL_ROMHI_BASE) && (ioctl_addr < DL_SND_BASE);   // u89  -> high
-wire dl_is_snd    = (ioctl_addr >= DL_SND_BASE)   && (ioctl_addr < DL_END);
+wire dl_is_romlo  = (ioctl_addr <  DL_ROMHI_BASE);                            // u54 -> low
+wire dl_is_romhi  = (ioctl_addr >= DL_ROMHI_BASE) && (ioctl_addr < DL_END);   // u63 -> high
 
-wire [24:0] dl_plane_word = SCRATCH_WBASE + {1'b0, ioctl_addr[24:1]};   // scratch + byte>>1
-wire [24:0] dl_romlo_word = ROMW_BASE_DL  + (ioctl_addr - DL_ROM_BASE);   // 34010 word = ROMW + j
-wire [24:0] dl_romhi_word = ROMW_BASE_DL  + (ioctl_addr - DL_ROMHI_BASE);
-wire [24:0] dl_snd_local  = ioctl_addr - DL_SND_BASE;
+wire [24:0] dl_romlo_word = ROMW_BASE_DL + ioctl_addr;                        // 34010 word j = byte j
+wire [24:0] dl_romhi_word = ROMW_BASE_DL + (ioctl_addr - DL_ROMHI_BASE);
 
-// ---- planes (packed 2 bytes/word, be=11) + program ROM (byte-interleaved via be) ---
-// The 34010 word @ROMW+j is {u89[j] high, u105[j] low} (verified against the golden
-// maindata.hex), so u105 writes the LOW lane (be=01) and u89 the HIGH lane (be=10) of
-// the same word — a deterministic on-chip interleave (no MRA interleave map needed).
 reg        yt_ioctl_wr;
 reg [24:0] yt_ioctl_addr;
 reg [15:0] yt_ioctl_dout;
 reg  [1:0] yt_ioctl_be;
-reg  [7:0] dl_lo;
 always @(posedge clk_sys) begin
 	yt_ioctl_wr <= 1'b0;
 	if (rom_download & ioctl_wr) begin
-		if (dl_is_plane) begin
-			if (~ioctl_addr[0]) dl_lo <= ioctl_dout;                   // even byte -> low
-			else begin                                                 // odd byte -> emit word
-				yt_ioctl_addr <= dl_plane_word;
-				yt_ioctl_dout <= {ioctl_dout, dl_lo};
-				yt_ioctl_be   <= 2'b11;
-				yt_ioctl_wr   <= 1'b1;
-			end
-		end else if (dl_is_romlo) begin                               // u105 -> low byte
+		if (dl_is_romlo) begin                                       // u54 -> LOW byte (D0-7)
 			yt_ioctl_addr <= dl_romlo_word;
 			yt_ioctl_dout <= {8'h00, ioctl_dout};
 			yt_ioctl_be   <= 2'b01;
 			yt_ioctl_wr   <= 1'b1;
-		end else if (dl_is_romhi) begin                               // u89 -> high byte
+		end else if (dl_is_romhi) begin                             // u63 -> HIGH byte (D8-15)
 			yt_ioctl_addr <= dl_romhi_word;
 			yt_ioctl_dout <= {ioctl_dout, 8'h00};
 			yt_ioctl_be   <= 2'b10;
@@ -328,38 +320,38 @@ always @(posedge clk_sys) begin
 	end
 end
 
-// ---- CVSD sound ROMs: one byte per write to the board BRAMs (dual-clock, no ack) ---
-reg        yt_snd_wr;
-reg [17:0] yt_snd_addr;
-reg  [7:0] yt_snd_data;
+// ---- P0021 download-path disambiguation (emu-side, reset on ~locked so it SURVIVES the core
+//      reset — unlike yunit_top's FIFO counters). ytwr_cnt = # writes the remap FSM emitted
+//      (NOT gated by reset). rst_during_dl = did the core reset overlap the download.
+//   overlay row3 = {rst_during_dl, 11'b0, ytwr_cnt[19:0]}:
+//     8xxxxxxx = reset was HIGH during download -> (b) FIFO frozen (row2 accepted=0 confirms)
+//     000xxxxx, xxxxx>0 = FSM DID emit -> if row2 accepted still 0 & no rst-bit, it's a yt_ioctl_wr
+//                         WIRING break between emu and yunit_top
+//     00000000 = FSM never emitted -> (a) rom_download & ioctl_wr never true (index/connection)
+reg [31:0] dl_ytwr_cnt;
+reg        dl_rst_during;
 always @(posedge clk_sys) begin
-	yt_snd_wr <= 1'b0;
-	if (rom_download & ioctl_wr & dl_is_snd) begin
-		yt_snd_addr <= dl_snd_local[17:0];
-		yt_snd_data <= ioctl_dout;
-		yt_snd_wr   <= 1'b1;
+	if (~locked) begin dl_ytwr_cnt <= 32'd0; dl_rst_during <= 1'b0; end
+	else begin
+		if (yt_ioctl_wr)          dl_ytwr_cnt   <= dl_ytwr_cnt + 1'b1;
+		if (rom_download & reset) dl_rst_during <= 1'b1;
 	end
 end
+wire [31:0] dl_diag = {dl_rst_during, 11'b0, dl_ytwr_cnt[19:0]};
+
+// ---- DCS (ADSP-2105) sound: DEFERRED for the first flash — no sound ROMs in the MRA.
+//      wolf_top's snd_dl_* download port is tied off at the instance below.
 
 ////////////////////////////////////////////////////////////////////////////////
-// CONTROLS -> Y-unit input word {DSW, IN2, IN1, IN0} (active-low), per MAME
-// midyunit.cpp INPUT_PORTS_START(smashtv). Twin-stick: MiSTer joystick dirs
-// [0]=R [1]=L [2]=D [3]=U (move stick); CONF_STR J1 buttons [4..7] = the fire
-// stick U/D/L/R; [8]=Start, [9]=Coin.
+// CONTROLS -> Wolf-unit input word {DSW, IN2, IN1, IN0} (active-low). UMK3 uses a
+// 6-button fighting layout (mame-gospel midwunit.cpp INPUT_PORTS_START(umk3)). For
+// the first DIAG flash the exact bit map is DEFERRED — inputs are held INACTIVE (all
+// released), the normal power-on state the boot POST expects (nothing held = no
+// service/test path). Wire the real P1/P2 HP/LP/BL/HK/LK/Run + start/coin map once
+// the boot is confirmed on the cab (measure-then-map).
 ////////////////////////////////////////////////////////////////////////////////
-wire p1_up=joystick_0[3], p1_dn=joystick_0[2], p1_lf=joystick_0[1], p1_rt=joystick_0[0];
-wire p1_fu=joystick_0[4], p1_fd=joystick_0[5], p1_fl=joystick_0[6], p1_fr=joystick_0[7];
-wire p2_up=joystick_1[3], p2_dn=joystick_1[2], p2_lf=joystick_1[1], p2_rt=joystick_1[0];
-wire p2_fu=joystick_1[4], p2_fd=joystick_1[5], p2_fl=joystick_1[6], p2_fr=joystick_1[7];
-wire start1=joystick_0[8], start2=joystick_1[8], coin1=joystick_0[9], coin2=joystick_1[9];
-
-// IN0: b0-3 P1 move U/D/L/R, b4-7 P1 fire U/D/L/R, b8-15 = P2 move/fire (active-low)
-wire [15:0] in0 = ~{ p2_fr,p2_fl,p2_fd,p2_fu, p2_rt,p2_lf,p2_dn,p2_up,
-                     p1_fr,p1_fl,p1_fd,p1_fu, p1_rt,p1_lf,p1_dn,p1_up };
-// IN1: b0 Coin1, b1 Coin2, b2 Start1, b3 Tilt, b4 Service, b5 Start2, b6 Service1,
-//      b7 Bill, b9 Coin3 (all active-low; unused = released)
-wire [15:0] in1 = ~{ 6'b0, 1'b0/*coin3*/, 1'b0, 1'b0/*bill*/, 1'b0/*svc1*/, start2,
-                     1'b0/*svc*/, 1'b0/*tilt*/, start1, coin2, coin1 };
+wire [15:0] in0 = 16'hFFFF;
+wire [15:0] in1 = 16'hFFFF;
 wire [15:0] in2 = 16'hFFFF;
 wire [15:0] dsw = {sw[1], sw[0]};    // DIP switches from the MRA (ioctl_index 254)
 
@@ -371,6 +363,13 @@ wire [63:0] inputs = {dsw, in2, in1, in0};
 wire reset = RESET | status[0] | buttons[1] | ~locked;
 reg  rst_pon = 1'b1;
 always @(posedge clk_sys) rst_pon <= RESET | ~locked;   // power-on only (sound board full reset)
+// P0022: TRUE power-on for the PERSISTENT SDRAM/download subsystem. ~locked (PLL) synchronized
+// into clk_sys (2-FF, clean removal). It is LOW during ANY ROM download (which always follows
+// PLL lock), so the capture path keeps running even if the framework holds RESET high across
+// the download — the black-screen root cause was that RESET froze the whole SDRAM path. This
+// does NOT include RESET (rst_pon does), which is the whole point: rst_pon would freeze too.
+reg  sdram_por_m = 1'b1, sdram_por = 1'b1;
+always @(posedge clk_sys) begin sdram_por_m <= ~locked; sdram_por <= sdram_por_m; end
 
 reg [7:0] sw[2];
 always @(posedge clk_sys)
@@ -379,12 +378,7 @@ always @(posedge clk_sys)
 // Core-top selection: the real Y-unit core, or (with +define+DIAG_SDRAM) the self-contained
 // SDRAM loopback diagnostic (rtl/diag/smashtv_diag_top.sv) — same ports, so no rewiring. The
 // diagnostic discards the CPU and paints the SDRAM read/write self-test result to the screen.
-`ifdef DIAG_SDRAM
- `define CORE_TOP smashtv_diag_top
-`else
- `define CORE_TOP yunit_top
-`endif
-`CORE_TOP #(.ROM_HEX("")) yunit_top
+wolf_top #(.ROM_HEX("")) wolf_top
 (
 	.clk(clk_sys),
 	.clk_cpu(clk_cpu),
@@ -392,6 +386,7 @@ always @(posedge clk_sys)
 	.clk_snd(clk_snd),
 	.rst(reset),
 	.rst_pon(rst_pon),
+	.sdram_por(sdram_por),
 
 	.inputs(inputs),
 
@@ -402,9 +397,9 @@ always @(posedge clk_sys)
 	.ioctl_be(yt_ioctl_be),
 	.ioctl_wait(yt_ioctl_wait),
 
-	.snd_dl_wr(yt_snd_wr),
-	.snd_dl_addr(yt_snd_addr),
-	.snd_dl_data(yt_snd_data),
+	.snd_dl_wr(1'b0),
+	.snd_dl_addr(18'd0),
+	.snd_dl_data(8'd0),
 
 	.SDRAM_DQ(SDRAM_DQ),
 	.SDRAM_A(SDRAM_A),
@@ -417,6 +412,16 @@ always @(posedge clk_sys)
 	.SDRAM_nWE(SDRAM_nWE),
 	.SDRAM_CKE(SDRAM_CKE),
 
+	.DDRAM_ADDR(DDRAM_ADDR),
+	.DDRAM_BURSTCNT(DDRAM_BURSTCNT),
+	.DDRAM_RD(DDRAM_RD),
+	.DDRAM_DIN(DDRAM_DIN),
+	.DDRAM_BE(DDRAM_BE),
+	.DDRAM_WE(DDRAM_WE),
+	.DDRAM_BUSY(DDRAM_BUSY),
+	.DDRAM_DOUT(DDRAM_DOUT),
+	.DDRAM_DOUT_READY(DDRAM_DOUT_READY),
+
 	.vid_r(r), .vid_g(g), .vid_b(b),
 	.hsync(hsync), .vsync(vsync), .hblank(hblank), .vblank(vblank), .de(de),
 
@@ -424,7 +429,11 @@ always @(posedge clk_sys)
 
 	.pc_dbg(dbg_pc), .illegal_dbg(dbg_illegal),
 	.dbg_core_rst(dbg_core_rst), .dbg_sdram_ready(dbg_sdram_ready), .dbg_unp_done(dbg_unp_done),
-	.dbg_cpu_req(dbg_cpu_req), .dbg_mem_ack(dbg_mem_ack)
+	.dbg_cpu_req(dbg_cpu_req), .dbg_mem_ack(dbg_mem_ack),
+	.dbg_int1(dbg_int1), .dbg_vblank_irq(dbg_vblank_irq), .dbg_cpu_ce(dbg_cpu_ce),
+	.dbg_derailed(dbg_derailed), .dbg_culprit_pc(dbg_culprit_pc),
+	.dbg_culprit_instr(dbg_culprit_instr), .dbg_derail_pc(dbg_derail_pc),
+	.dbg_iol_drop(dbg_iol_drop), .dbg_iol_wrs(dbg_iol_wrs)
 );
 
 // ---- boot-instrument overlay (+define+DIAG_BOOT): paints the real core's boot state ----
@@ -433,7 +442,14 @@ smashtv_diag2_overlay u_diag2 (
 	.clk(clk_sys), .ce_pix(ce_pix), .rst(reset),
 	.core_rst(dbg_core_rst), .sdram_ready(dbg_sdram_ready), .unp_done(dbg_unp_done),
 	.ioctl_download(rom_download), .cpu_req(dbg_cpu_req), .mem_ack(dbg_mem_ack),
+	.int1(dbg_int1), .vblank_irq(dbg_vblank_irq), .cpu_ce(dbg_cpu_ce),
 	.pc(dbg_pc), .illegal(dbg_illegal),
+	.derailed(dbg_derailed), .culprit_pc(dbg_culprit_pc),
+	// P0021 download-path disambiguation on the (idle, no-derail) rows 2 & 3:
+	//   row2 = words ACCEPTED into the yunit_top FIFO / 16  (0 on HW = FIFO got nothing)
+	//   row3 = {rst_during_dl, 0, emu remap-FSM emit count} — 8xxxxxxx=(b) reset froze FIFO,
+	//          000xxxxx>0=FSM fired (wiring break if row2 still 0), 00000000=(a) FSM never fired
+	.culprit_instr(dbg_iol_wrs[19:4]), .derail_pc(dl_diag),
 	.vid_r(ov_r), .vid_g(ov_g), .vid_b(ov_b),
 	.hsync(ov_hs), .vsync(ov_vs), .hblank(ov_hb), .vblank(ov_vb), .de(ov_de));
 `else

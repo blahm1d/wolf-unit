@@ -41,6 +41,7 @@ module tms34010_regfile
   import tms34010_pkg::*;
 (
   input  logic                  clk,
+  input  logic                  ce_cpu,   // P0019: CPU clock-enable (see tms34010_core)
   input  logic                  rst,
 
   // Read port 1.
@@ -119,7 +120,7 @@ module tms34010_regfile
   // ---------------------------------------------------------------------------
   // Write
   // ---------------------------------------------------------------------------
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       // Bounded, fully unrollable resets.
       for (int unsigned i = 0; i < 15; i++) begin

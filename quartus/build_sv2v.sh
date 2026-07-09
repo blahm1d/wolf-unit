@@ -17,22 +17,24 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/build_syn/smashtv_core.v"
 mkdir -p "$ROOT/build_syn"
 
-# SV set in dependency order: packages FIRST, then core, wrapper, sound-side SV.
-SV=( "$ROOT/rtl/pkg/yunit_pkg.sv" "$ROOT/rtl/tms34010/rtl/tms34010_pkg.sv" )
+# SV set in dependency order: packages FIRST, then the (P0017+P0019) TMS34010 core, then
+# the wolf modules + wrapper. WOLF first flash: gfx + DCS DEFERRED, so NO gfx_unpack, NO
+# sound-side SV, NO yunit video/mem/palram (replaced by wolf_*). yunit_scanline is REUSED
+# verbatim (the proven double-buffer line loader). smashtv_diag2_overlay is the DIAG_BOOT
+# readout (generic taps). vram_sdram/_top are shared (wolf_memsys instantiates them).
+SV=( "$ROOT/rtl/pkg/wolf_pkg.sv" "$ROOT/rtl/pkg/yunit_pkg.sv" "$ROOT/rtl/tms34010/rtl/tms34010_pkg.sv" )
 while IFS= read -r f; do SV+=("$f"); done \
   < <(find "$ROOT/rtl/tms34010/rtl" -name '*.sv' ! -name 'tms34010_pkg.sv' | sort)
-SV+=( "$ROOT/rtl/yunit/yunit_mem.sv" "$ROOT/rtl/yunit/yunit_dma.sv" \
-      "$ROOT/rtl/yunit/vram_sdram.sv" "$ROOT/rtl/yunit/vram_sdram_top.sv" \
-      "$ROOT/rtl/yunit/yunit_memsys.sv" \
-      "$ROOT/rtl/yunit/yunit_video.sv" "$ROOT/rtl/yunit/yunit_scanline.sv" \
-      "$ROOT/rtl/yunit/yunit_video_top.sv" "$ROOT/rtl/yunit/yunit_palram.sv" \
+SV+=( "$ROOT/rtl/wolf/wolf_mem.sv" "$ROOT/rtl/wolf/wolf_dma.sv" "$ROOT/rtl/wolf/wolf_pic.sv" \
+      "$ROOT/rtl/yunit/vram_sdram.sv" "$ROOT/rtl/yunit/vram_sdram_top.sv" "$ROOT/rtl/wolf/ram_sdram.sv" \
+      "$ROOT/rtl/wolf/wolf_memsys.sv" \
+      "$ROOT/rtl/wolf/wolf_video.sv" "$ROOT/rtl/yunit/yunit_scanline.sv" \
+      "$ROOT/rtl/wolf/wolf_video_top.sv" "$ROOT/rtl/wolf/wolf_palram.sv" \
       "$ROOT/rtl/sdram/yunit_sdram_arb.sv" "$ROOT/rtl/sdram/sdram_stock.sv" "$ROOT/rtl/sdram/yunit_sdram_adapter.sv" \
-      "$ROOT/rtl/yunit/yunit_gfx_unpack.sv" \
-      "$ROOT/rtl/yunit/yunit_mem_cdc.sv" "$ROOT/rtl/yunit/yunit_top.sv" \
-      "$ROOT/rtl/diag/smashtv_diag_top.sv" "$ROOT/rtl/diag/smashtv_diag2_overlay.sv" \
-      "$ROOT/rtl/sound/smashtv_snd_rom.sv" )
+      "$ROOT/rtl/yunit/yunit_mem_cdc.sv" "$ROOT/rtl/wolf/wolf_top.sv" \
+      "$ROOT/rtl/diag/smashtv_diag2_overlay.sv" )
 # emu.sv (Arcade-SmashTV.sv) is Quartus-native SV (NOT sv2v'd): it instantiates
-# yunit_top from this blob + sys/ modules by name; listed directly in files.qip.
+# wolf_top from this blob + smashtv_diag2_overlay + sys/ modules by name; in files.qip.
 
 echo "sv2v: ${#SV[@]} SV files -> $OUT"
 "$SV2V" -DSYNTHESIS "${SV[@]}" > "$OUT"

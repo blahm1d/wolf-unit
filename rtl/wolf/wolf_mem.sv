@@ -49,6 +49,9 @@
   `ifndef USE_SDRAM_VRAM
     `define USE_SDRAM_VRAM
   `endif
+  `ifndef USE_SDRAM_RAM
+    `define USE_SDRAM_RAM
+  `endif
 `endif
 `ifdef USE_EXT_GFX
   `define YM_EXT_RD
@@ -91,8 +94,15 @@ module wolf_mem
   parameter int GFX_PIXELS = 32'h180000, // unpacked gfx-ROM pixels (sim window; real gfx -> SDRAM/DDR3)
   parameter     ROM_HEX    = "umk3_maindata.hex",
   parameter     GFX_HEX    = "build/umk3_gfx.hex", // unpacked 1 byte/pixel (make_gfx_hex.py)
-  parameter     CMOS_HEX   = "build/umk3_cmos.hex" // sim-only WARM CMOS seed (make_cmos_hex.py);
+  parameter     CMOS_HEX   = "build/umk3_cmos.hex", // sim-only WARM CMOS seed (make_cmos_hex.py);
                                                     // ONLY loaded under `ifdef WOLF_CMOS_SEED
+  // sim-only NEAR-BLIT seed (nearblit_dump.lua): the 4 writable regions dumped from
+  // MAME at cyc~166M, one 34010 word per line at stride 16. ONLY loaded under
+  // `ifdef WOLF_NEARBLIT_SEED. See the seed block below (mirrors the CMOS_SEED hook).
+  parameter     NB_VRAM_HEX = "../../mame-gospel/trace/nearblit/vram.hex",
+  parameter     NB_RAM_HEX  = "../../mame-gospel/trace/nearblit/ram.hex",
+  parameter     NB_PAL_HEX  = "../../mame-gospel/trace/nearblit/pal.hex",
+  parameter     NB_CMOS_HEX = "../../mame-gospel/trace/nearblit/cmos.hex"
 )(
   input  logic        clk,
   input  logic        rst,
@@ -194,6 +204,18 @@ module wolf_mem
   , input  logic [15:0] vsd_dout
   , input  logic        vsd_ack
 `endif
+`ifdef USE_SDRAM_RAM
+  // Main RAM (0x40000 words = 4 Mbit) lives in SDRAM too — it won't fit BRAM alongside the
+  // 32768-colour palettes. ram_sdram (CPU-only: no blitter fb, no scanout, no autoerase)
+  // sequences the field RMW over its own 16-bit SDRAM channel; the arbiter adds RAMW_BASE.
+  , output logic [24:0] rsd_addr
+  , output logic [15:0] rsd_din
+  , output logic [1:0]  rsd_be
+  , output logic        rsd_rd
+  , output logic        rsd_wr
+  , input  logic [15:0] rsd_dout
+  , input  logic        rsd_ack
+`endif
 `ifdef USE_HW_RAM
   // Phase 6 W3: palette write-tap for the video scanout mirror (yunit_palram). The
   // palette BRAM's two ports are consumed by the CPU field engine, so the video keeps
@@ -236,7 +258,9 @@ module wolf_mem
   // ramstyle no_rw_check: infer M10K without read-during-write bypass (the field
   // engine never reads+writes the same entry in one cycle). Required for Quartus
   // 17.0 to infer these as block RAM instead of register-exploding.
-  (* ramstyle = "no_rw_check" *) logic [15:0] ram  [0:RAM_WORDS-1];
+`ifndef USE_SDRAM_RAM
+  (* ramstyle = "no_rw_check" *) logic [15:0] ram  [0:RAM_WORDS-1];  // main RAM in BRAM (moved to SDRAM under USE_SDRAM_RAM)
+`endif
 `ifndef USE_SDRAM_VRAM
   (* ramstyle = "no_rw_check" *) logic [15:0] vram [0:VRAM_WORDS-1]; // 512x512 {palette_hi, pixel_lo}
 `endif
@@ -276,7 +300,9 @@ module wolf_mem
     // Zero the writable stores so words the TB hasn't written read back as 0, not
     // X — matching sim_memory_model. (Uninitialized X in an unread window word
     // otherwise X-propagates through the shift/mask under Icarus.)
-    for (int i = 0; i < RAM_WORDS;  i++) ram[i]  = 16'h0000;
+`ifndef USE_SDRAM_RAM
+    for (int i = 0; i < RAM_WORDS;  i++) ram[i]  = 16'h0000;  // (SDRAM RAM: the TB preloads its sdram_model; 0 by default)
+`endif
 `ifndef USE_SDRAM_VRAM
     for (int i = 0; i < VRAM_WORDS; i++) vram[i] = 16'h0000;
 `endif
@@ -292,6 +318,45 @@ module wolf_mem
     // one byte-valued MAME m_nvram entry per word (midwunit_m.cpp:48 cmos_r ->
     // m_nvram[offset]; make_cmos_hex.py).
     $readmemh(CMOS_HEX, nvram);
+`endif
+`ifdef WOLF_NEARBLIT_SEED
+    // SIM-ONLY NEAR-BLIT seed: overwrite the 4 writable stores with MAME's state
+    // captured ~936k cyc BEFORE the first factory-init blit (nearblit_dump.lua at
+    // cyc~166.3M). With the CPU regfile/PC/ST force in the TB, this lets the boot
+    // run ONLY the ~2M-cycle tail to the blit instead of the forbidden 167M grind.
+    // Macro-gated OFF by default -> changes NO default init, NO HW/RTL behavior
+    // (fresh-CMOS PC-diff gate stays byte-identical). On HW these BRAMs fill via
+    // hps_io nvram + the running boot, never $readmemh.
+    // Packing (nearblit_dump.lua: read_u16(base + i*16), one 34010 word per line):
+    //   RAM  : ram[i]  = word i           (direct; wolf_mem ram[rel] is the 16b word)
+    //   PAL  : pal[i]  = word i           (direct; pal[rel] direct)
+    //   CMOS : nvram[i]= {8'h00, byte}    (cmos.hex lines are 00xx; direct)
+    //   VRAM : MAME midtunit_vram_r(offset*=2) videobank=1 returns
+    //          {vram[2i+1][7:0], vram[2i][7:0]} == wolf_mem's R_VRAM decode
+    //          (wolf_mem.sv:404). So split each dumped word across two entries'
+    //          LOW bytes: vram[2i]=word[7:0], vram[2i+1]=word[15:8]. High bytes
+    //          (palette plane) are unrecoverable from the videobank=1 dump -> 0;
+    //          the factory-init blit WRITES vram, it does not read the hi plane.
+    begin
+      integer nb_i;
+`ifndef USE_SDRAM_RAM
+      $readmemh(NB_RAM_HEX,  ram);   // (SDRAM RAM: seed the TB's sdram_model instead)
+`endif
+      $readmemh(NB_PAL_HEX,  pal);
+      $readmemh(NB_CMOS_HEX, nvram);
+`ifndef USE_SDRAM_VRAM
+      begin
+        // temp holds the dumped 34010 words; split into the two byte-lane entries.
+        logic [15:0] nb_vram_tmp [0:(VRAM_WORDS/2)-1];
+        for (nb_i = 0; nb_i < VRAM_WORDS/2; nb_i++) nb_vram_tmp[nb_i] = 16'h0000;
+        $readmemh(NB_VRAM_HEX, nb_vram_tmp);
+        for (nb_i = 0; nb_i < VRAM_WORDS/2; nb_i++) begin
+          vram[(nb_i<<1)]     = {8'h00, nb_vram_tmp[nb_i][7:0]};
+          vram[(nb_i<<1)+1]   = {8'h00, nb_vram_tmp[nb_i][15:8]};
+        end
+      end
+`endif
+    end
 `endif
 `ifndef USE_EXT_ROM
     $readmemh(ROM_HEX, rom);
@@ -314,6 +379,8 @@ module wolf_mem
                          M_VRD=4'd7, M_VWR0=4'd8, M_VWR1=4'd9, M_VWW0=4'd10, M_VWW1=4'd11,
                          // VRAM SDRAM engine (USE_SDRAM_VRAM): pulse req -> wait done
                          M_VSD=4'd12,
+                         // RAM SDRAM engine (USE_SDRAM_RAM): pulse req -> wait done (mirrors M_VSD)
+                         M_RSD=4'd15,
                          // field-engine merge/extract pipeline stage (timing closure @96 MHz)
                          M_HFIN2=4'd13,
                          // non-BRAM (INPUT/PROT/CTRL) read extract pipeline stage
@@ -366,6 +433,11 @@ module wolf_mem
 `else
   wire is_hwvram = 1'b0;
 `endif
+`ifdef USE_SDRAM_RAM
+  wire is_sdram_ram = (region == R_RAM);   // main RAM in SDRAM -> divert R_RAM to ram_sdram
+`else
+  wire is_sdram_ram = 1'b0;
+`endif
 
   // Read one word from the selected region at global word index gw (backed
   // regions only; others / OOB return 0). Function form (continuous-assign
@@ -393,7 +465,9 @@ module wolf_mem
         // out-of-range reads fall here and return 0 (matches the internal array).
       end else if (rgn == R_RAM) begin
 `ifndef USE_HW_RAM
-        rel = gw - WB_RAM;   if (rel < RAMW)  read_word = ram[rel];
+`ifndef USE_SDRAM_RAM
+        rel = gw - WB_RAM;   if (rel < RAMW)  read_word = ram[rel];  // (SDRAM RAM: diverted to ram_sdram)
+`endif
 `endif
       end else if (rgn == R_VRAM) begin
 `ifndef YM_VRAM_HW
@@ -503,11 +577,15 @@ module wolf_mem
     is_hwram = 1'b0; hsel = 2'd0; hr = 28'd0;
     for (int j=0;j<3;j++) begin hidx[j]=18'd0; hval[j]=1'b0; end
     if (region==R_RAM) begin
+`ifndef USE_SDRAM_RAM
       is_hwram=1'b1; hsel=2'd0;
       for (int j=0;j<3;j++) begin
         hr = (widx + j[27:0]) - WB_RAM;
         hidx[j]=hr[17:0]; hval[j]=(hr < RAMW);
       end
+`endif
+      // USE_SDRAM_RAM: R_RAM diverts to ram_sdram (is_sdram_ram) BEFORE the is_hwram engine,
+      // so is_hwram stays 0 here (default) and the BRAM path is bypassed for main RAM.
     end else if (region==R_PAL) begin
       is_hwram=1'b1; hsel=2'd1;
       for (int j=0;j<3;j++) begin
@@ -581,8 +659,12 @@ module wolf_mem
   end
   // ONE always block per port (canonical Quartus true-dual-port template — a
   // single block driving both ports does NOT infer M10K in Quartus 17.0).
+`ifndef USE_SDRAM_RAM
   always @(posedge clk) begin if (ram_awe) ram[ram_aa]  <= ram_awd;  ram_aq <= ram[ram_aa];  end
   always @(posedge clk) begin if (ram_bwe) ram[ram_ba]  <= ram_bwd;  ram_bq <= ram[ram_ba];  end
+`else
+  assign ram_aq = 16'h0; assign ram_bq = 16'h0;   // main RAM in SDRAM: BRAM engine's ram port unused (R_RAM diverts to ram_sdram before is_hwram)
+`endif
   always @(posedge clk) begin if (pal_awe) pal[pal_aa]  <= pal_awd;  pal_aq <= pal[pal_aa];  end
   always @(posedge clk) begin if (pal_bwe) pal[pal_ba]  <= pal_bwd;  pal_bq <= pal[pal_ba];  end
   always @(posedge clk) begin if (nv_awe)  nvram[nv_aa] <= nv_awd;   nv_aq  <= nvram[nv_aa]; end
@@ -700,6 +782,18 @@ module wolf_mem
     .sd_dout(vsd_dout), .sd_ack(vsd_ack));
 `endif
 
+`ifdef USE_SDRAM_RAM
+  // Main RAM in SDRAM: CPU field RMW only (no blitter/scanout). widx-WB_RAM = region-relative
+  // word; the arbiter adds RAMW_BASE. Driven from M_ACK: pulse rsd_req, M_RSD waits rsd_done.
+  logic        rsd_req; logic rsd_done; logic [31:0] rsd_rdata;
+  ram_sdram #(.RAMW(RAM_WORDS), .SD_AW(25), .RAM_BASE(25'd0)) u_ram_sdram (
+    .clk(clk), .rst(rst),
+    .req(rsd_req), .we(we_q), .widx(widx - WB_RAM), .boff(boff), .sz(sz_q), .wd(wd_q),
+    .rdata(rsd_rdata), .done(rsd_done), .active(),
+    .sd_addr(rsd_addr), .sd_din(rsd_din), .sd_be(rsd_be),
+    .sd_rd(rsd_rd), .sd_wr(rsd_wr), .sd_dout(rsd_dout), .sd_ack(rsd_ack));
+`endif
+
   // The 48-bit window and merged write value are computed SEQUENTIALLY inside
   // M_ACK (below), NOT as continuous assigns: a continuous assign that reads a
   // memory via read_word() does not re-evaluate when the array is written, so a
@@ -779,6 +873,9 @@ module wolf_mem
 `endif
 `ifdef USE_SDRAM_VRAM
       vsd_req    <= 1'b0;
+`endif
+`ifdef USE_SDRAM_RAM
+      rsd_req    <= 1'b0;
 `endif
     end else begin
       // 1-clk register-tap strobes default de-asserted (pulse only in a write cycle).
@@ -899,6 +996,13 @@ module wolf_mem
             state    <= M_GFX;
           end else begin
 `endif
+`ifdef USE_SDRAM_RAM
+          if (is_sdram_ram) begin
+            mem_ack <= 1'b0;                       // hold ack until ram_sdram completes
+            rsd_req <= 1'b1;                       // 1-cycle pulse (latched by ram_sdram); RMW keyed on we_q
+            state   <= M_RSD;
+          end else
+`endif
           if (is_hwram) begin
             // RAM/PAL/CMOS -> clocked BRAM window engine (multi-cycle). The read
             // of w0/w1 is issued combinationally (eng ports) this cycle; captured
@@ -945,9 +1049,11 @@ module wolf_mem
 `ifndef USE_HW_RAM
               R_RAM: begin
                 wrel = widx - WB_RAM;
+`ifndef USE_SDRAM_RAM
                 if (wrel < RAMW)                        ram[wrel]     <= merged_s[15:0];
                 if (lastb >= 6'd16 && (wrel+1) < RAMW)  ram[wrel + 1] <= merged_s[31:16];
                 if (lastb >= 6'd32 && (wrel+2) < RAMW)  ram[wrel + 2] <= merged_s[47:32];
+`endif
               end
 `endif
 `ifndef YM_VRAM_HW
@@ -1162,6 +1268,16 @@ module wolf_mem
           vsd_req <= 1'b0;                        // req was a 1-cycle pulse (latched)
           if (vsd_done) begin
             mem_rdata <= vsd_rdata;               // read result (ignored for writes)
+            mem_ack   <= 1'b1;
+            state     <= M_IDLE;
+          end
+        end
+`endif
+`ifdef USE_SDRAM_RAM
+        M_RSD: begin                              // main-RAM access via ram_sdram (mirrors M_VSD)
+          rsd_req <= 1'b0;                        // req was a 1-cycle pulse (latched)
+          if (rsd_done) begin
+            mem_rdata <= rsd_rdata;               // read result (ignored for writes)
             mem_ack   <= 1'b1;
             state     <= M_IDLE;
           end

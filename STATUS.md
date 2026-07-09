@@ -1,45 +1,138 @@
 # Arcade-UMK3_MiSTer — STATUS (entry point)
 
-## ★★★ CURRENT DIRECTIVE (2026-07-08, user decision) — near-blit GATE, then PIVOT TO HW
-The fresh-CMOS boot is PROVEN MAME-faithful byte-for-byte: the real `wolf_pic` clears the anti-piracy
-handshake → FFBC0440 RETS (A0=0x1F/A1=0xA) → FFB9E110 input-poll idle → game path; boot-1 self-stamps
-CMOS 0x11E. The factory-init blit is **~167M cycles deep** in gospel — too slow to grind from reset (a
-worker run died at ~105M before it). **DO NOT grind the full 167M boot.**
+## ★★★ CURRENT DIRECTIVE (2026-07-08) — BOOT DONE → HW REALIZATION (flash-first; DDR3 DEFERRED)
+**Boot campaign is DONE.** Fresh-CMOS boot proven MAME-faithful byte-for-byte: the real `wolf_pic`
+clears the anti-piracy handshake → FFBC0440 RETS (A0=0x1F/A1=0xA) → FFB9E110 input-poll idle → game
+path. The near-blit seed proved impractical (needs device-internal state beyond the CPU regfile —
+wolf_dma/video/PIC), so the byte-exact boot-PATH match + the proven blit MACHINERY (wolf_dma 160/160,
+real blits) is SUFFICIENT proof. The next real first-frame is on the DE10. **Pivoted to HW.**
 
-REDIRECT to the near-blit **GATE** (isolates the 105M→167M blit-issuance stretch):
-1. Dump MAME's state just BEFORE the first factory-init blit (freshreg.tr / a `-save` savestate at
-   ~cycle 165M: VRAM + scratch RAM + CMOS + palette + CPU regfile/PC, at the point the boot is about to
-   issue the DMA-command that fires the blit).
-2. Seed that state into the boot-blit sim (memory-map alignment is known from wolf_memsys), run the
-   final ~few-M-cycle stretch, and check: does the DUT issue the factory-init blit — **blits>0**, with
-   CMD/W/H/OFFLO matching gospel (cmosdisc.txt: CMD=C002 W=10 H=12 OFFLO=AFE6)?
-   (The blit MACHINERY is already proven — wolf_dma 160/160; this confirms the boot END-TO-END reaches
-   and issues it.)
+### The memory-architecture call — RESEQUENCED to flash-first (DDR3 deferred)
+The VRAM→DDR3 port is fully SCOPED + verified (`DDR3-VRAM-PORT-PLAN.md`, scope `wf_72d531a0-f13`,
+2026-07-08) — reuse STV's proven `9d9a6ef` impl: a 2-file copy-adapt (`wolf_vram_ddr_agent` verbatim +
+`wolf_vram_ddr_top` with the 18→19-bit widen) + 1 scanout seam. TWO findings resequenced it AHEAD of a
+flash:
+1. **It's cheap + boot-smoke-INVISIBLE** (gated under `USE_DDR3_VRAM`/`SYNTHESIS`; the boot TB never
+   compiles the DDR path → 8000/8000 safe by construction) and a **drop-in** for `vram_sdram_top` (STV
+   proved the accessor interface identical). So the backend choice is a LATE, LOCALIZED swap — NOT a
+   foundational decision.
+2. **The emu-top / video-scanout integration DOESN'T EXIST YET** — no `wolf_top`/`wolf_video_top`;
+   nothing drives `wolf_video`'s VRAM read; the top ties `DDRAM_*=0` and doesn't instantiate the wolf
+   blocks (they live only in TBs). That integration is the REAL next phase and a prereq for ANY flash,
+   DDR3 or not.
 
-**GATE = blits>0 with gospel-matching params.**
-- **If POSITIVE:** the boot-into-game campaign is DONE (proven end-to-end). Director: `status='done'` on
-  the boot track and PIVOT to the **HARDWARE REALIZATION** — Partition-C memory (ARCHITECTURE-FITMENT.md:
-  SDRAM burst controller + DDR3 objddr [reuse NS v1.3] + BRAM), inheriting STV's **P0019** (clk_sys+cpu_ce)
-  and **P0022** (sdram_por capture-reset). Scope that as the next phase.
-- **If the seed can't cleanly reproduce** (state-align issues): report the precise blocker; do NOT fall
-  back to the 167M grind.
+UMK3's genuine unknown is **"does it boot on silicon"** — the inherited ROM-plumbing (P0019/P0022),
+clocking, and video-out have NEVER been validated on the UMK3 chip. Bandwidth is measured (179 MB/s peak
+> single-SDRAM ceiling) with a proven fix already banked. So: **validate the real risk first** — emu-top
++ a diag flash on the simple SDRAM/BRAM VRAM path — **then drop in the banked DDR3 port when the cab shows
+the predicted VRAM-scanout CPU crawl** (the STV symptom UMK3 inherits). This is STV's own sequence
+(flash → find crawl → apply DDR3), smoother because we already own the fix.
 
-Everything up to the input-poll idle is byte-exact MAME-verified; this gate is the last sim proof before HW.
+### NEXT PHASE — emu-top realization for a FIRST DIAG FLASH → `EMU-TOP-REALIZATION-PLAN.md`
+Scoped file-by-file (`wf_5f4ccd82-73f`). Build 3 new files cloning the **FIXED** STV structure
+(the tree's `Arcade-SmashTV.sv` is the OLD copy MISSING P0019/P0022 — clone the fixed STV one):
+- `rtl/wolf/wolf_video_top.sv` ← clone `yunit_video_top.sv` (wire `wolf_video ↔ yunit_scanline ↔
+  scan channel`; `pal_raddr` 15-bit, `disp_row0` input, 400×254 timing).
+- `rtl/wolf/wolf_top.sv` ← clone `yunit_top.sv` (SIMPLER — `vram_sdram_top` already lives in
+  `wolf_mem`; just route `vsd_*`/`scan_*`). Bakes in **P0019** (`cpu_ce` /4) + **P0022**
+  (`sdram_por` capture-reset) verbatim.
+- `Arcade-UMK3.sv` ← clone the FIXED STV `Arcade-SmashTV.sv` (PLL, `hps_io` ROM download,
+  `arcade_video`, `sdram_por`, `DIAG_BOOT` overlay mux).
 
-**★ UPDATE (gate ran, NOT green — director's refined call, 2026-07-08):** The near-blit DUMP works
-(`75cf991`: MAME pre-blit state @cyc 166.3M — VRAM/RAM/CMOS/PAL + CPU A0-A14/PC=FF807260/ST). But the
-seed CONSUME did NOT fire the blit (ran 130M cyc, blits=0). ROOT CAUSE: the dump captured only the
-34010 **A-file** (A0-A14); the **B-file (B0-B14)** — the graphics-context regs the blit/PIXBLT uses —
-was NOT dumped, so the DUT can't issue the factory blit. **ONE bounded refined attempt:** re-dump
-INCLUDING B0-B14 (+ the real SP), re-seed (force A+B files + PC=FF807260 + ST at reset-release, and
-OVERRIDE the reset vector so the DUT STARTS at the near-blit state instead of re-booting from reset),
-run the ~1-2M-cycle tail, check blits>0 with gospel CMD=C002 W=10 H=12 OFFLO=AFE6. **EITHER OUTCOME →
-PIVOT TO HW:** if blits>0 → gate GREEN, boot DONE → pivot; if the seed STILL can't reproduce (would need
-device-internal state beyond the CPU — wolf_dma/video regfiles, PIC/DCS — impractical to capture), then
-the byte-exact boot-PATH match (proven through the game path to FFB9E110, freshreg.tr) + the proven blit
-MACHINERY (wolf_dma 160/160 incl real blits) is SUFFICIENT proof — mark the boot campaign DONE and pivot
-to the Partition-C HW realization. **Do NOT chase the seed past this one attempt; do NOT grind 167M.**
-The core is validated; the next real first-frame is on the DE10 anyway.
+**Director calls (first-flash de-risking, per `EMU-TOP-REALIZATION-PLAN.md`):** GFX **deferred
+entirely** (prog ROM only — the diag overlay validates CPU/ROM/clock, doesn't render; erases the
+32 MB SDRAM co-fit problem + drops the arb-widen risk); `disp_row0` tied 0; DCS audio, DDR3 VRAM,
+full MK inputs all deferred; `unp_done=1`. First flash = MINIMAL plumbing validator.
+
+**Diag overlay validates on the cab:** `cpu_ce` liveness (P0019) → accepted-IOL-count>0 +
+`dl_rst_during` recovered (P0022) → reset-vec hex nonzero (ROM→CPU) → live-PC advancing in ROM
+(CPU executing). That covers the entire inherited plumbing never yet run on UMK3 silicon.
+
+**Build sequence:** (1) `wolf_video_top` + scanout-seam TB [PRIMARY RISK R1] → (2) `wolf_top` + e2e
+TB → (3) `Arcade-UMK3.sv` + input map + prog-ROM demux → (4) UMK3 MRA (prog only) → (5) SDC +
+Quartus/timing → (6) diag flash + cab. Boot smoke 8000/8000 stays green throughout (by
+construction — new files not in the boot TB SRC).
+
+**★ PROGRESS (2026-07-08/09 overnight, cheap/direct — no agents): FULL FIRST-FLASH BRING-UP.**
+- ✅ **File 1** `rtl/wolf/wolf_video_top.sv` + `sim/tb_wolf_video_seam.sv` — **Gate 2 PASS** (279 px
+  bit-exact vs direct `wolf_video`; scanout seam transparent, iverilog).
+- ✅ **File 2** `rtl/wolf/wolf_top.sv` — **REBASED on the CAB-PROVEN STV `yunit_top`** (NOT the stale
+  UMK3 copy). Caught a would-be dead flash: the naive clone had the async `clk_cpu` CDC (P0019 hazard)
+  + rst-domained capture (P0022 black-screen bug) + single-latch iol (drops ROM words). The rebase
+  bakes in **P0019** (CPU on `clk`+`ce_cpu`) + **P0022** (`sdram_por` capture) + P0020 iol-FIFO +
+  derail diag VERBATIM. **Merged the fork-diverged TMS34010 core**: copied STV's P0019 core/divider/
+  pc/regfile/status_reg + CDC, KEPT UMK3's decode.sv (**P0017 BTST preserved**) — diff-proved the only
+  divergence is P0019(core)/P0017(decode). Wolf deltas re-applied (wolf_memsys/video_top/palram AW=15,
+  400×254, 15-bit pal, 32-bit src, DCS+PIC tied off, gfx unpack disabled). **FIXED a fork size bug**:
+  wolf prog ROM is 0x80000 W (u54/u63) → moved `VRAMW_BASE` 0xE0000→0x140000 (donor's landed INSIDE
+  the wolf ROM). **sv2v -DSYNTHESIS CLEAN** (31 files, 0 err).
+- ✅ **File 3** `Arcade-SmashTV.sv` emu — adapted: `CORE_TOP=wolf_top`, `CONF_STR A.UMK3`, prog-ROM-only
+  demux (u54→lo be=01 / u63→hi be=10 → SDRAM ROMW+j, matches `make_maindata_hex.py`), sound tie-off,
+  inputs inactive (deferred), keeps sdram_por/DDRAM/DIAG_BOOT wiring (wolf_top has the ports post-rebase).
+- ✅ **MRA** `releases/Ultimate Mortal Kombat 3.mra` — umk3 (l1.2) u54/u63 prog-only, `<rbf>Arcade-UMK3`.
+- ✅ **Build infra** `quartus/build_sv2v.sh` (wolf file list) + `build_hw.sh` (pipefail hardened) +
+  `build_id.v`. **Quartus DIAG_BOOT build** → `releases/Arcade-UMK3.rbf`.
+- ✅ **PRE-FLASH ADVERSARIAL VERIFICATION** (5-dim workflow: rebase / demux / sdram-map / MRA / core-merge,
+  each refute-or-confirm). Found + **FIXED 1 real HIGH bug**: `wolf_top:226` left the Y-unit autoerase
+  sweep LIVE (`erase_start=vblank_irq`) — the SDRAM VRAM path (vram_sdram_top) has NO internal enable
+  gate (only the BRAM path is gated by `autoerase=0`), so it would wipe VRAM w/ pattern rows 510/511 +
+  steal SDRAM bw EVERY vblank. Now `erase_start(1'b0)`, matching all 4 wolf TBs. (32→24 src truncation:
+  refuted as harmless while gfx deferred.)
+- ⚠️ **STALE-SHARED-FILE SWEEP (the recurring fork trap).** The UMK3 tree carried PRE-P0019/P0022 copies
+  of shared files; each surfaced + was refreshed from STV: `tms34010 core`(5)+`yunit_mem_cdc`(P0019),
+  `smashtv_diag2_overlay`(full tap set), **`rtl/sdram.sdc`** (the P0019 `cpu_ce` 4:1 multicycle — WITHOUT
+  it the CPU can't close at 96 MHz single-cycle; adapted `yunit_top:yunit_top`→`wolf_top:wolf_top`). LESSON:
+  a silicon fix spans RTL + CDC + **SDC** + generated files — audit the WHOLE set on a fork rebase, not
+  just the top. See [[project_tms34010_shared_core]].
+- ✅ **Cab guide** `HANDOFF-umk3-first-flash.md`: flash steps + overlay decode. **Expected reset-vec row1 =
+  `FF8178E0`** (ground truth from `umk3_maindata.hex` rom[0x7FFFE]=78E0/rom[0x7FFFF]=FF81) = ROM landed.
+- 🚧 **FIT BLOCKER FOUND (the real Stage-2 issue) → RAM ARCHITECTURE DECISION PENDING.** `quartus_fit`
+  failed: design needs **695/553 M10K**. Root = **the Wolf main RAM is 0x40000 W = 4 Mbit ≈ 512 M10K
+  alone** (16-bit packs 512 W/M10K), + the two 32768-colour palettes (pal 64 + palram 64 + nvram 48).
+  wolf_mem indexes RAM by a **range check** (`rel < RAMW`), not a mask, so it can't be trivially aliased
+  smaller (the upper half — where the 34010 stack lives — goes dead). **FIRST-FLASH WORKAROUND (done):**
+  made `RAM_WORDS` a synth-overridable param (`wolf_memsys`/`wolf_mem`; sim + boot-smoke stay 0x40000);
+  `wolf_top` shrinks it to **0x20000** → fits (~439 M10K). **SIM-VERIFIED (measure-don't-theorize): the boot
+  smoke with RAM_WORDS=0x20000 reaches the io-poll matching ALL 8000 golden :maincpu PCs (bit-identical to
+  full RAM)** — the early UMK3 boot fits the reduced RAM. So the reduced-RAM flash is a FULL plumbing +
+  boot-to-io-poll validation (row1 + PC cycling in FFBBExxx + GREEN), not row1-only. (`RAM_WORDS` is a
+  synth-only override; sim/boot-smoke default stays 0x40000.)
+- ✅ **BUILD COMPLETE → `releases/Arcade-UMK3.rbf` (3.86 MB), DIAG_BOOT.** map/fit/sta/asm all 0-error.
+  **Timing: the CPU / field-engine / video-scanout / palette / ROM-download paths ALL CLOSE** (P0019
+  `cpu_ce` multicycle applied). The ONLY setup violation (all 40 worst paths, ≈-90 ns) is inside
+  **`wolf_dma`** — the scaling-blitter draw-loop combinational chain `ix→o_r`. The blitter is **IDLE
+  during the DIAG boot (0 blits at the io-poll)** so the path never toggles → off-the-active-path (the
+  STV HQ2x precedent), rbf valid for the flash. **`wolf_dma` scaler pipeline (or a verified draw-loop
+  multicycle) = a GFX-PHASE task** (before the blitter is actually driven). SDC nits (harmless): unused
+  `clk_cpu`/`clk_snd` PLL taps optimized away → empty clock groups; 2 derail regs + `u_phy` patterns
+  unmatched (diag-only / vacuous). **REAL FIX (the
+  key open architectural task): main RAM → SDRAM (Partition-C).** Non-trivial — the field-engine RAM
+  read/write must become multi-cycle (SDRAM wait states, like the existing VRAM `vsd_*` path) + a RAM arb
+  region; AND it adds SDRAM contention (RAM + prog-ROM + VRAM on one 16-bit bus → CPU stall risk, the
+  scanout-starvation class). Needs the MEASURED bandwidth call (SDRAM vs DDR3 vs hybrid).
+- ✅ **MEASURED (2026-07-09, `mame-gospel/trace/vind_ram.lua` over the attract-demo fight @9536 blits/s):
+  main-RAM PEAK = ~4.3 MB/s (r 2.4 / w 1.9). TRIVIAL** → the 4 Mbit RAM is a CAPACITY problem, NOT bandwidth
+  — it FITS sharing VRAM's SDRAM (108+4.3=112 < ~120 ceiling). Real tradeoff = LATENCY (uncached off-BRAM =
+  ~22% SDRAM / ~38% DDR3 CPU stall @ ~2.1M acc/s; a BRAM write-back cache kills it). **USER CHOSE OPTION 1:
+  main RAM → VRAM's SDRAM, no cache (ship-and-measure).** (Measurement lore: attract demo w/ warm CMOS + NO
+  input injection reaches gameplay; do NOT tap io/cmos 0x018/0x014xxxxx — stalls the io-poll boot.)
+- ✅ **RAM → SDRAM IMPLEMENTED + VERIFIED (Option 1).** New `rtl/wolf/ram_sdram.sv` — a plain 1:1-word
+  field↔SDRAM RMW accessor (byte-exact clone of the field engine's win/merged/mask math; NO VRAM byte-lane
+  fold). `wolf_mem` diverts R_RAM to it via a new `M_RSD` state + `is_sdram_ram`, **BRAM `ram[]` array
+  guarded out under `USE_SDRAM_RAM` (confirmed 0 decls in the blob → the ~512 M10K freed)**; PAL/CMOS stay
+  BRAM. Arb got a 5th `rsd` channel @ RAMW_BASE=0x180000 (priority below scanout). memsys/top wire it;
+  RAM_WORDS restored to 0x40000, shrink hack dropped. Design was Plan-agent-mapped first (§3). **VERIFIED:
+  (1) sv2v elaboration clean — full SYNTHESIS blob + isolated USE_SDRAM_RAM-only path; (2) BOOT SMOKE PASS
+  with RAM in SDRAM (real 34010, LATENCY-6 sdram_model on the rsd channel) — matches ALL 8000 golden
+  :maincpu PCs → ram_sdram field math correct (the §5 discriminating gate — a wrong window/mask/RMW would
+  diverge); (3) REGRESSION PASS — default functional-path boot smoke still 8000/8000 (guards didn't break
+  it).** `USE_SDRAM_RAM` auto-on under SYNTHESIS; off in sim (add `+define+USE_SDRAM_RAM` for the SDRAM-RAM
+  boot smoke via `run_questa_wolf_boot.sh`).
+- 🔨 **Quartus build RUNNING** (full 0x40000 RAM in SDRAM, DIAG_BOOT) → confirms the fit (M10K should drop
+  ~512 → well under 553) + produces `releases/Arcade-UMK3.rbf`.
+- NEXT: confirm the fit + timing → **cab flash** (full-RAM DIAG: row1=FF8178E0 + PC in FFBBExxx io-poll,
+  now with the real RAM); then MK inputs, gfx phase, DCS phase, DDR3 VRAM. wolf_dma scaler pipeline (the
+  off-path -90ns timing violation) before the blitter is driven.
 
 ---
 

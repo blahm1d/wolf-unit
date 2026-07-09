@@ -27,6 +27,7 @@ module tms34010_divider
   import tms34010_pkg::*;
 (
   input  logic                      clk,
+  input  logic                      ce_cpu,     // P0019: CPU clock-enable (see tms34010_core)
   input  logic                      rst,
   input  logic                      start,      // 1-cycle pulse to begin
   input  logic [2*DATA_WIDTH-1:0]   dividend,   // 64-bit
@@ -62,7 +63,7 @@ module tms34010_divider
   assign start_overflow = (divisor == '0)
                        || (dividend[2*DATA_WIDTH-1:DATA_WIDTH] >= divisor);
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       st_q      <= DIV_IDLE;
       rem_q     <= '0;

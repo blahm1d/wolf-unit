@@ -46,6 +46,11 @@ module tms34010_core
   import tms34010_pkg::*;
 (
   input  logic                                clk,
+  input  logic                                ce_cpu,   // P0019 (Y-unit): CPU clock-enable. Runs the
+                                                        // core on clk_sys gated /4 instead of a separate
+                                                        // async clk_cpu PLL tap, eliminating the CPU<->
+                                                        // memsys CDC (the HW-only "works in sim" bug).
+                                                        // Tie high in legacy TBs to keep full-rate behavior.
   input  logic                                rst,
 
   // Memory request/valid interface (stub in Phase 0 skeleton).
@@ -159,6 +164,7 @@ module tms34010_core
 
   tms34010_pc u_pc (
     .clk            (clk),
+    .ce_cpu         (ce_cpu),
     .rst            (rst),
     .load_en        (pc_load_en),
     .load_value     (pc_load_value),
@@ -173,7 +179,7 @@ module tms34010_core
   core_state_t state_q;
   core_state_t state_d;
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       state_q <= CORE_RESET;
     end else begin
@@ -191,7 +197,7 @@ module tms34010_core
   instr_word_t    instr_word_q;
   decoded_instr_t decoded;
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       instr_word_q <= '0;
     end else if (state_q == CORE_FETCH && mem_ack) begin
@@ -207,7 +213,7 @@ module tms34010_core
   // Sticky illegal-opcode latch. Set on the cycle we are in CORE_DECODE
   // with an illegal `decoded`. Cleared only by reset.
   logic illegal_q;
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       illegal_q <= 1'b0;
     end else if (state_q == CORE_DECODE && decoded.illegal) begin
@@ -311,7 +317,7 @@ module tms34010_core
   logic trap_skip_push;
   assign trap_skip_push = (decoded.iclass == INSTR_TRAP) && (decoded.k5 == 5'd0);
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       mem_op_step <= 2'd0;
       popped_st_q <= '0;
@@ -513,7 +519,7 @@ module tms34010_core
                           ? fill_dest_q
                           : ((fill_processed & ~fill_pmask_field) | (fill_dest_q & fill_pmask_field));
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       fill_dptch_q     <= '0;
       fill_color_q     <= '0;
@@ -676,7 +682,7 @@ module tms34010_core
       (({{16{pblt_dst_addr_q[DATA_WIDTH-1]}}, pblt_dst_addr_q[DATA_WIDTH-1:16]} << (5'd31 - io_convdp[4:0]))
        | ({16'b0, pblt_dst_addr_q[15:0]} << pix_xy_xsh)) + rf_rs3_data;
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       pblt_sptch_q    <= '0;
       pblt_dptch_q    <= '0;
@@ -827,7 +833,7 @@ module tms34010_core
   assign drav_advance = {drav_rd_q[DATA_WIDTH-1:16] + drav_rs_q[DATA_WIDTH-1:16],
                          drav_rd_q[15:0]            + drav_rs_q[15:0]};
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       drav_rd_q      <= '0;
       drav_rs_q      <= '0;
@@ -922,7 +928,7 @@ module tms34010_core
          line_daddr_q[15:0]            + line_inc2_q[15:0]};
   assign line_count_next = line_count_q - 32'd1;
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       line_d_q       <= '0;
       line_count_q   <= '0;
@@ -1053,7 +1059,7 @@ module tms34010_core
   // suppresses the final Rp-decrement.
   assign mm_mask_will_be_empty = ((mm_mask_q & ~(16'd1 << mm_iter_idx)) == 16'd0);
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       mm_rp_q   <= '0;
       mm_mask_q <= '0;
@@ -1090,7 +1096,7 @@ module tms34010_core
   // them under strict simulators like Questa; the always_ff that
   // updates them sits here.
   // ---------------------------------------------------------------------------
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       imm_lo_q <= '0;
       imm_hi_q <= '0;
@@ -1401,7 +1407,7 @@ module tms34010_core
   assign pixt_merged  = (pixt_transp || pixt_clip_out)
                       ? pix_dest_q
                       : ((pixt_processed & ~pixt_pmask_field) | (pix_dest_q & pixt_pmask_field));
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       pixt_wstart_q <= '0;
       pixt_wend_q   <= '0;
@@ -1700,7 +1706,7 @@ module tms34010_core
   assign div_dvs_sign = is_signed_div && rf_rs1_data[DATA_WIDTH-1];   // Rs MSB
   assign div_result_neg = div_dvd_sign_q ^ div_dvs_sign_q;            // quotient sign
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       div_dvd_sign_q <= 1'b0;
       div_dvs_sign_q <= 1'b0;
@@ -1731,6 +1737,7 @@ module tms34010_core
 
   tms34010_divider u_divider (
     .clk       (clk),
+    .ce_cpu    (ce_cpu),
     .rst       (rst),
     .start     (div_start),
     .dividend  (div_dividend),
@@ -1767,7 +1774,7 @@ module tms34010_core
                    || (div_use_pair && !div_v);   // DIVU/DIVS even (not MOD; not on overflow)
   assign pair_second_pass = is_pair_wb && (pair_wb_step == 1'b0);
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       mpy_product_q <= '0;
       pair_wb_step  <= 1'b0;
@@ -2242,6 +2249,7 @@ module tms34010_core
 
   tms34010_regfile u_regfile (
     .clk      (clk),
+    .ce_cpu   (ce_cpu),
     .rst      (rst),
     .rs1_file (rf_rs1_file),
     .rs1_idx  (rf_rs1_idx),
@@ -2335,7 +2343,7 @@ module tms34010_core
   // fetch is in flight, ignore int_take until mem_ack; the interrupt is taken at
   // the next fetch boundary — HW-correct (the in-flight instruction completes).
   logic fetch_inflight_q;
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst)
       fetch_inflight_q <= 1'b0;
     else if (state_q == CORE_FETCH && mem_req && !mem_ack)
@@ -2351,7 +2359,7 @@ module tms34010_core
   // nmi_clear pulses in CORE_INT_DONE when the latched entry was an NMI.
   logic [ADDR_WIDTH-1:0] int_vec_q;
   logic                  int_is_nmi_q;
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       int_vec_q    <= '0;
       int_is_nmi_q <= 1'b0;
@@ -2381,7 +2389,7 @@ module tms34010_core
   // mem_rdata.
   logic [15:0] io_rdata_q;
   logic        io_is_io_q;
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       io_rdata_q <= '0;
       io_is_io_q <= 1'b0;
@@ -2516,6 +2524,7 @@ module tms34010_core
 
   tms34010_status_reg u_status_reg (
     .clk             (clk),
+    .ce_cpu          (ce_cpu),
     .rst             (rst),
     .flag_update_en  (st_flag_update_en),
     .flags_in        (flag_input),

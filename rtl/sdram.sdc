@@ -24,14 +24,50 @@ set_multicycle_path -setup -end \
   -rise_to [get_clocks {emu|pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}] 2
 
 # Clock domains (PLL outputs): general[0]=clk_sys 96, [1]=clk_sdram 96, [2]=clk_snd 12,
-# [3]=clk_cpu 24. The CPU (clk_cpu) crosses to memsys/SDRAM/video (clk_sys) through the
-# yunit_mem_cdc 2-FF synchronizers, and the sound board (clk_snd) crosses via the sound-
-# latch CDC. Treat the three groups as asynchronous so STA trusts the synchronizers
-# instead of trying to close the (inherently multicycle) crossing paths.
+# [3]=clk_cpu 24 (LEGACY, UNUSED since P0019). *** The CPU no longer runs on general[3]. ***
+# ROOT CAUSE of the black screen: the old design ran the CPU on a separate clk_cpu (general[3])
+# and declared it ASYNCHRONOUS, so STA never timed the CPU<->memsys crossing (yunit_mem_cdc);
+# the fitter routed those paths freely and they failed on real silicon while passing zero-delay
+# sim. FIX (P0019): run the CPU on clk_sys (general[0]) gated by a 1-in-4 clock-enable (cpu_ce),
+# so the whole CPU<->memsys interface is a SINGLE-CLOCK path STA times natively -- no async CDC.
+# general[3] now clocks nothing; keeping it in a group is vacuous but harmless. clk_snd
+# (general[2], 12 MHz) keeps its own domain (its sound-latch CDC is separate).
 set_clock_groups -asynchronous \
-  -group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk emu|pll|pll_inst|altera_pll_i|general[1].gpll~PLL_OUTPUT_COUNTER|divclk}] \
-  -group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[2].gpll~PLL_OUTPUT_COUNTER|divclk}] \
-  -group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}]
+  -group [get_clocks [list \
+     {emu|pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk} \
+     {emu|pll|pll_inst|altera_pll_i|general[1].gpll~PLL_OUTPUT_COUNTER|divclk} \
+     {emu|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk} ]] \
+  -group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[2].gpll~PLL_OUTPUT_COUNTER|divclk}]
+
+# ---- CPU clock-enable multicycle (P0019) ------------------------------------------------
+# Every CPU-domain flop is gated by cpu_ce (pulses 1-in-4 clk_sys), so a value launched from a
+# CPU flop is captured by another CPU flop only on the next cpu_ce edge = 4 clk_sys later.
+# The cpu_ce domain spans THREE instances, all enumerated below (validated live against the
+# fitted netlist with quartus/ce_check.tcl -> 5287 registers, worst CPU slack -12.5 -> pass):
+#   1. the whole core + submodules  = *tms34010_core:u_core|*   (pc/regfile/divider/status_reg
+#      are children of u_core, so this one pattern covers them)
+#   2. the yunit_mem_cdc CPU-side FSM (NOT the sys-side, which runs full-rate every clk)
+#   3. the derail/reset-vector capture block in yunit_top (rd_cnt/ack_q/.../dbg_*), which I moved
+#      onto cpu_ce -- its long combinational inputs come straight off the core, so it must relax too.
+# NOTE: use ONE-LINE get_registers (space-separated patterns). A backslash-continuation INSIDE
+# the {} braces is a Tcl trap -- it mangles the pattern list so nothing matches (that was the
+# first-build -12.5ns miss). Entity:instance names are the post-sv2v Quartus form; a wrong
+# pattern matches nothing and fails LOUDLY as a setup violation.
+set cpu_regs [get_registers {*tms34010_core:u_core|* *u_memcdc|cst* *u_memcdc|req_tgl* *u_memcdc|c_ack* *u_memcdc|c_rdata* *u_memcdc|ackt_sync* *u_memcdc|p_we* *u_memcdc|p_addr* *u_memcdc|p_size* *u_memcdc|p_wdata* *wolf_top:wolf_top|rd_cnt* *wolf_top:wolf_top|ack_q* *wolf_top:wolf_top|d_started* *wolf_top:wolf_top|d_prevpc* *wolf_top:wolf_top|dbg_derailed* *wolf_top:wolf_top|dbg_culprit_pc* *wolf_top:wolf_top|dbg_culprit_instr* *wolf_top:wolf_top|dbg_derail_pc*}]
+set_multicycle_path -setup 4 -from $cpu_regs -to $cpu_regs
+set_multicycle_path -hold  3 -from $cpu_regs -to $cpu_regs
+# int1 (DMA-done LINT1 = u_dma|blit_irq): a HELD interrupt level from the full-rate memsys domain
+# into the CPU (I wired it straight in, replacing the old clk_cpu synchronizer). It is stable >> 4
+# clk_sys between service events, so relax the crossing INTO the cpu_ce domain.
+set_multicycle_path -setup 4 -from [get_registers {*u_dma|blit_irq*}] -to $cpu_regs
+set_multicycle_path -hold  3 -from [get_registers {*u_dma|blit_irq*}] -to $cpu_regs
+# DIAG_BOOT overlay: a slow diagnostic display whose pixel datapath is ce_pix-gated (1-in-12) and
+# whose inputs are stable/slow core+derail signals. Relax ALL paths INTO it. Safe because a
+# multicycle is an ANALYSIS directive only (flops still capture every clk); the sole 1-cycle-real
+# paths inside it (the toggle-detect ORs) are trivial and cannot hide a real violation. In the
+# production (non-DIAG) build u_diag2 does not exist and this matches nothing (harmless).
+set_multicycle_path -setup 3 -to [get_registers {*smashtv_diag2_overlay:u_diag2|*}]
+set_multicycle_path -hold  2 -to [get_registers {*smashtv_diag2_overlay:u_diag2|*}]
 
 # yunit_mem field-engine (RAM/PAL/CMOS) BRAM writes are MULTICYCLE by the FSM: the
 # CPU address a_q is latched in M_IDLE and the write happens in M_HFIN, always 3

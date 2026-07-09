@@ -41,6 +41,7 @@ module tms34010_pc
   parameter logic [ADDR_WIDTH-1:0] RESET_VALUE = RESET_PC
 )(
   input  logic                            clk,
+  input  logic                            ce_cpu,   // P0019: CPU clock-enable (see tms34010_core)
   input  logic                            rst,
 
   // Absolute jump / load.
@@ -57,7 +58,7 @@ module tms34010_pc
   logic [ADDR_WIDTH-1:0] pc_q;
   logic [ADDR_WIDTH-1:0] pc_d;
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       pc_q <= RESET_VALUE;
     end else begin

@@ -40,6 +40,9 @@
   `ifndef USE_SDRAM_VRAM
     `define USE_SDRAM_VRAM
   `endif
+  `ifndef USE_SDRAM_RAM
+    `define USE_SDRAM_RAM
+  `endif
   `ifndef USE_HW_RAM
     `define USE_HW_RAM
   `endif
@@ -61,10 +64,19 @@ module wolf_memsys
   // so ROM_WORDS=0x80000 and ROM_PROG_OFF=0). Defaults keep tb_wolf_mem-style hosts.
   parameter int          ROM_WORDS    = 32'h80000,
   parameter logic [27:0] ROM_PROG_OFF = 28'h0,
+  parameter int          RAM_WORDS    = 32'h40000,   // main-RAM words -> wolf_mem. DE10 M10K FIT KNOB:
+                                                     // full 0x40000 (4Mbit=~512 M10K) exceeds BRAM; wolf_top
+                                                     // shrinks it for the 1st flash (real fix = RAM->SDRAM).
   parameter              ROM_HEX      = "umk3_maindata.hex",
   parameter              GFX_HEX      = "build/umk3_gfx.hex",
   parameter              CMOS_HEX     = "build/umk3_cmos.hex", // sim-only warm-CMOS seed
                                                               // (only used under `ifdef WOLF_CMOS_SEED)
+  // sim-only near-blit seed HEX paths (only used under `ifdef WOLF_NEARBLIT_SEED);
+  // passed straight through to wolf_mem's seed block.
+  parameter              NB_VRAM_HEX  = "../../mame-gospel/trace/nearblit/vram.hex",
+  parameter              NB_RAM_HEX   = "../../mame-gospel/trace/nearblit/ram.hex",
+  parameter              NB_PAL_HEX   = "../../mame-gospel/trace/nearblit/pal.hex",
+  parameter              NB_CMOS_HEX  = "../../mame-gospel/trace/nearblit/cmos.hex",
   // PIC status turnaround (io_r case4 bit12 assert TIMING), MAME-diffed to
   // picstat.txt: COLD = one-shot post-reset PIC-firmware boot (~865k cyc, keeps the
   // fresh-CMOS io-poll spinning through the boot-smoke window); WARM = steady-state
@@ -147,6 +159,16 @@ module wolf_memsys
   , input  logic [15:0] vsd_dout
   , input  logic        vsd_ack
 `endif
+`ifdef USE_SDRAM_RAM
+  // main-RAM SDRAM channel (from wolf_mem/ram_sdram) -> the top controller's arbiter
+  , output logic [24:0] rsd_addr
+  , output logic [15:0] rsd_din
+  , output logic [1:0]  rsd_be
+  , output logic        rsd_rd
+  , output logic        rsd_wr
+  , input  logic [15:0] rsd_dout
+  , input  logic        rsd_ack
+`endif
 `ifdef USE_HW_RAM
   // Palette write-tap -> video scanout mirror (wolf_palram, in wolf_top).
   , output logic        palv_we_a
@@ -198,8 +220,10 @@ module wolf_memsys
 `endif
 
   wolf_mem #(
-    .ROM_WORDS(ROM_WORDS), .ROM_PROG_OFF(ROM_PROG_OFF),
-    .ROM_HEX(ROM_HEX), .GFX_HEX(GFX_HEX), .CMOS_HEX(CMOS_HEX)
+    .ROM_WORDS(ROM_WORDS), .ROM_PROG_OFF(ROM_PROG_OFF), .RAM_WORDS(RAM_WORDS),
+    .ROM_HEX(ROM_HEX), .GFX_HEX(GFX_HEX), .CMOS_HEX(CMOS_HEX),
+    .NB_VRAM_HEX(NB_VRAM_HEX), .NB_RAM_HEX(NB_RAM_HEX),
+    .NB_PAL_HEX(NB_PAL_HEX), .NB_CMOS_HEX(NB_CMOS_HEX)
   ) u_mem (
     .clk(clk), .rst(rst),
     .mem_req(mem_req_m), .mem_we(mem_we), .mem_addr(mem_addr),
@@ -225,6 +249,10 @@ module wolf_memsys
     , .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack)
     , .vsd_addr(vsd_addr), .vsd_din(vsd_din), .vsd_be(vsd_be), .vsd_rd(vsd_rd), .vsd_wr(vsd_wr)
     , .vsd_dout(vsd_dout), .vsd_ack(vsd_ack)
+`endif
+`ifdef USE_SDRAM_RAM
+    , .rsd_addr(rsd_addr), .rsd_din(rsd_din), .rsd_be(rsd_be), .rsd_rd(rsd_rd), .rsd_wr(rsd_wr)
+    , .rsd_dout(rsd_dout), .rsd_ack(rsd_ack)
 `endif
 `ifdef USE_HW_RAM
     , .palv_we_a(palv_we_a), .palv_aa(palv_aa), .palv_awd(palv_awd)

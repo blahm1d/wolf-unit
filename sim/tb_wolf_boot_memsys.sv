@@ -64,8 +64,15 @@ module tb_wolf_boot_memsys;
     .lint1_in(int1)                       // P0016: DMA-done -> LINT1
   );
 
+`ifdef USE_SDRAM_RAM
+  // DISCRIMINATING GATE (DESIGN-RULES.md §5): main RAM served from a behavioral SDRAM model via ram_sdram.
+  logic [24:0] rsd_addr; logic [15:0] rsd_din, rsd_dout; logic [1:0] rsd_be; logic rsd_rd, rsd_wr, rsd_ack;
+`endif
+
   wolf_memsys #(
     .ROM_WORDS(32'h80000), .ROM_PROG_OFF(28'h0),
+    // NOTE: full-RAM default (0x40000). VERIFIED 2026-07-09: RAM_WORDS=0x20000 (the DE10 first-flash
+    // fit size) ALSO reaches the io-poll matching all 8000 golden PCs — the early boot fits reduced RAM.
     .ROM_HEX("build/umk3_maindata.hex"), .GFX_HEX("build/umk3_gfx.hex")
   ) u_sys (
     .clk(clk), .rst(rst),
@@ -82,7 +89,20 @@ module tb_wolf_boot_memsys;
     .watchdog_kick(watchdog_kick), .gfxbank_o(gfxbank_o),
     .erase_start(1'b0), .erase_row0(9'h0), .erase_lines(10'h0), .erase_busy(erase_busy),
     .blit_busy(blit_busy)
+`ifdef USE_SDRAM_RAM
+    , .rsd_addr(rsd_addr), .rsd_din(rsd_din), .rsd_be(rsd_be), .rsd_rd(rsd_rd), .rsd_wr(rsd_wr)
+    , .rsd_dout(rsd_dout), .rsd_ack(rsd_ack)
+`endif
   );
+
+`ifdef USE_SDRAM_RAM
+  // ram_sdram field engine against a behavioral SDRAM model (LATENCY=6 -> latency-tolerance proof).
+  // If ram_sdram's window/mask/RMW math is wrong, the boot's RAM values differ and the retired-PC
+  // stream diverges before 8000 (coverage: reverting to BRAM RAM makes this PASS).
+  sdram_model #(.AW(19), .LATENCY(6)) u_ram_sdram (
+    .clk(clk), .rst(rst), .addr(rsd_addr[18:0]), .din(rsd_din), .be(rsd_be),
+    .rd(rsd_rd), .wr(rsd_wr), .dout(rsd_dout), .ack(rsd_ack));
+`endif
 
   // ---- golden PC ref ----------------------------------------------------
   logic [31:0] gold [0:NGOLD_MAX-1];

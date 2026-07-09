@@ -1,18 +1,32 @@
 #!/usr/bin/env bash
-# Run the Wolf boot-BLIT milestone (real TMS34010 core + wolf_memsys + WARM CMOS
-# seed) under Questa FSE.  ./run_questa_wolf_blit.sh
+# Run the Wolf boot-BLIT milestone (real TMS34010 core + wolf_memsys, TWO-BOOT
+# battery-backed CMOS) under Questa FSE.  ./run_questa_wolf_blit.sh
 #
-# Clone of run_questa_wolf_boot.sh with two deltas:
+# Clone of run_questa_wolf_boot.sh with one delta:
 #   - TB = tb_wolf_boot_blit (drops the PC-diff golden; oracle = the first blit).
-#   - +define+WOLF_CMOS_SEED so wolf_mem $readmemh's the captured warm nvram
-#     (build/umk3_cmos.hex, from make_cmos_hex.py) over the zero-init. This macro
-#     is NOT defined by run_questa_wolf_boot.sh, so the fresh-CMOS PC-diff gate is
-#     unaffected (stays PASS 8000/8000).
+# TWO-BOOT HARNESS (2026-07-08): the hand-seeded warm-CMOS path (WOLF_CMOS_SEED
+# +define + make_cmos_hex.py) is RETIRED. The TB runs boot-1 from ZERO CMOS long
+# enough for the DUT's own FFB91AD0/AE0 code to self-stamp the CMOS-valid signature
+# 0x11E=FF/0x11F=FF (gospel boot1_cmoswrite.txt cyc~13.8k), then pulses rst WITHOUT
+# touching nvram (wolf_mem.sv nvram[] writes are not reset-gated; the zero-init is
+# initial-only = battery-backed), so boot-2 reads back its own signature at gate
+# FFB91A60 -> game path -> first blit.  No +define needed (the fresh-CMOS PC-diff
+# gate run_questa_wolf_boot.sh stays untouched, PASS 8000/8000).
 # The core needs Questa (SV struct-literals iverilog can't parse). See run_questa.sh.
 set -e
 TB="tb_wolf_boot_blit"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE="$ROOT/rtl/tms34010"
+
+# --nearblit : compile the WOLF_NEARBLIT_SEED path (seed MAME's cyc~166.3M pre-blit
+#   RAM/VRAM/PAL/CMOS + force the CPU regfile/PC/ST, then run only the ~2M-cycle
+#   tail to the factory-init blit). Default (no arg) = the fresh-CMOS two-boot flow,
+#   byte-identical to before. The seed is macro-gated OFF unless this arg is given.
+for a in "$@"; do
+  case "$a" in
+    --nearblit) EXTRA_VLOG="${EXTRA_VLOG:-} +define+WOLF_NEARBLIT_SEED" ;;
+  esac
+done
 
 # --- single-instance lock + orphan reaper + real pass/fail (nodelocked FSE) ---
 . "$(dirname "$0")/questa_lock.sh"
@@ -47,8 +61,9 @@ if ! questa_acquire; then
   exit 75   # EX_TEMPFAIL — BLOCKED, distinct from a real test FAIL. Never a fake pass.
 fi
 
-# +define+WOLF_CMOS_SEED enables the sim-only warm-CMOS $readmemh in wolf_mem.
-VLOG_FLAGS="-sv -quiet -svinputport=var +define+WOLF_CMOS_SEED ${EXTRA_VLOG:-}"
+# TWO-BOOT harness: NO WOLF_CMOS_SEED. boot-1 self-stamps the CMOS signature; the
+# rst pulse preserves nvram[] (not reset-gated) so boot-2 reads it back = warm CMOS.
+VLOG_FLAGS="-sv -quiet -svinputport=var ${EXTRA_VLOG:-}"
 
 cd "$ROOT/sim"
 rm -rf work; "$VLIB" work >/dev/null
@@ -60,7 +75,7 @@ SRC+=( "$ROOT/rtl/pkg/wolf_pkg.sv" \
        "$ROOT/rtl/wolf/wolf_pic.sv" "$ROOT/rtl/wolf/wolf_memsys.sv" \
        "$ROOT/sim/$TB.sv" )
 
-echo "compiling ${#SRC[@]} sources (+define+WOLF_CMOS_SEED) ..."
+echo "compiling ${#SRC[@]} sources (two-boot, no WOLF_CMOS_SEED) ..."
 "$VLOG" $VLOG_FLAGS "${SRC[@]}"
 
 echo "simulating $TB ..."

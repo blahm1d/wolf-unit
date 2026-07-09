@@ -1,140 +1,184 @@
-// smashtv_diag2_overlay.sv — BOOT INSTRUMENT overlay (paired with +define+DIAG_BOOT).
+// smashtv_diag2_overlay.sv — BOOT INSTRUMENT v4 (+define+DIAG_BOOT): DERAIL CAPTURE.
 //
-// The SDRAM loopback diagnostic proved SDRAM read/write works on silicon, yet the REAL
-// core still boots black + coin-dead. So the failure is in the core's USE of SDRAM (the
-// arbiter/adapter/CDC/CPU path), not the SDRAM I/O. This overlay runs the REAL yunit_top
-// but replaces its video with a boot-state readout, driven from a raster on the raw reset
-// (NOT core_rst) so it shows even when the core is wedged. One flash bisects the boot:
-//
-//   band 0 : color bars                (video/clock sanity — independent of the core)
-//   band 1 : sdram_ready               green = SDRAM power-up init completed
-//   band 2 : ~ioctl_download           green = ROM download finished (not stuck)
-//   band 3 : unp_done                  green = gfx unpack finished (core-release gate)
-//   band 4 : ~core_rst                 green = THE CORE LEFT RESET  <-- key
-//   band 5 : cpu_req live              green = the CPU is asserting mem_req (it's alive)
-//   band 6 : mem_ack live              green = memsys/arbiter is ACKing the CPU
-//   band 7 : pc live                   green = the program counter is advancing (executing)
-//
-// Reading the column tells us exactly where it dies:
-//   b4 red                         -> held in reset; b1-b3 say which gate is stuck
-//   b4 green, b5 red               -> released but CPU not requesting -> clk_cpu / CPU wedge
-//   b5 green, b6 red               -> CPU requests but memory never acks -> arbiter/adapter path
-//   b6 green, b7 red               -> memory serves but PC stuck -> bad fetch data / loop
-//   all green                      -> CPU running; black is video/palette (different bug)
-// A moving white column = raster live. "live" = signal active within ~175 ms.
+// The on-screen PC display IS our SignalTap. v4 freezes the exact moment the CPU derails
+// (PC first leaves the R_ROM code region) and paints it, so we read the wild jump straight
+// off the cab instead of guessing in sim:
+//   top strip  : color bars (video/clock sanity)
+//   status bar : GREEN = still running (not derailed yet) / RED = DERAILED (capture frozen)
+//   LED strip  : 10 boot-gate lanes (P0019) — localize WHERE boot stalls in ONE cab photo:
+//                lane0 core_rst(green=released)  1 sdram_ready  2 unp_done  3 dl-done(green=idle)
+//                lane4 no-illegal(green=clean)   5 cpu_req  6 mem_ack  7 int1  8 vblank  9 CPU_CE
+//                lanes 0-4 = steady level (green healthy / red not); lanes 5-9 = ACTIVITY
+//                (green only if the signal toggled both 0 and 1 within the frame = alive; red=stuck).
+//                Lane 9 (CPU_CE) is the P0019 crux: green proves the /4 clock-enable is pulsing.
+//   hex row 1  : RESET-VECTOR / CULPRIT PC (8 hex) — first ack'd read; FFE0F5C0 = ROM reached CPU
+//   hex row 2  : CULPRIT OPCODE (right 4 hex) — the instruction word there
+//   hex row 3  : DERAIL TARGET (8 hex) — where it jumped TO (the bad address)
+//   hex row 4  : LIVE PC       (8 hex, ~2 Hz) — where the CPU is now
+// Read the LED strip + rows off the screen -> we KNOW which permutation the cab is in.
 `default_nettype none
 module smashtv_diag2_overlay
 #(
   parameter int H_ACT=410, H_FP=6,  H_SYNC=40, H_BP=50,
   parameter int V_ACT=256, V_FP=13, V_SYNC=8,  V_BP=12
 )(
-  input  logic        clk,          // clk_sys
-  input  logic        ce_pix,
-  input  logic        rst,          // raw reset (PLL-lock / OSD reset) — NOT core_rst
-  // boot-state taps from the real core
-  input  logic        core_rst,
-  input  logic        sdram_ready,
-  input  logic        unp_done,
-  input  logic        ioctl_download,
-  input  logic        cpu_req,
-  input  logic        mem_ack,
+  input  logic        clk, ce_pix, rst,
+  input  logic        core_rst, sdram_ready, unp_done, ioctl_download,
+  input  logic        cpu_req, mem_ack, int1, vblank_irq,
+  input  logic        cpu_ce,          // P0019 /4 clock-enable pulse (liveness lane 9)
   input  logic [31:0] pc,
   input  logic        illegal,
-  // video out (feeds arcade_video in place of the core)
+  input  logic        derailed,
+  input  logic [31:0] culprit_pc,
+  input  logic [15:0] culprit_instr,
+  input  logic [31:0] derail_pc,
   output logic [7:0]  vid_r, vid_g, vid_b,
   output logic        hsync, vsync, hblank, vblank, de
 );
   localparam int H_TOTAL = H_ACT + H_FP + H_SYNC + H_BP;
   localparam int V_TOTAL = V_ACT + V_FP + V_SYNC + V_BP;
-  localparam [23:0] LIVE = 24'hFFFFFF;   // ~175 ms activity window @96 MHz
 
-  // ---- liveness detectors (activity resets a decrementing timer) --------------
-  logic [31:0] pc_q, pc_qq;
-  logic [23:0] pc_t, req_t, ack_t;
-  logic        req_q, ack_q;
+  function automatic [14:0] glyph(input [3:0] v);
+    case (v)
+      4'h0: glyph=15'b111_101_101_101_111;  4'h1: glyph=15'b010_110_010_010_111;
+      4'h2: glyph=15'b111_001_111_100_111;  4'h3: glyph=15'b111_001_111_001_111;
+      4'h4: glyph=15'b101_101_111_001_001;  4'h5: glyph=15'b111_100_111_001_111;
+      4'h6: glyph=15'b111_100_111_101_111;  4'h7: glyph=15'b111_001_001_010_010;
+      4'h8: glyph=15'b111_101_111_101_111;  4'h9: glyph=15'b111_101_111_001_111;
+      4'hA: glyph=15'b111_101_111_101_101;  4'hB: glyph=15'b110_101_110_101_110;
+      4'hC: glyph=15'b111_100_100_100_111;  4'hD: glyph=15'b110_101_101_101_110;
+      4'hE: glyph=15'b111_100_111_100_111;  default: glyph=15'b111_100_111_100_100; // F
+    endcase
+  endfunction
+  function automatic fpix(input [3:0] d, input [2:0] col, input [2:0] row);
+    logic [14:0] g; logic [2:0] rb; g=glyph(d);
+    case (row) 3'd0:rb=g[14:12]; 3'd1:rb=g[11:9]; 3'd2:rb=g[8:6]; 3'd3:rb=g[5:3]; default:rb=g[2:0]; endcase
+    fpix = (col==3'd0)?rb[2] : (col==3'd1)?rb[1] : (col==3'd2)?rb[0] : 1'b0;
+  endfunction
+
+  // slow-sampled live PC
+  logic [31:0] pc_q, pc_qq, pc_show; logic [23:0] frame; logic [11:0] hc, vc;
   always_ff @(posedge clk) begin
-    if (rst) begin
-      pc_t<=0; req_t<=0; ack_t<=0; pc_q<=0; pc_qq<=0; req_q<=0; ack_q<=0;
-    end else begin
-      pc_q <= pc; pc_qq <= pc_q;        // 2-FF sample of the clk_cpu-domain PC
-      req_q <= cpu_req; ack_q <= mem_ack;
-      pc_t  <= (pc_qq != pc_q) ? LIVE : (pc_t  ? pc_t  - 24'd1 : 24'd0);
-      req_t <= cpu_req         ? LIVE : (req_t ? req_t - 24'd1 : 24'd0);
-      ack_t <= mem_ack         ? LIVE : (ack_t ? ack_t - 24'd1 : 24'd0);
-    end
+    if (rst) begin pc_q<=0; pc_qq<=0; pc_show<=0; end
+    else begin pc_q<=pc; pc_qq<=pc_q;
+      if (frame[4:0]==5'd0 && vc==12'd0 && hc==12'd0) pc_show<=pc_qq; end
   end
-  wire pc_live  = (pc_t  != 0);
-  wire req_live = (req_t != 0);
-  wire ack_live = (ack_t != 0);
 
-  // ---- raster (raw reset, so it runs even if the core is wedged) --------------
-  logic [11:0] hc, vc; logic [23:0] frame;
   always_ff @(posedge clk) begin
     if (rst) begin hc<=0; vc<=0; frame<=0; end
     else if (ce_pix) begin
-      if (hc==H_TOTAL-1) begin
-        hc<=0;
-        if (vc==V_TOTAL-1) begin vc<=0; frame<=frame+24'd1; end else vc<=vc+12'd1;
-      end else hc<=hc+12'd1;
+      if (hc==H_TOTAL-1) begin hc<=0; if (vc==V_TOTAL-1) begin vc<=0; frame<=frame+24'd1; end else vc<=vc+12'd1; end
+      else hc<=hc+12'd1;
     end
   end
-  wire s0_de = (hc<H_ACT) && (vc<V_ACT);
-  wire s0_hb = (hc>=H_ACT);
-  wire s0_vb = (vc>=V_ACT);
-  wire s0_hs = (hc>=H_ACT+H_FP) && (hc<H_ACT+H_FP+H_SYNC);
-  wire s0_vs = (vc>=V_ACT+V_FP) && (vc<V_ACT+V_FP+V_SYNC);
+  wire s0_de=(hc<H_ACT)&&(vc<V_ACT); wire s0_hb=(hc>=H_ACT); wire s0_vb=(vc>=V_ACT);
+  wire s0_hs=(hc>=H_ACT+H_FP)&&(hc<H_ACT+H_FP+H_SYNC);
+  wire s0_vs=(vc>=V_ACT+V_FP)&&(vc<V_ACT+V_FP+V_SYNC);
 
-  // band index 0..7 by vertical eighths
-  localparam int VE = V_ACT/8;
-  wire [2:0] band = (vc <   VE) ? 3'd0 : (vc < 2*VE) ? 3'd1 : (vc < 3*VE) ? 3'd2 :
-                    (vc < 4*VE) ? 3'd3 : (vc < 5*VE) ? 3'd4 : (vc < 6*VE) ? 3'd5 :
-                    (vc < 7*VE) ? 3'd6 : 3'd7;
-
-  // per-band "good" (green) condition; band 0 is color bars (handled separately)
-  logic good;
-  always_comb begin
-    case (band)
-      3'd1: good = sdram_ready;
-      3'd2: good = ~ioctl_download;
-      3'd3: good = unp_done;
-      3'd4: good = ~core_rst;
-      3'd5: good = req_live;
-      3'd6: good = ack_live;
-      default: good = pc_live;      // band 7
-    endcase
+  // ---- boot-gate LED strip (P0019): per-frame activity detect + sticky illegal -------------
+  // Activity lanes (cpu_req/mem_ack/int1/vblank/cpu_ce) go GREEN only if the signal was seen
+  // BOTH high and low within a frame (toggling = alive); a stuck signal stays RED. cpu_ce is
+  // sampled on clk so its 1-in-4 pulse reliably registers. Steady lanes use the live level.
+  wire frame_tick = ce_pix && (hc==H_TOTAL-1) && (vc==V_TOTAL-1);
+  logic a1_req,a0_req, a1_ack,a0_ack, a1_i1,a0_i1, a1_vb,a0_vb, a1_ce,a0_ce;
+  logic alive_req, alive_ack, alive_i1, alive_vb, alive_ce, illegal_sticky;
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      a1_req<=0; a0_req<=0; a1_ack<=0; a0_ack<=0; a1_i1<=0; a0_i1<=0;
+      a1_vb<=0; a0_vb<=0; a1_ce<=0; a0_ce<=0;
+      alive_req<=0; alive_ack<=0; alive_i1<=0; alive_vb<=0; alive_ce<=0; illegal_sticky<=0;
+    end else begin
+      if (illegal)    illegal_sticky<=1'b1;
+      if (cpu_req)    a1_req<=1'b1; else a0_req<=1'b1;
+      if (mem_ack)    a1_ack<=1'b1; else a0_ack<=1'b1;
+      if (int1)       a1_i1 <=1'b1; else a0_i1 <=1'b1;
+      if (vblank_irq) a1_vb <=1'b1; else a0_vb <=1'b1;
+      if (cpu_ce)     a1_ce <=1'b1; else a0_ce <=1'b1;
+      if (frame_tick) begin
+        alive_req<=a1_req&a0_req; a1_req<=1'b0; a0_req<=1'b0;
+        alive_ack<=a1_ack&a0_ack; a1_ack<=1'b0; a0_ack<=1'b0;
+        alive_i1 <=a1_i1 &a0_i1;  a1_i1 <=1'b0; a0_i1 <=1'b0;
+        alive_vb <=a1_vb &a0_vb;  a1_vb <=1'b0; a0_vb <=1'b0;
+        alive_ce <=a1_ce &a0_ce;  a1_ce <=1'b0; a0_ce <=1'b0;
+      end
+    end
   end
-
-  // color bars for band 0
-  localparam int HE = H_ACT/8;
-  logic [7:0] cbr,cbg,cbb;
-  wire [2:0] barx = (hc <   HE) ? 3'd0 : (hc < 2*HE) ? 3'd1 : (hc < 3*HE) ? 3'd2 :
-                    (hc < 4*HE) ? 3'd3 : (hc < 5*HE) ? 3'd4 : (hc < 6*HE) ? 3'd5 :
-                    (hc < 7*HE) ? 3'd6 : 3'd7;
-  always_comb case (barx)
-    3'd0: {cbr,cbg,cbb}={8'hFF,8'hFF,8'hFF};
-    3'd1: {cbr,cbg,cbb}={8'hFF,8'hFF,8'h00};
-    3'd2: {cbr,cbg,cbb}={8'h00,8'hFF,8'hFF};
-    3'd3: {cbr,cbg,cbb}={8'h00,8'hFF,8'h00};
-    3'd4: {cbr,cbg,cbb}={8'hFF,8'h00,8'hFF};
-    3'd5: {cbr,cbg,cbb}={8'hFF,8'h00,8'h00};
-    3'd6: {cbr,cbg,cbb}={8'h00,8'h00,8'hFF};
-    default:{cbr,cbg,cbb}={8'h20,8'h20,8'h20};
+  // LED strip geometry: 10 lanes just below the status bar (vc 44..51), ~41px each w/ 2px gutter.
+  localparam int LEDW = H_ACT/10;
+  wire in_leds = (vc>=12'd44) && (vc<12'd52);
+  wire [3:0] led_lane = (hc<LEDW)?4'd0:(hc<2*LEDW)?4'd1:(hc<3*LEDW)?4'd2:(hc<4*LEDW)?4'd3:
+                        (hc<5*LEDW)?4'd4:(hc<6*LEDW)?4'd5:(hc<7*LEDW)?4'd6:(hc<8*LEDW)?4'd7:
+                        (hc<9*LEDW)?4'd8:4'd9;
+  wire [11:0] led_x = hc - (led_lane*LEDW);
+  wire led_body = (led_x>=12'd2) && (led_x < (LEDW-2));
+  logic led_good;
+  always_comb case (led_lane)
+    4'd0: led_good = ~core_rst;         // green once the boot gate releases
+    4'd1: led_good =  sdram_ready;
+    4'd2: led_good =  unp_done;
+    4'd3: led_good = ~ioctl_download;   // green once the ROM download finishes
+    4'd4: led_good = ~illegal_sticky;   // red if an illegal opcode EVER executed
+    4'd5: led_good =  alive_req;
+    4'd6: led_good =  alive_ack;
+    4'd7: led_good =  alive_i1;
+    4'd8: led_good =  alive_vb;
+    default: led_good = alive_ce;       // lane 9 = CPU_CE liveness (P0019 crux)
   endcase
 
-  wire live_col = (hc == frame[8:0]);   // moving liveness column
-  wire illmark  = illegal && (vc[2:0]==3'd0);  // faint red dither if illegal-opcode ever
+  // color bars (top eighth)
+  localparam int HE=H_ACT/8;
+  logic [7:0] cbr,cbg,cbb;
+  wire [2:0] barx=(hc<HE)?3'd0:(hc<2*HE)?3'd1:(hc<3*HE)?3'd2:(hc<4*HE)?3'd3:(hc<5*HE)?3'd4:(hc<6*HE)?3'd5:(hc<7*HE)?3'd6:3'd7;
+  always_comb case (barx)
+    3'd0:{cbr,cbg,cbb}={8'hFF,8'hFF,8'hFF}; 3'd1:{cbr,cbg,cbb}={8'hFF,8'hFF,8'h00};
+    3'd2:{cbr,cbg,cbb}={8'h00,8'hFF,8'hFF}; 3'd3:{cbr,cbg,cbb}={8'h00,8'hFF,8'h00};
+    3'd4:{cbr,cbg,cbb}={8'hFF,8'h00,8'hFF}; 3'd5:{cbr,cbg,cbb}={8'hFF,8'h00,8'h00};
+    3'd6:{cbr,cbg,cbb}={8'h00,8'h00,8'hFF}; default:{cbr,cbg,cbb}={8'h20,8'h20,8'h20};
+  endcase
+
+  // 4 hex rows: pick the row's value by vertical band
+  logic [31:0] rowval; logic in_hex; logic [11:0] ry0;
+  always_comb begin
+    in_hex=1'b0; rowval=32'd0; ry0=12'd0;
+    if      (vc>=12'd52  && vc<12'd96 ) begin in_hex=1'b1; ry0=12'd52;  rowval=culprit_pc;               end
+    else if (vc>=12'd100 && vc<12'd144) begin in_hex=1'b1; ry0=12'd100; rowval={16'h0000,culprit_instr}; end
+    else if (vc>=12'd148 && vc<12'd192) begin in_hex=1'b1; ry0=12'd148; rowval=derail_pc;                end
+    else if (vc>=12'd200 && vc<12'd244) begin in_hex=1'b1; ry0=12'd200; rowval=pc_show;                  end
+  end
+  localparam int PX0=77;
+  wire        hxin  = (hc>=PX0) && (hc<PX0+256);
+  wire [7:0]  hrx   = hc - PX0[11:0];
+  wire [2:0]  hdig  = hrx[7:5];
+  wire [1:0]  hfcol = hrx[4:3];
+  wire [11:0] hry12 = vc - ry0;         // 0..43 within the row band
+  wire [2:0]  hfrow = hry12[5:3];
+  wire [4:0]  hsh   = {2'b0,(3'd7-hdig)} << 2;
+  wire [3:0]  hnyb  = rowval >> hsh;
+  wire        hex_on= in_hex && hxin && (hfcol<2'd3) && (hfrow<3'd5) && fpix(hnyb, {1'b0,hfcol}, hfrow);
+
+  wire in_status = (vc>=12'd24) && (vc<12'd44);
+  wire live_col  = (hc == frame[8:0]);
 
   always_ff @(posedge clk) if (ce_pix) begin
     de<=s0_de; hsync<=s0_hs; vsync<=s0_vs; hblank<=s0_hb; vblank<=s0_vb;
-    if (!s0_de)          begin vid_r<=0; vid_g<=0; vid_b<=0; end
-    else if (band==3'd0) begin vid_r<=cbr; vid_g<=cbg; vid_b<=cbb; end
-    else if (live_col)   begin vid_r<=8'hFF; vid_g<=8'hFF; vid_b<=8'hFF; end
-    else begin
-      // green = good, red = bad; a thin bright line at each band top for readability
-      vid_r <= good ? 8'h00 : 8'hC0;
-      vid_g <= good ? 8'hC0 : 8'h00;
-      vid_b <= 8'h00;
+    if (!s0_de)              begin vid_r<=0; vid_g<=0; vid_b<=0; end
+    else if (vc<12'd20)      begin vid_r<=cbr; vid_g<=cbg; vid_b<=cbb; end
+    else if (live_col)       begin vid_r<=8'hFF; vid_g<=8'hFF; vid_b<=8'hFF; end
+    else if (in_status)      begin  // derailed=red, running=green
+      if (derailed) begin vid_r<=8'hC0; vid_g<=8'h00; vid_b<=8'h00; end
+      else          begin vid_r<=8'h00; vid_g<=8'hC0; vid_b<=8'h00; end
     end
+    else if (in_leds) begin         // 10 boot-gate lanes (green=good/alive, red=bad/stuck)
+      if (led_body) begin
+        if (led_good) begin vid_r<=8'h00; vid_g<=8'hE0; vid_b<=8'h00; end
+        else          begin vid_r<=8'hE0; vid_g<=8'h00; vid_b<=8'h00; end
+      end else        begin vid_r<=8'h00; vid_g<=8'h00; vid_b<=8'h00; end
+    end
+    else if (in_hex) begin
+      if (hex_on)            begin vid_r<=8'hFF; vid_g<=8'hFF; vid_b<=8'h00; end
+      else                   begin vid_r<=8'h10; vid_g<=8'h10; vid_b<=8'h30; end
+    end
+    else                     begin vid_r<=8'h08; vid_g<=8'h08; vid_b<=8'h08; end
   end
 endmodule
 `default_nettype wire

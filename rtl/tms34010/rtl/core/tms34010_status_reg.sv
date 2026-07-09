@@ -40,6 +40,7 @@ module tms34010_status_reg
   import tms34010_pkg::*;
 (
   input  logic                  clk,
+  input  logic                  ce_cpu,   // P0019: CPU clock-enable (see tms34010_core)
   input  logic                  rst,
 
   // Selective flag update from ALU/shifter.
@@ -64,7 +65,7 @@ module tms34010_status_reg
 
   logic [DATA_WIDTH-1:0] st_q;
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
     if (rst) begin
       st_q <= ST_RESET_VALUE;
     end else if (st_write_en) begin

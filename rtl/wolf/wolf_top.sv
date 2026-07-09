@@ -1,0 +1,462 @@
+// wolf_top.sv — the synthesizable Midway WOLF-unit (UMK3) core. FORK of yunit_top.sv,
+// REBASED on it to inherit the cab-proven silicon fixes VERBATIM: P0019 (CPU on `clk`+
+// cpu_ce, no async CDC), P0022 (sdram_por-domained persistent capture path), the P0020
+// 512-deep download FIFO, and the reset-vector/derail diag. Wolf deltas layered on top:
+//
+//   tms34010_core  <-> wolf_memsys (CPU + wolf_dma blitter + wolf memory map + internal
+//                      wolf_pic; SYNTHESIS externalizes gfx AND prog-ROM to SDRAM via cpu_gfx)
+//   yunit_sdram_arb + sdram_stock : all SDRAM traffic on one MT48LC16M16 word port
+//   wolf_video_top  : VRAM(SDRAM) -> line buffer -> 15-bit palette -> RGB (400x254)
+//   wolf_palram     : 32768-color palette mirror (video read port)
+//   sound (DCS/ADSP-2105) : NET-NEW, DEFERRED for the first flash (audio muted).
+//
+// Clocking: `clk` runs CPU (gated by cpu_ce) / memory / SDRAM / video; `ce_pix` gates the
+// raster. clk_snd / rst_pon are unused this phase (DCS deferred).
+`default_nettype none
+module wolf_top
+  import yunit_pkg::*;
+  import tms34010_pkg::*;
+#(
+  parameter ROM_HEX = "umk3_maindata.hex",
+  // video geometry — WOLF (UMK3): 400x254, 34010-programmed raster (wolf_video)
+  parameter int H_ACT=400, H_FP=48, H_SYNC=58, H_BP=0,
+  parameter int V_ACT=254, V_FP=18, V_SYNC=17, V_BP=0,
+  parameter int DISP_ROW0=0,
+  // SDRAM word-address map. WOLF prog ROM is 0x80000 words (u54/u63) vs the Y-unit donor's
+  // 0x20000, spanning [0xC0000,0x140000) -> VRAM MUST sit ABOVE it. The donor's 0xE0000
+  // would land INSIDE the wolf prog ROM and the blitter/scanout would corrupt program code
+  // (the classic fork size-constant bug). Map:
+  //   gfx  [0x000000,0x0C0000)   (GFX_BYTES 0x180000 B; deferred/empty on the 1st flash)
+  //   rom  [0x0C0000,0x140000)   (ROM_WORDS 0x80000; wolf_mem SDRAM_ROMB = GFX_PIXELS 0x180000)
+  //   vram [0x140000,0x180000)   (0x40000 W; scan_addr[17:0])
+  //   ram  [0x180000,0x1C0000)   (0x40000 W; main RAM in SDRAM under USE_SDRAM_RAM — off BRAM)
+  parameter [24:0] GFXW_BASE = 25'h000000,
+  parameter [24:0] ROMW_BASE = 25'h0C0000,
+  parameter [24:0] VRAMW_BASE= 25'h140000,
+  parameter [24:0] RAMW_BASE = 25'h180000,
+  parameter [23:0] GFX_BYTES = 24'h180000,       // == wolf_mem SDRAM_ROMB (cgfx gfx/rom split)
+  parameter [24:0] SCRATCH_WBASE = 25'h120000,   // (unused: wolf 1st flash defers the gfx unpack)
+  parameter [23:0] PLANE_WORDS   = 24'h30000     // (unused, as above)
+)(
+  input  logic        clk,        // core clock (memory + SDRAM + video logic), ~96 MHz
+  input  logic        clk_cpu,    // UNUSED since P0019: the CPU now runs on `clk` gated by a
+                                   // 1-in-4 clock-enable (cpu_ce) instead of this async /4 tap.
+                                   // Port kept so the emu wiring is unchanged (easy revert).
+  input  logic        ce_pix,     // pixel-clock enable (video raster)
+  input  logic        clk_snd,    // ~12 MHz sound-board clock
+  input  logic        rst,        // core reset (active high)
+  input  logic        rst_pon,    // power-on reset (sound board full init)
+  input  logic        sdram_por,  // P0022: TRUE power-on (synchronized ~locked) for the PERSISTENT
+                                  // SDRAM/download subsystem. Unlike `rst`/`rst_pon` it is LOW during
+                                  // any ROM download (which always follows PLL lock), so the capture
+                                  // path (FIFO+arb+adapter+phy) keeps running even if the framework
+                                  // holds RESET high across the download -> the black-screen root cause.
+
+  input  logic [63:0] inputs,     // {DSW, IN2, IN1, IN0}, active-low
+
+  // ioctl ROM download -> SDRAM word writes (gfx@GFXW_BASE, prog ROM@ROMW_BASE).
+  // The MRA/loader presents a linear WORD address matching the SDRAM layout.
+  input  logic        ioctl_download,  // held high during ROM load (holds the CPU in reset)
+  input  logic        ioctl_wr,
+  input  logic [24:0] ioctl_addr,   // SDRAM word address (gfx planes -> scratch, prog ROM)
+  input  logic [15:0] ioctl_dout,
+  input  logic [1:0]  ioctl_be,     // byte lane(s): 11=packed plane word, 01/10=interleaved ROM
+  output logic        ioctl_wait,
+
+  // MRA sound-ROM download (BYTE stream, clk domain). addr[17:16]=chip (0=U4 1=U19
+  // 2=U20), addr[15:0]=byte within the 64KB chip. Routed to the CVSD board's BRAMs.
+  input  logic        snd_dl_wr,
+  input  logic [17:0] snd_dl_addr,
+  input  logic [7:0]  snd_dl_data,
+
+  // SDRAM (MT48LC16M16) pins
+  inout  wire  [15:0] SDRAM_DQ,
+  output logic [12:0] SDRAM_A,
+  output logic [1:0]  SDRAM_BA,
+  output logic        SDRAM_DQML, SDRAM_DQMH,
+  output logic        SDRAM_nCS, SDRAM_nRAS, SDRAM_nCAS, SDRAM_nWE,
+  output logic        SDRAM_CKE,
+  // NOTE: SDRAM_CLK is NOT a port here — the emu forwards it from clk_sdram (outclk_1,
+  // -3515ps) directly to the pin, matching rtl/sdram.sdc (general[1]) and the proven
+  // tecmo/jtframe cores. Keeping it out of the core avoids double-driving the pin.
+
+  // HPS DDR3 (f2h_sdram1) Avalon master. Ports are UNCONDITIONAL (the emu is Quartus-native,
+  // NOT sv2v'd, so it cannot see USE_DDR3_VRAM) — under USE_DDR3_VRAM they carry VRAM traffic;
+  // otherwise they are tied off to 0 inside. DDRAM_CLK is driven by the emu (= clk_sys, no CDC).
+  output logic [28:0] DDRAM_ADDR,
+  output logic [7:0]  DDRAM_BURSTCNT,
+  output logic        DDRAM_RD,
+  output logic [63:0] DDRAM_DIN,
+  output logic [7:0]  DDRAM_BE,
+  output logic        DDRAM_WE,
+  input  logic        DDRAM_BUSY,
+  input  logic [63:0] DDRAM_DOUT,
+  input  logic        DDRAM_DOUT_READY,
+
+  // video out
+  output logic [7:0]  vid_r, vid_g, vid_b,
+  output logic        hsync, vsync, hblank, vblank, de,
+
+  // audio out (signed PCM)
+  output logic signed [15:0] audio_l, audio_r,
+
+  // debug
+  output logic [31:0] pc_dbg,
+  output logic        illegal_dbg,
+  // boot-instrument taps (observability only; read by the DIAG_BOOT overlay). Unconnected
+  // in the normal build — pure outputs, no behavioral effect.
+  output logic        dbg_core_rst,
+  output logic        dbg_sdram_ready,
+  output logic        dbg_unp_done,
+  output logic        dbg_cpu_req,
+  output logic        dbg_mem_ack,
+  output logic        dbg_int1,
+  output logic        dbg_vblank_irq,
+  output logic        dbg_cpu_ce,          // P0019: CPU clock-enable pulse (liveness tap for the
+                                           // DIAG_BOOT overlay — proves the /4 CE is actually pulsing)
+  // derail capture (frozen at the FIRST time the PC leaves R_ROM = the wild jump)
+  output logic        dbg_derailed,
+  output logic [31:0] dbg_culprit_pc,     // last valid code PC = the instruction that jumped
+  output logic [15:0] dbg_culprit_instr,  // opcode at the culprit
+  output logic [31:0] dbg_derail_pc,       // where it jumped TO (the bad target)
+  // P0020 download audit: dropped vs accepted FIFO pushes (see the iol_* block below).
+  output logic [31:0] dbg_iol_drop,        // # download words DROPPED on FIFO overflow (>0 = hps_io outran backpressure)
+  output logic [31:0] dbg_iol_wrs          // # download words ACCEPTED into the FIFO (should reach ~0xD0000)
+);
+  // Hold the CPU / memory / video in reset until the SDRAM controller has finished
+  // its power-up init (the real MiSTer pattern: the core waits for SDRAM ready +
+  // ROM load). Without this the CPU's first fetch rises DURING init and the phy's
+  // rising-edge accept misses it -> the held request deadlocks. The SDRAM phy +
+  // arbiter run on the raw `rst` so init can proceed while the core is held.
+  // sdram_ready is driven by the stock-SDRAM adapter (sticky: it latches the controller's
+  // first `ready` = power-up init complete). The adapter + sdram_stock run on raw `rst`.
+  logic sdram_ready;
+  // Boot-time SDRAM scratch for the raw gfx planes (see yunit_gfx_unpack): plane0 @
+  // SCRATCH_WBASE, plane1 @ +PLANE_WORDS, plane2 @ +2*PLANE_WORDS (module parameters).
+  // unp_done: gfx unpack complete. 1 in sim (the tb preloads flat gfx directly);
+  // in synth it rises only after the boot-time planar->flat pass finishes.
+  logic unp_done;
+  // Hold the core during ROM download AND the subsequent gfx-unpack pass: SDRAM stays
+  // initialized (ready) so the ioctl/unpack channels can write it, while the CPU/video
+  // wait until the ROMs are loaded and the gfx is unpacked.
+  wire  core_rst = rst | ~sdram_ready | ioctl_download | ~unp_done;
+
+  // ---- CPU on clk + clock-enable (P0019: NO separate async clk_cpu) -----------
+  // HISTORY: the CPU used to run on a separate clk_cpu (~24 MHz) PLL tap, with
+  // yunit_mem_cdc as a real clock-domain crossing to memsys (clk 96 MHz). That
+  // passed zero-delay sim but FAILED on silicon. clk_cpu is clk/4 from the SAME PLL
+  // (phase-locked, NOT truly async), yet the SDC declared it asynchronous, so STA
+  // never timed the CPU<->memsys crossing and the fitter routed those paths freely
+  // -> the CPU read back garbage for its reset vector on the cab while the live PC
+  // (clk-sampled) marched. FIX: run the CPU on `clk` gated by a 1-in-4 clock-enable
+  // (cpu_ce) so it advances at the identical ~24 MHz rate but on a SINGLE clock.
+  // The CDC's cpu-side FSM is gated by the SAME cpu_ce (its clk_cpu port is driven
+  // by clk), so the 2-phase toggle handshake is behaviorally identical to the proven
+  // /4-clock sim, but now single-clock: STA times everything and no metastability is
+  // possible. The long CPU combinational path (~30 MHz max) gets 4 clk periods via a
+  // 4:1 multicycle in rtl/sdram.sdc (cpu_ce -> memsys and back).
+  logic [1:0] ce_div;
+  always_ff @(posedge clk) if (rst) ce_div <= 2'd0; else ce_div <= ce_div + 2'd1;
+  wire cpu_ce = (ce_div == 2'd0);          // 1 clk-wide pulse every 4th clk = ~24 MHz
+
+  // Reset synchronizer into clk, shared by the core AND the CDC (both single-clock now).
+  // core_rst is a raw combinational term; reclocking its deassertion into clk gives clean
+  // recovery/removal on all CPU-side flops. memsys/arb keep raw core_rst (never crossed).
+  logic core_rst_sys_m, core_rst_sys;
+  always_ff @(posedge clk) begin core_rst_sys_m <= core_rst; core_rst_sys <= core_rst_sys_m; end
+  // int1 (DMA-done LINT1, the blit-queue pump) is generated by u_sys on clk — already in
+  // the CPU's clock domain now, so it drives the core directly (sampled on cpu_ce edges).
+  logic int1;
+
+  // CPU memory interface (clk, advanced by cpu_ce)
+  logic cpu_req, cpu_we; logic [ADDR_WIDTH-1:0] cpu_addr; logic [FIELD_SIZE_WIDTH-1:0] cpu_size;
+  logic [DATA_WIDTH-1:0] cpu_wdata, cpu_rdata; logic cpu_ack;
+  core_state_t state_w; instr_word_t instr_w;
+
+  tms34010_core u_core (
+    .clk(clk), .ce_cpu(cpu_ce), .rst(core_rst_sys),
+    .mem_req(cpu_req), .mem_we(cpu_we), .mem_addr(cpu_addr), .mem_size(cpu_size),
+    .mem_wdata(cpu_wdata), .mem_rdata(cpu_rdata), .mem_ack(cpu_ack),
+    .state_o(state_w), .pc_o(pc_dbg), .instr_word_o(instr_w),
+    .illegal_opcode_o(illegal_dbg), .lint1_in(int1));
+
+  // memsys-domain memory interface (clk); fed by the CDC's memsys side
+  logic mem_req, mem_we; logic [ADDR_WIDTH-1:0] mem_addr; logic [FIELD_SIZE_WIDTH-1:0] mem_size;
+  logic [DATA_WIDTH-1:0] mem_wdata, mem_rdata; logic mem_ack;
+
+  yunit_mem_cdc #(.AW(ADDR_WIDTH), .DW(DATA_WIDTH), .SW(FIELD_SIZE_WIDTH)) u_memcdc (
+    .clk_cpu(clk), .ce_cpu(cpu_ce), .rst_cpu(core_rst_sys),
+    .c_req(cpu_req), .c_we(cpu_we), .c_addr(cpu_addr), .c_size(cpu_size), .c_wdata(cpu_wdata),
+    .c_ack(cpu_ack), .c_rdata(cpu_rdata),
+    .clk_sys(clk), .rst_sys(core_rst_sys),
+    .m_req(mem_req), .m_we(mem_we), .m_addr(mem_addr), .m_size(mem_size), .m_wdata(mem_wdata),
+    .m_rdata(mem_rdata), .m_ack(mem_ack));
+
+  // ---- memsys external channels ----------------------------------------------
+  logic        src_req;  logic [31:0] src_addr;  logic [7:0] src_data;  logic src_ack;   // wolf: 32-bit gfx src
+  logic        cgfx_rd;  logic [23:0] cgfx_addr; logic [7:0] cgfx_data; logic cgfx_ack;
+  logic        scan_req; logic [17:0] scan_addr; logic [15:0] scan_data; logic scan_ack;
+  // WOLF 1st flash: VRAM on SDRAM (DDR3 deferred). Declare the vsd channel + tie the DDR3
+  // master off (wolf_memsys owns VRAM over the SDRAM arb; the DDR3 port is wired to the HPS
+  // by the emu but carries nothing this phase).
+  logic [24:0] vsd_addr; logic [15:0] vsd_din, vsd_dout; logic [1:0] vsd_be;
+  logic        vsd_rd, vsd_wr, vsd_ack;
+  // main-RAM SDRAM channel (USE_SDRAM_RAM: the 4 Mbit RAM lives in SDRAM @RAMW_BASE, not BRAM)
+  logic [24:0] rsd_addr; logic [15:0] rsd_din, rsd_dout; logic [1:0] rsd_be;
+  logic        rsd_rd, rsd_wr, rsd_ack;
+  assign DDRAM_ADDR=29'd0; assign DDRAM_BURSTCNT=8'd0; assign DDRAM_RD=1'b0;
+  assign DDRAM_DIN=64'd0;  assign DDRAM_BE=8'd0;       assign DDRAM_WE=1'b0;
+  logic        erase_busy, blit_busy;
+  // palette write-tap (wolf: 15-bit palette index, 32768-color)
+  logic        palv_we_a, palv_we_b; logic [14:0] palv_aa, palv_ba; logic [15:0] palv_awd, palv_bwd;
+
+  // autoerase: whole-frame sweep triggered at vblank (post-scanout model, frame-
+  // gate verified). row0 = DISP_ROW0, lines = V_ACT.
+  logic vblank_irq;
+
+  // Full 0x40000-word (4 Mbit) main RAM — now lives in SDRAM (USE_SDRAM_RAM, auto-on under SYNTHESIS
+  // in wolf_mem/wolf_memsys), so it no longer has to fit BRAM. wolf_mem's ram_sdram sequences the
+  // field RMW onto the rsd_* channel below → the SDRAM arbiter @RAMW_BASE. (Measured demand ~4.3 MB/s
+  // — trivial vs the ~120 MB/s burst ceiling; ~22% CPU stall is the ship-and-measure tradeoff.)
+  wolf_memsys #(.ROM_HEX(ROM_HEX), .RAM_WORDS(32'h40000)) u_sys (
+    .clk(clk), .rst(core_rst),
+    .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size),
+    .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
+    .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
+    .inputs(inputs), .int1(int1),
+    // DCS sound: DEFERRED (first flash) -> write taps open, read taps tied 0
+    .snd_data_wr(), .snd_data_o(), .snd_reset(),
+    .snd_rdata(8'h00), .snd_stat(16'h0000),
+    // Security PIC: wolf_memsys has an INTERNAL wolf_pic; external ports tied off (cf. boot TB).
+    .pic_wr(), .pic_wdata(), .pic_reset(),
+    .pic_rdata(8'h00), .pic_status(4'h0),
+    .watchdog_kick(),
+    .gfxbank_o(),                                    // gfx deferred -> quadrant select unused
+    // autoerase INERT on Wolf (no autoerase_line — VRAM clears via explicit DMA fills). The
+    // SDRAM VRAM backend (vram_sdram_top) has NO internal autoerase enable gate, so the CALLER
+    // must tie the trigger off; else a full sweep wipes VRAM with pattern rows 510/511 AND steals
+    // SDRAM bandwidth EVERY vblank (scanout-starvation class). Matches all 4 wolf TBs.
+    .erase_start(1'b0), .erase_row0(9'd0), .erase_lines(10'd0),
+    .erase_busy(erase_busy), .blit_busy(blit_busy),
+    // external gfx/ROM read (CPU gfx window) — serves BOTH gfx (empty, deferred) AND prog ROM
+    .cpu_gfx_rd(cgfx_rd), .cpu_gfx_raddr(cgfx_addr), .cpu_gfx_rdata(cgfx_data), .cpu_gfx_rack(cgfx_ack),
+    // VRAM SDRAM channel + video scanout (memsys's fb_ack is internal — not a port)
+    .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
+    .vsd_addr(vsd_addr), .vsd_din(vsd_din), .vsd_be(vsd_be), .vsd_rd(vsd_rd), .vsd_wr(vsd_wr),
+    .vsd_dout(vsd_dout), .vsd_ack(vsd_ack),
+    // main-RAM SDRAM channel (USE_SDRAM_RAM)
+    .rsd_addr(rsd_addr), .rsd_din(rsd_din), .rsd_be(rsd_be), .rsd_rd(rsd_rd), .rsd_wr(rsd_wr),
+    .rsd_dout(rsd_dout), .rsd_ack(rsd_ack),
+    // palette write-tap (15-bit index)
+    .palv_we_a(palv_we_a), .palv_aa(palv_aa), .palv_awd(palv_awd),
+    .palv_we_b(palv_we_b), .palv_ba(palv_ba), .palv_bwd(palv_bwd));
+
+  // ---- video subsystem -------------------------------------------------------
+  logic [14:0] pal_raddr; logic [15:0] pal_rdata;
+  wolf_video_top #(
+    .H_ACT(H_ACT), .H_FP(H_FP), .H_SYNC(H_SYNC), .H_BP(H_BP),
+    .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP),
+    .NCOL(H_ACT)                       // prefetch only the visible cols/row (bandwidth)
+  ) u_video (
+    .clk(clk), .rst(core_rst), .ce_pix(ce_pix), .disp_row0('0),   // first flash: single buffer (double-buffer deferred)
+    .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
+    .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
+    .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
+    .hsync(hsync), .vsync(vsync), .hblank(hblank), .vblank(vblank), .de(de),
+    .vblank_irq(vblank_irq));
+
+  // ---- palette mirror (video read port) --------------------------------------
+  wolf_palram #(.AW(15)) u_pal (
+    .clk(clk), .rst(core_rst),
+    .we_a(palv_we_a), .aa(palv_aa), .awd(palv_awd),
+    .we_b(palv_we_b), .ba(palv_ba), .bwd(palv_bwd),
+    .raddr(pal_raddr), .rdata(pal_rdata));
+
+  // ---- SDRAM arbiter + physical controller -----------------------------------
+  logic [24:0] sd_addr; logic [15:0] sd_din, sd_dout; logic [1:0] sd_be; logic sd_rd, sd_wr, sd_ack;
+  logic        iol_ack;
+
+  // ioctl SDRAM-write path + HPS backpressure via a FIFO. hps_io does NOT gate its byte
+  // stream on ioctl_wait — the ARM polls ioctl_wait (HPS_BUS[37]) and pauses with a ROUND-
+  // TRIP LATENCY of many clks (bus + software). Meanwhile sdram_stock writes each ROM byte
+  // slowly (ACTIVATE+WRITE+auto-precharge, ~12 clk). During that latency MANY bytes arrive:
+  // a single latch (or a 1-deep skid) DROPS them — measured with +IOLSTRESS: 33% lost at
+  // latency 2, 50% at 3, 72% at 6 -> Swiss-cheesed program ROM -> the CPU reads ~0 and
+  // marches from 0 (the exact cab capture). So buffer the download in a FIFO deep enough to
+  // absorb the HPS round-trip, and assert ioctl_wait at a high-water mark that leaves enough
+  // headroom for the still-in-flight bytes. (+IOLSTRESS shows this FIFO loses 0 up to L~256.)
+  localparam int IOL_AW  = 9;                       // 512-deep
+  localparam int IOL_HWM = 256;                     // wait high-water mark (256 slots headroom)
+  logic [42:0] iol_fifo [0:(1<<IOL_AW)-1];          // {addr[24:0], din[15:0], be[1:0]}
+  logic [IOL_AW:0] iol_wp, iol_rp;
+  wire  [IOL_AW:0] iol_occ   = iol_wp - iol_rp;
+  wire             iol_full  = (iol_occ == (1<<IOL_AW));
+  wire             iol_empty = (iol_wp == iol_rp);
+  logic        iol_hold;
+  logic [24:0] iol_addr_r; logic [15:0] iol_din_r; logic [1:0] iol_be_r;
+  // P0020 download audit: dbg_iol_drop counts pushes DROPPED on FIFO overflow (should be 0 if
+  // ioctl_wait backpressure holds); dbg_iol_wrs counts pushes ACCEPTED (should reach the total
+  // FIFO-bound download word count ~0xD0000). Displayed on the DIAG_BOOT overlay to prove/refute
+  // "the program ROM reads 0 because the download drops words on real hps_io latency".
+  logic [31:0] iol_drop_cnt, iol_wr_cnt;
+  always_ff @(posedge clk) begin
+    if (sdram_por) begin iol_wp <= '0; iol_rp <= '0; iol_hold <= 1'b0; iol_drop_cnt <= '0; iol_wr_cnt <= '0; end
+    else begin
+      // PUSH a download word (dropped only on true overflow — prevented by ioctl_wait)
+      if (ioctl_wr && !iol_full) begin
+        iol_fifo[iol_wp[IOL_AW-1:0]] <= {ioctl_addr, ioctl_dout, ioctl_be};
+        iol_wp <= iol_wp + 1'b1;
+        iol_wr_cnt <= iol_wr_cnt + 1'b1;                 // accepted push
+      end
+      else if (ioctl_wr && iol_full) iol_drop_cnt <= iol_drop_cnt + 1'b1;  // OVERFLOW DROP
+      // DRAIN: free the live slot on ack; (re)load it from the FIFO whenever it is free
+      if (iol_hold && iol_ack) iol_hold <= 1'b0;
+      if ((!iol_hold || (iol_hold && iol_ack)) && !iol_empty) begin
+        {iol_addr_r, iol_din_r, iol_be_r} <= iol_fifo[iol_rp[IOL_AW-1:0]];
+        iol_hold <= 1'b1;
+        iol_rp   <= iol_rp + 1'b1;
+      end
+    end
+  end
+  assign ioctl_wait = (iol_occ >= IOL_HWM[IOL_AW:0]);
+
+  // gfx-unpack master (boot only). unp_rd/wr/addr/din come FROM the unpack FSM; its
+  // dout/ack are driven from the shared boot iol channel below.
+  logic        unp_rd, unp_wr, unp_ack;
+  logic [24:0] unp_addr; logic [15:0] unp_din, unp_dout;
+
+  // Boot SDRAM channel = ioctl download (write, via the iol_hold latch) MUXED WITH the
+  // gfx-unpack (rd+wr) — disjoint in time (download drains, THEN unpack runs; the unpack
+  // start is gated on iol_hold==0 below). Folding them into the arbiter's single iol
+  // channel keeps the run-time sd_addr mux 4-way (was 5 with a separate unp channel),
+  // shortening the scan_req -> SDRAM_A address path.
+  wire        boot_unp   = unp_rd | unp_wr;
+  wire        b_iol_rd   = unp_rd;
+  wire        b_iol_wr   = boot_unp ? unp_wr   : iol_hold;
+  wire [24:0] b_iol_addr = boot_unp ? unp_addr : iol_addr_r;
+  wire [15:0] b_iol_din  = boot_unp ? unp_din  : iol_din_r;
+  wire [1:0]  b_iol_be   = boot_unp ? 2'b11    : iol_be_r;
+  wire [15:0] iol_dout;
+  assign unp_dout = iol_dout;
+  assign unp_ack  = iol_ack & boot_unp;
+
+  yunit_sdram_arb #(
+    .SD_AW(25), .GFXW_BASE(GFXW_BASE), .ROMW_BASE(ROMW_BASE),
+    .VRAMW_BASE(VRAMW_BASE), .RAMW_BASE(RAMW_BASE), .GFX_BYTES(GFX_BYTES)
+  ) u_arb (
+    .clk(clk), .rst(sdram_por),                 // P0022: persistent SDRAM subsystem -> POR, not core rst
+`ifdef USE_DDR3_VRAM
+    // VRAM moved to DDR3 -> the SDRAM arbiter's VRAM channel is unused (this is the whole point:
+    // SDRAM now serves only cgfx/prog-ROM/boot-IOL, so scanout no longer starves the CPU).
+    .vsd_addr(25'd0), .vsd_din(16'd0), .vsd_be(2'd0), .vsd_rd(1'b0), .vsd_wr(1'b0),
+    .vsd_dout(), .vsd_ack(),
+`else
+    .vsd_addr(vsd_addr), .vsd_din(vsd_din), .vsd_be(vsd_be), .vsd_rd(vsd_rd), .vsd_wr(vsd_wr),
+    .vsd_dout(vsd_dout), .vsd_ack(vsd_ack),
+`endif
+    // main-RAM SDRAM channel (USE_SDRAM_RAM) — RAM stays on SDRAM even under USE_DDR3_VRAM
+    .rsd_addr(rsd_addr), .rsd_din(rsd_din), .rsd_be(rsd_be), .rsd_rd(rsd_rd), .rsd_wr(rsd_wr),
+    .rsd_dout(rsd_dout), .rsd_ack(rsd_ack),
+    .cgfx_rd(cgfx_rd), .cgfx_addr(cgfx_addr), .cgfx_data(cgfx_data), .cgfx_ack(cgfx_ack),
+    .src_rd(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
+    .iol_rd(b_iol_rd), .iol_wr(b_iol_wr), .iol_addr(b_iol_addr), .iol_din(b_iol_din),
+    .iol_be(b_iol_be), .iol_dout(iol_dout), .iol_ack(iol_ack),
+    .sd_addr(sd_addr), .sd_din(sd_din), .sd_be(sd_be), .sd_rd(sd_rd), .sd_wr(sd_wr),
+    .sd_dout(sd_dout), .sd_ack(sd_ack));
+
+  // ---- gfx planar->flat unpack (boot only) -----------------------------------
+  // Synth: run the pass once when the ROM download drops, holding the core (via
+  // unp_done) until it completes. Sim: the tb preloads the flat gfx directly, so we
+  // tie unp_done=1 and leave the unp channel idle (identical to the proven boot tb).
+  // WOLF first flash: DISABLE the gfx unpack. yunit_gfx_unpack is Y-unit-specific (its
+  // planar->flat encoding); wolf's gfx format differs AND gfx is DEFERRED (empty gfx SDRAM
+  // region), so running it would be wrong and pointless — worse, its SCRATCH base now sits
+  // inside the wolf prog ROM. Tie unp_done=1 (the core boots as soon as the prog-ROM download
+  // drains + SDRAM is ready) and leave the unp channel idle. A wolf-specific unpack lands when
+  // gfx is wired in a later phase.
+  assign unp_done = 1'b1;
+  assign unp_rd = 1'b0; assign unp_wr = 1'b0; assign unp_addr = 25'd0; assign unp_din = 16'd0;
+
+  // ---- stock SDRAM controller (Sorgelig) + arbiter adapter ----------------------
+  // Replaces the hand-rolled sdram_phy. The stock controller forwards SDRAM_CLK via a DDIO
+  // I/O cell (not a fabric assign) and uses the DE10-proven CAS-latency read capture — the
+  // fix for reads landing in the wrong window on real silicon. The adapter bridges the
+  // arbiter's held sd_rd/sd_wr/ack handshake to the controller's edge we/rd + `ready` level.
+  // `init`=rst (level high during reset); the controller runs its power-up sequence when it
+  // drops. sdram_ready comes from the adapter (latches the controller's first ready).
+  logic [24:0] ctl_addr; logic [15:0] ctl_din, ctl_dout; logic [1:0] ctl_wtbt;
+  logic        ctl_rd, ctl_we, ctl_ready;
+
+  yunit_sdram_adapter u_sdadapt (
+    .clk(clk), .rst(sdram_por),                 // P0022: persistent SDRAM subsystem -> POR, not core rst
+    .sd_addr(sd_addr), .sd_din(sd_din), .sd_be(sd_be), .sd_rd(sd_rd), .sd_wr(sd_wr),
+    .sd_dout(sd_dout), .sd_ack(sd_ack), .sdram_ready(sdram_ready),
+    .ctl_addr(ctl_addr), .ctl_din(ctl_din), .ctl_wtbt(ctl_wtbt),
+    .ctl_rd(ctl_rd), .ctl_we(ctl_we), .ctl_dout(ctl_dout), .ctl_ready(ctl_ready));
+
+  sdram_stock u_sdram (
+    .init(sdram_por), .clk(clk),                // P0022: SDRAM inits once at true power-on, not core rst
+    .addr(ctl_addr), .din(ctl_din), .wtbt(ctl_wtbt), .we(ctl_we), .rd(ctl_rd),
+    .dout(ctl_dout), .ready(ctl_ready),
+    .SDRAM_DQ(SDRAM_DQ), .SDRAM_A(SDRAM_A), .SDRAM_BA(SDRAM_BA),
+    .SDRAM_DQML(SDRAM_DQML), .SDRAM_DQMH(SDRAM_DQMH),
+    .SDRAM_nCS(SDRAM_nCS), .SDRAM_nRAS(SDRAM_nRAS), .SDRAM_nCAS(SDRAM_nCAS),
+    .SDRAM_nWE(SDRAM_nWE), .SDRAM_CKE(SDRAM_CKE));
+
+  // ---- sound: DCS (ADSP-2105) DEFERRED for the WOLF first flash — audio muted -----
+  // Wolf's sound is the net-new DCS, not the Y-unit CVSD. It is not wired for the first
+  // flash: wolf_memsys's snd_* taps are open and audio is silent. clk_snd / snd_dl_* /
+  // rst_pon remain unused inputs (kept so the emu wiring is unchanged).
+  assign audio_l = '0;
+  assign audio_r = '0;
+
+  // ---- boot-instrument taps (DIAG_BOOT overlay reads these; harmless in normal build) ----
+  assign dbg_core_rst    = core_rst;
+  assign dbg_sdram_ready = sdram_ready;
+  assign dbg_unp_done    = unp_done;
+  assign dbg_cpu_req     = cpu_req;
+  assign dbg_mem_ack     = mem_ack;
+  assign dbg_int1        = int1;         // DMA-done interrupt to the CPU (blit-queue pump)
+  assign dbg_vblank_irq  = vblank_irq;   // display/vblank interrupt (per-frame)
+  assign dbg_cpu_ce      = cpu_ce;       // P0019: /4 CPU clock-enable pulse (liveness)
+  assign dbg_iol_drop    = iol_drop_cnt; // P0020: download words dropped on FIFO overflow
+  assign dbg_iol_wrs     = iol_wr_cnt;   // P0020: download words accepted into the FIFO
+
+  // ---- COMBINED reset-vector + derail capture (clk + cpu_ce, i.e. the CPU's step) -------
+  // After the FIFO download fix, answer BOTH questions in one flash. Overlay 4 hex rows:
+  //   row1 dbg_culprit_pc    = RESET-VECTOR VALUE the CPU read (first ack'd read).
+  //                            FFE0F5C0 => ROM finally LANDED + CPU reads it (download fixed);
+  //                            0000/garbage => ROM still not reaching the CPU (download or read).
+  //   row2 dbg_culprit_instr = derail CULPRIT PC[15:0] (last valid code PC before it jumped)
+  //   row3 dbg_derail_pc     = derail TARGET (where PC jumped OUT of the R_ROM code region)
+  //   row4 (overlay live PC) = where the CPU is NOW
+  //   status: GREEN = running / not derailed (if PC advances in-region, CPU runs -> video bug);
+  //           RED   = derailed (rows 2/3 show the death site).
+  logic [1:0]  rd_cnt;
+  logic        ack_q;
+  logic        d_started;
+  logic [31:0] d_prevpc;
+  always_ff @(posedge clk) if (cpu_ce) begin
+    if (core_rst_sys) begin
+      dbg_derailed<=1'b0; rd_cnt<=2'd0; ack_q<=1'b0; d_started<=1'b0; d_prevpc<=32'hFFFFFFFF;
+      dbg_culprit_pc<=32'hDEADBEEF; dbg_culprit_instr<=16'hDEAD; dbg_derail_pc<=32'hDEADBEEF;
+    end else begin
+      // (A) RESET-VECTOR value = the FIRST ack'd read (row1: did the ROM land?)
+      ack_q <= cpu_ack;
+      if (cpu_ack && !ack_q && !cpu_we && rd_cnt==2'd0) begin
+        dbg_culprit_pc <= cpu_rdata; rd_cnt <= 2'd1;
+      end
+      // (B) DERAIL: freeze the first time PC leaves the R_ROM code region (pc[31:23]==9'h1FF)
+      if (pc_dbg !== d_prevpc) begin
+        d_prevpc <= pc_dbg;
+        if (pc_dbg[31:23]==9'h1FF) d_started <= 1'b1;
+        else if (d_started && !dbg_derailed && (^pc_dbg !== 1'bx)) begin
+          dbg_derailed      <= 1'b1;
+          dbg_derail_pc     <= pc_dbg;            // row3: derail TARGET (bad address)
+          dbg_culprit_instr <= d_prevpc[15:0];    // row2: last valid code PC low16 (jumped FROM)
+        end
+      end
+    end
+  end
+endmodule
+`default_nettype wire

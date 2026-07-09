@@ -1,0 +1,45 @@
+<!--          Arcade-UMK3 (Midway Wolf-unit) — open TMS34010 MiSTer core
+
+              An open, anti-paywall implementation. This work does not endorse or
+              participate in illegal distribution of copyrighted material; use it
+              only with a legally obtained umk3.zip (MAME 0.280 romset).
+
+              License GNU GPLv2: https://opensource.org/licenses/gpl-2.0.php
+
+     FIRST-FLASH SCOPE: 34010 PROGRAM ROM ONLY. gfx + DCS (ADSP-2105) sound are DEFERRED
+     — this MRA loads just the two maincpu EPROMs so the DIAG_BOOT build can validate the
+     ROM-download / SDRAM / CPU-fetch plumbing (reset-vector + PC advance) on the cab,
+     mirroring the Smash T.V. bring-up. Video will be blank/garbage and there is no audio
+     until the gfx + DCS phases land.
+-->
+
+<!-- ROM LAYOUT (raw parts; the 34010 byte-lane interleave is done on-chip in Arcade-SmashTV.sv):
+       [0x000000, 0x080000)  u54  -> program-ROM LOW  byte lane (34010 D0-7,  EVEN bytes)
+       [0x080000, 0x100000)  u63  -> program-ROM HIGH byte lane (34010 D8-15, ODD  bytes)
+     Each 34010 word j = {u63[j], u54[j]}; the emu writes u54 via be=01 and u63 via be=10
+     of SDRAM word (ROMW_BASE + j). Verified vs mame-gospel midwunit.cpp:878-879
+     (ROM_LOAD16_BYTE even/odd) and sim/make_maindata_hex.py. Total download = 0x100000 B. -->
+
+<misterromdescription>
+    <about author="rejectedcoins"/>
+    <rotation>horizontal</rotation>
+    <name>Ultimate Mortal Kombat 3 (rev 1.2)</name>
+    <setname>umk3</setname>
+    <mameversion>0280</mameversion>
+    <year>1995</year>
+    <manufacturer>Midway</manufacturer>
+    <players>2</players>
+    <rbf>Arcade-UMK3</rbf>
+    <region>World</region>
+
+    <rom index="0" zip="umk3.zip" md5="None">
+        <!-- 34010 program ROM only (gfx + DCS sound deferred) -->
+        <part name="l1.2_mortal_kombat_3_u54_ultimate.u54" crc="712b4db6"/>
+        <part name="l1.2_mortal_kombat_3_u63_ultimate.u63" crc="6d301faf"/>
+    </rom>
+
+    <!-- UMK3 6-button fighting layout. Matches Arcade-SmashTV.sv CONF_STR J1 (inputs are
+         held INACTIVE in the first-flash emu; this map activates once controls are wired). -->
+    <buttons names="High Punch,Low Punch,Block,High Kick,Low Kick,Run,Start,Coin"
+             default="X,Y,A,B,R,L,Start,Select" count="6"/>
+</misterromdescription>
