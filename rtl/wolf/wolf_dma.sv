@@ -163,11 +163,13 @@ module wolf_dma
   // ---- FSM ---------------------------------------------------------------
   typedef enum logic [4:0] {
     S_IDLE, S_SETUP, S_ROWCHK,
-    S_SKB0, S_SKB1, S_SKAPP,          // row-head skip byte (Skip=1)
-    S_ROWPREP,                        // y-clip + startskip + endskip clamp
+    S_SKB0, S_SKB1, S_SKDIV, S_SKMUL, S_SKAPP, // row-head skip byte (Skip=1)
+    S_ROWPREP,                        // y-clip + endskip clamp
+    S_RPDIV, S_RPMUL, S_RPAPP,        // startskip: seq-divide, *xstep, apply
     S_PIX, S_PXB0, S_PXB1, S_WR,      // pixel loop
-    S_ROWADV,                         // row advance (incl. scale ty math)
-    S_SACHK, S_SAB0, S_SAB1, S_SAAPP, // Scale+Skip multi-row skip-ahead
+    S_RAMUL0, S_RAMUL1, S_ROWADV,     // row advance: reg operands, *bpp, apply
+    S_SACHK, S_SAB0, S_SAB1,          // Scale+Skip multi-row skip-ahead
+    S_SAMUL0, S_SAMUL1, S_SAAPP,      //   ... reg operand, *bpp, apply
     S_DONE
   } state_t;
   state_t state, state_n;
@@ -196,6 +198,34 @@ module wolf_dma
   logic [7:0]         skipval_r;             // EXTRACTGEN(0xff) result
   logic [7:0]         px_r;                  // EXTRACTGEN(mask) result
   logic [31:0]        sa_cnt;                // remaining skip-ahead rows
+
+  // ---- shared sequential unsigned divider (radix-2 restoring, 32-cycle) ----
+  // Replaces the two combinational '/' sites (tx_skip = pre/xstep :466 and
+  // tx2 = (ss_diff/xstep)*xstep :486). A 32/32 COMBINATIONAL divide (~3800-cell
+  // Div1) was the design Fmax bottleneck: a ~90ns cloud on the once-per-row
+  // ix->o_r startskip path. Sequencing it costs ~32 idle cycles per skip/
+  // startskip row-head (negligible vs a hundreds-of-cycle pixel loop) and is
+  // bit-identical: floor(num/den) == Verilog '/' == the model's '//' (operands
+  // are non-negative and den=xstep>=1 always, xstep_w :736 never 0).
+  logic [4:0]         state_q1;              // previous state (div-start edge)
+  logic               drun;                  // divider iterating
+  logic [5:0]         dcnt;                  // remaining bit steps
+  logic [31:0]        dnum, dden, drem, dquo;// dividend shift / divisor / rem / quo
+  logic [31:0]        txm_r;                 // dquo*xstep, pre-multiplied (:471,:487)
+
+  // ---- row-advance multiply pacing ----------------------------------------
+  // The per-row source-pointer advances (:580,:590,:600 etc.) were combinational
+  // multiplies fed by long compute chains (ty_w = f(iy,ystep), w2_ns/w3_ns) all
+  // in one cycle. With the divide gone these became the Fmax bottleneck
+  // (offset_r -10.7ns, o_r -6.1ns). They run ONCE PER ROW, so we sequence them:
+  // S_SETUP precomputes rowbits = width*bpp (constant per blit); the pre-states
+  // register the narrowed operands and then the *bpp products, so the apply
+  // states (S_ROWADV / S_SAAPP) are pure adds. Bit-identical (bounded operands).
+  logic [13:0]        rowbits_r;             // width_c * bpp_c (:580 factor)
+  logic [8:0]         tyr_r;                 // ty_w, scale row count (<=256)
+  logic [10:0]        w2p_r, w3p_r;          // (w2_ns/w3_ns > 0 ? : 0), <=width
+  logic [31:0]        radv_r;                // tyr_r * rowbits_r (:590)
+  logic [31:0]        w2adv_r, w3adv_r;      // w2p_r/w3p_r * bpp_c (:576,:604)
 
   // ---- S_SETUP decode (comb from regf; dma_w) -----------------------------
   wire [3:0]  mode_w     = cmd_reg[3:0];
@@ -281,14 +311,22 @@ module wolf_dma
   wire [4:0]  postsh_w  = {3'd0, postskip_c} + 5'd8;  // '<< (postskip + 8)' (:474)
   wire [31:0] pre_fp_w  = {28'd0, skipval_r[3:0]} << presh_w;
   wire [31:0] post_fp_w = {28'd0, skipval_r[7:4]} << postsh_w;
-  wire [31:0] tx_skip_w = pre_fp_w / xstep32;         // tx = pre / xstep (:466)
-  wire [9:0]  tx_skip10 = tx_skip_w[9:0];             // hoisted for always_ff
+  wire [9:0]  tx_skip10 = dquo[9:0];  // low bits of tx = pre/xstep quotient (:467)
 
   // S_ROWPREP: y clip (:480), startskip (:484-489), endskip clamp (:491-493)
   wire        y_clip_w  = (sy < topclip_c) || (sy > botclip_c);
   wire signed [31:0] ss_fp   = startskip_c <<< 8;     // startskip << 8 (:448)
   wire [31:0] ss_diff_w = $unsigned(ss_fp - ix);      // guarded by ix < ss_fp
-  wire [31:0] tx2_w     = (ss_diff_w / xstep32) * xstep32; // :486
+
+  // Sequential-divider control. div_go is a 1-cycle pulse on entry to a divide
+  // state; the dividend is muxed by which one (pre/xstep for skip, ss_diff/xstep
+  // for startskip). div_busy holds the FSM until the quotient (dquo) is ready.
+  wire        entering_skdiv = (state == S_SKDIV) && (state_q1 != S_SKDIV);
+  wire        entering_rpdiv = (state == S_RPDIV) && (state_q1 != S_RPDIV);
+  wire        div_go   = entering_skdiv | entering_rpdiv;
+  wire [31:0] div_num  = entering_skdiv ? pre_fp_w : ss_diff_w;
+  wire [31:0] div_den  = xstep32;
+  wire        div_busy = drun | div_go;
   wire signed [31:0] we_lim = $signed(width32) - endskip_c; // width - endskip (:492)
 
   // S_PIX / S_WR: per-pixel clip (:506) and advance (:542-559)
@@ -315,7 +353,6 @@ module wolf_dma
   // width - ((pre + post) >> 8): shared by noscale+skip (:575) and the first
   // skip-ahead row (:595); pre/post are the fp-scaled row-head values.
   wire signed [31:0] w2_ns    = $signed(width32) - ((pre_r + post_r) >>> 8);
-  wire [31:0]        w2_adv_w = (w2_ns > 32'sd0) ? ($unsigned(w2_ns) * bpp32) : 32'd0;
 
   // S_SAAPP: subsequent skip-ahead rows (:597-605). NOTE: '<< preskip' with
   // NO +8 here (:601-602) — transcribed exactly as MAME has it, do not
@@ -337,10 +374,17 @@ module wolf_dma
                    if (skip_c) state_n = S_SKB0; else state_n = S_ROWPREP;
                  end else state_n = S_DONE;
       S_SKB0:    if (src_ack) state_n = S_SKB1;
-      S_SKB1:    if (src_ack) state_n = S_SKAPP;
+      S_SKB1:    if (src_ack) state_n = S_SKDIV;
+      S_SKDIV:   if (!div_busy) state_n = S_SKMUL;  // wait: dquo = pre/xstep
+      S_SKMUL:   state_n = S_SKAPP;                 // form txm_r = dquo*xstep
       S_SKAPP:   state_n = S_ROWPREP;
-      S_ROWPREP: if (y_clip_w) state_n = S_ROWADV; else state_n = S_PIX; // :480-481
-      S_PIX:     if (!pix_remain)      state_n = S_ROWADV;         // :503
+      S_ROWPREP: if (y_clip_w)        state_n = S_RAMUL0;  // :480-481 (row still advances)
+                 else if (ix < ss_fp) state_n = S_RPDIV;   // startskip (:484)
+                 else                 state_n = S_PIX;
+      S_RPDIV:   if (!div_busy) state_n = S_RPMUL;  // wait: dquo = ss_diff/xstep
+      S_RPMUL:   state_n = S_RPAPP;                 // form txm_r = dquo*xstep
+      S_RPAPP:   state_n = S_PIX;
+      S_PIX:     if (!pix_remain)      state_n = S_RAMUL0;        // :503 -> row advance
                  else if (!in_clip)    state_n = S_PIX;            // clipped: advance only
                  else if (need_px_c)   state_n = S_PXB0;
                  else                  state_n = S_WR;
@@ -348,11 +392,15 @@ module wolf_dma
       S_PXB1:    if (src_ack) state_n = S_WR;
       // Self-pace on fb_ack (yunit pattern): hold until the write is accepted.
       S_WR:      if (do_write_w && !fb_ack) state_n = S_WR; else state_n = S_PIX;
-      S_ROWADV:  if (scale_c && skip_c && (ty_w != 32'd0)) state_n = S_SACHK;
+      S_RAMUL0:  state_n = S_RAMUL1;               // reg tyr_r, w2p_r
+      S_RAMUL1:  state_n = S_ROWADV;               // reg radv_r, w2adv_r
+      S_ROWADV:  if (scale_c && skip_c && (tyr_r != 9'd0)) state_n = S_SACHK;
                  else                                      state_n = S_ROWCHK; // :592
       S_SACHK:   if (sa_cnt == 32'd0) state_n = S_ROWCHK; else state_n = S_SAB0; // :597
       S_SAB0:    if (src_ack) state_n = S_SAB1;
-      S_SAB1:    if (src_ack) state_n = S_SAAPP;
+      S_SAB1:    if (src_ack) state_n = S_SAMUL0;
+      S_SAMUL0:  state_n = S_SAMUL1;               // reg w3p_r
+      S_SAMUL1:  state_n = S_SAAPP;                // reg w3adv_r
       S_SAAPP:   state_n = S_SACHK;
       S_DONE:    if (trig_w) state_n = S_SETUP; else state_n = S_IDLE;
       default:   state_n = S_IDLE;
@@ -375,6 +423,37 @@ module wolf_dma
   wire        wr_en  = reg_we | (state == S_DONE);
   wire [4:0]  wr_idx = reg_we ? regnum_w : DMA_COMMAND;
   wire [15:0] wr_val = reg_we ? reg_wdata : {1'b0, cmd_lo15};
+
+  // ---- sequential unsigned divider (radix-2 restoring, MSB-first) ---------
+  // dquo <- floor(div_num / div_den) over 32 steps, started by the div_go pulse
+  // (S_SKDIV / S_RPDIV entry) and consumed after div_busy falls. state_q1 holds
+  // the prior state so div_go fires exactly once per divide. den = xstep >= 1
+  // always, so no divide-by-zero. Bit-identical to the old combinational '/'.
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      state_q1 <= 5'd0;                        // S_IDLE
+      drun <= 1'b0; dcnt <= 6'd0;
+      dnum <= 32'd0; dden <= 32'd0; drem <= 32'd0; dquo <= 32'd0;
+    end else begin
+      state_q1 <= state;
+      if (div_go) begin
+        drun <= 1'b1; dcnt <= 6'd32;
+        dnum <= div_num; dden <= div_den;
+        drem <= 32'd0;   dquo <= 32'd0;
+      end else if (drun) begin
+        if ({drem[30:0], dnum[31]} >= dden) begin
+          drem <= {drem[30:0], dnum[31]} - dden;
+          dquo <= {dquo[30:0], 1'b1};
+        end else begin
+          drem <= {drem[30:0], dnum[31]};
+          dquo <= {dquo[30:0], 1'b0};
+        end
+        dnum <= {dnum[30:0], 1'b0};
+        dcnt <= dcnt - 6'd1;
+        if (dcnt == 6'd1) drun <= 1'b0;
+      end
+    end
+  end
 
   // ---- registers -----------------------------------------------------------
   integer i;
@@ -399,7 +478,9 @@ module wolf_dma
       sx <= 10'd0; sy <= 9'd0;
       pre_r <= 32'sd0; post_r <= 32'sd0;
       b0_r <= 8'd0; skipval_r <= 8'd0; px_r <= 8'd0;
-      sa_cnt <= 32'd0;
+      sa_cnt <= 32'd0; txm_r <= 32'd0;
+      rowbits_r <= 14'd0; tyr_r <= 9'd0; w2p_r <= 11'd0; w3p_r <= 11'd0;
+      radv_r <= 32'd0; w2adv_r <= 32'd0; w3adv_r <= 32'd0;
       fb_addr <= '0; fb_wdata <= 16'd0;
     end else begin
       state <= state_n;
@@ -421,6 +502,7 @@ module wolf_dma
           xstep_c     <= xstep_w;                 // :736
           ystep_c     <= ystep_w;                 // :737
           width_c     <= w_width10;               // :727 (& 0x3ff)
+          rowbits_r   <= w_width10 * bpp_w;        // width*bpp, precomputed (:580,:590)
           height_c    <= w_height10;              // :728 (& 0x3ff)
           xpos_c      <= w_xpos10;                // :725 (& XPOSMASK)
           pal16_c     <= r_pal & 16'h7f00;        // :729
@@ -451,26 +533,33 @@ module wolf_dma
         // ---- Skip: leading EXTRACTGEN(0xff) byte (:459-477) ----------------
         S_SKB0: if (src_ack) b0_r <= src_data;
         S_SKB1: if (src_ack) skipval_r <= byte_now;
+        // dquo (=pre/xstep) ready after S_SKDIV; pre-multiply by xstep here so
+        // S_SKAPP's ix advance is a plain add (keeps the mul off the hot path).
+        S_SKMUL: txm_r <= dquo[18:0] * xstep_c;   // tx * xstep (:471), == dquo*xstep32
         S_SKAPP: begin
           pre_r    <= $signed(pre_fp_w);          // :465
           post_r   <= $signed(post_fp_w);         // :474
           // sx +- tx, & XPOSMASK (:467-470); 10-bit wrap == &0x3ff
           sx       <= xflip_c ? (sx - tx_skip10) : (sx + tx_skip10);
-          ix       <= ix + $signed(tx_skip_w * xstep32); // :471
+          ix       <= ix + $signed(txm_r);               // :471
           width_fp <= width_fp - $signed(post_fp_w);     // :475
           o_r      <= o_r + 32'd8;                       // :462
         end
 
-        // ---- y clip / start skip / end skip (:480-493) ---------------------
+        // ---- y clip / end skip clamp (:480,:491-493). startskip (:484-488) is
+        //      now sequenced through S_RPDIV/S_RPMUL/S_RPAPP (seq-divide). The
+        //      clamp is independent of the ix/o_r startskip advance, so doing it
+        //      here (before the divide) is equivalent to the fused :484-493.
         S_ROWPREP: begin
           if (!y_clip_w) begin
-            if (ix < ss_fp) begin                 // :484
-              ix  <= ix + $signed(tx2_w);         // :487
-              o_r <= o_r + ((tx2_w >> 8) * bpp32);// :488
-            end
             if ((width_fp >>> 8) > we_lim)        // :492
               width_fp <= we_lim <<< 8;           // :493
           end
+        end
+        S_RPMUL: txm_r <= dquo[18:0] * xstep_c;   // tx2 = (ss_diff/xstep)*xstep
+        S_RPAPP: begin
+          ix  <= ix + $signed(txm_r);             // :487
+          o_r <= o_r + ((txm_r >> 8) * bpp32);    // :488
         end
 
         // ---- pixel loop: while (ix < width) (:503-559) ---------------------
@@ -483,7 +572,7 @@ module wolf_dma
               o_r <= o_r + bpp32;                 // :551
             end else begin
               ix  <= ix + xstep_s;                // :556
-              o_r <= o_r + (dx_w * bpp32);        // :558
+              o_r <= o_r + (dx_w[8:0] * bpp_c);   // :558 (narrowed: dx<=256, ==dx_w*bpp32)
             end
           end
         end
@@ -504,28 +593,38 @@ module wolf_dma
               o_r <= o_r + bpp32;                 // :551
             end else begin
               ix  <= ix + xstep_s;                // :556
-              o_r <= o_r + (dx_w * bpp32);        // :558
+              o_r <= o_r + (dx_w[8:0] * bpp_c);   // :558 (narrowed: dx<=256, ==dx_w*bpp32)
             end
           end
         end
 
-        // ---- row advance (:562-608) ----------------------------------------
+        // ---- row advance (:562-608): operands paced into registers so the
+        //      apply is a pure add. S_RAMUL0 narrows/registers ty & w2 operands,
+        //      S_RAMUL1 forms the *bpp products, S_ROWADV applies. -------------
+        S_RAMUL0: begin
+          tyr_r <= ty_w[8:0];                              // scale row count (:585)
+          w2p_r <= (w2_ns > 32'sd0) ? w2_ns[10:0] : 11'd0; // :575 positive part
+        end
+        S_RAMUL1: begin
+          radv_r  <= tyr_r * rowbits_r;   // ty*width*bpp (:590), operands registered
+          w2adv_r <= w2p_r * bpp_c;       // w2*bpp (:576)
+        end
         S_ROWADV: begin
           sy <= yflip_c ? (sy - 9'd1) : (sy + 9'd1); // :564-567, & YPOSMASK
           if (!scale_c) begin
             iy <= iy + 32'sd256;                  // :570
-            if (skip_c) offset_r <= offset_r + 32'd8 + w2_adv_w;      // :573-576
-            else        offset_r <= offset_r + (width32 * bpp32);     // :580
+            if (skip_c) offset_r <= offset_r + 32'd8 + w2adv_r;       // :573-576
+            else        offset_r <= offset_r + {18'd0, rowbits_r};    // :580 width*bpp
           end else begin
             iy <= iy + $signed({16'd0, ystep_c}); // :586
             if (!skip_c)
-              offset_r <= offset_r + (ty_w * width32 * bpp32);        // :590
-            else if (ty_w != 32'd0) begin
+              offset_r <= offset_r + radv_r;                          // :590 ty*width*bpp
+            else if (tyr_r != 9'd0) begin
               // first skipped row uses THIS row's fp pre/post (:594-596)
-              o_r    <= offset_r + 32'd8 + w2_adv_w;
-              sa_cnt <= ty_w - 32'd1;             // 'else if (ty--)' (:592)
+              o_r    <= offset_r + 32'd8 + w2adv_r;
+              sa_cnt <= {23'd0, tyr_r} - 32'd1;  // 'else if (ty--)' (:592)
             end
-            // ty_w == 0: offset unchanged (source row re-drawn)
+            // ty == 0: offset unchanged (source row re-drawn)
           end
         end
 
@@ -533,10 +632,11 @@ module wolf_dma
         S_SACHK: if (sa_cnt == 32'd0) offset_r <= o_r;  // :606
         S_SAB0:  if (src_ack) b0_r <= src_data;
         S_SAB1:  if (src_ack) skipval_r <= byte_now;    // :599
+        S_SAMUL0: w3p_r   <= (w3_ns > 32'sd0) ? w3_ns[10:0] : 11'd0; // :603 positive part
+        S_SAMUL1: w3adv_r <= w3p_r * bpp_c;                          // :604 w3*bpp
         S_SAAPP: begin
-          o_r    <= o_r + 32'd8                          // :600
-                    + ((w3_ns > 32'sd0) ? ($unsigned(w3_ns) * bpp32) : 32'd0); // :604
-          sa_cnt <= sa_cnt - 32'd1;                      // while (ty--) (:597)
+          o_r    <= o_r + 32'd8 + w3adv_r;                // :600,:604
+          sa_cnt <= sa_cnt - 32'd1;                       // while (ty--) (:597)
         end
 
         // ---- completion (dma_done :624-628) ---------------------------------
