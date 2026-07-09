@@ -113,6 +113,36 @@ module tb_sdram_bw;
     real    ms_mark, t_start_meas;
     real    mbps_v, mbps_g, mbps_r, mbps_tot;
 
+    // ---- OPTIONAL read-data checksum (byte-identity oracle, `+define+RDCHK`) ----
+    // Off by default so the stock baseline run is byte-for-byte unchanged. When enabled,
+    // accumulates a checksum of every read byte over the first RDCHK_N accesses (identical
+    // deterministic LFSR replay) so the burst controller can be proven data-equivalent.
+    reg  [31:0] rdchk;
+    integer     rdchk_acc;
+    // Deterministic replay bound: under RDCHK, stop after exactly this many READ accesses so
+    // the stock and burst harnesses accumulate the SAME read set (identical LFSR per-index)
+    // -> the checksum is a true byte-identity oracle. Both reach >50k reads in the 20ms window.
+    localparam integer RDCHK_N = 50000;
+
+    // ---- per-word clk decomposition taps (arbiter issue->ack vs DRAM controller transfer) ----
+    // MEASUREMENT ONLY. Splits the observed total clk/word into the yunit arbiter+adapter
+    // issue->ack overhead vs the DRAM controller's own transfer time (ctl pulse -> ctl_ready).
+    // Every in-flight clock lands in exactly ONE bucket: arb_clk/word + dram_clk/word == total.
+    integer arb_clks, dram_clks, tap_words;
+    reg     ctl_active;
+    reg     acc_inflight;
+    always @(posedge clk) begin
+        if (rst) begin arb_clks<=0; dram_clks<=0; ctl_active<=1'b0; end
+        else begin
+            if (ctl_rd | ctl_we) ctl_active <= 1'b1;
+            else if (ctl_ready)  ctl_active <= 1'b0;
+            if (acc_inflight) begin
+                if (ctl_active && !ctl_ready) dram_clks <= dram_clks + 1;
+                else                          arb_clks  <= arb_clks  + 1;
+            end
+        end
+    end
+
     task pick_channel;
         begin
             lfsr = {lfsr[30:0], lfsr[31]^lfsr[21]^lfsr[1]^lfsr[0]};
@@ -127,6 +157,7 @@ module tb_sdram_bw;
     // channel's ack (the real req-held-until-ack contract), then drop for a bubble.
     task do_access;
         begin
+            acc_inflight <= 1'b1;        // open the tap window for this access (grant->ack)
             case (chan)
                 0: begin // VRAM word write via vsd
                     vsd_addr <= lfsr[24:0]; vsd_din <= lfsr[15:0]; vsd_be <= 2'b11;
@@ -140,6 +171,9 @@ module tb_sdram_bw;
                     cgfx_rd <= 1'b1;
                     @(posedge clk);
                     while (cgfx_ack !== 1'b1) @(posedge clk);
+`ifdef RDCHK
+                    if (rdchk_acc < RDCHK_N) begin rdchk <= (rdchk << 1) ^ rdchk[31] ^ {24'd0, cgfx_data}; rdchk_acc = rdchk_acc + 1; end
+`endif
                     cgfx_rd <= 1'b0;
                 end
                 2: begin // raster/blitter byte read via src
@@ -147,9 +181,14 @@ module tb_sdram_bw;
                     src_rd <= 1'b1;
                     @(posedge clk);
                     while (src_ack !== 1'b1) @(posedge clk);
+`ifdef RDCHK
+                    if (rdchk_acc < RDCHK_N) begin rdchk <= (rdchk << 1) ^ rdchk[31] ^ {24'd0, src_data}; rdchk_acc = rdchk_acc + 1; end
+`endif
                     src_rd <= 1'b0;
                 end
             endcase
+            acc_inflight <= 1'b0;        // close the tap window at ack
+            tap_words = tap_words + 1;   // one word served (all channels are 1-word accesses)
             // NO hand-added bubble: the arbiter's own gnt_held/bubble FSM governs the
             // inter-command gap. The loop re-asserts the next req immediately; the arbiter
             // grants it only after its real bubble clears -> faithful sustained cadence.
@@ -166,6 +205,8 @@ module tb_sdram_bw;
         begin
             lfsr = 32'hDEADBEEF;
             words_vram=0; words_gfx=0; words_rast=0;
+            rdchk = 32'h0; rdchk_acc = 0;
+            arb_clks=0; dram_clks=0; tap_words=0; acc_inflight=1'b0;
             last_vram=0; last_gfx=0; last_rast=0; ms_count=0;
             total_ms = 20;
             t_start_meas = $realtime;
@@ -179,6 +220,11 @@ module tb_sdram_bw;
             while (ms_count < total_ms) begin
                 pick_channel();
                 do_access();
+`ifdef RDCHK
+                // deterministic replay: stop once RDCHK_N reads are accumulated so the stock
+                // and burst checksums compare the IDENTICAL read set (byte-identity oracle).
+                if (rdchk_acc >= RDCHK_N) begin report_final(); $finish; end
+`endif
                 if ($realtime >= ms_mark) begin
                     mbps_v = (words_vram-last_vram)*2.0/1000.0;
                     mbps_g = (words_gfx -last_gfx )*2.0/1000.0;
@@ -213,6 +259,17 @@ module tb_sdram_bw;
             $display("NOTE: CHANNEL   GFX (read)  = %6.2f MB/s", tg);
             $display("NOTE: CHANNEL   RASTER(read)= %6.2f MB/s", tr);
             $display("NOTE: ---------  TOTAL      = %6.2f MB/s", tt);
+`ifdef RDCHK
+            $display("NOTE: RDCHK %08x over %0d read accesses", rdchk, rdchk_acc);
+`endif
+            // ---- per-word clk decomposition (arbiter issue->ack vs DRAM controller transfer) ----
+            if (tap_words > 0) begin
+                $display("NOTE: TAP  words=%0d  arb_clks=%0d  dram_clks=%0d  (sum=%0d)",
+                         tap_words, arb_clks, dram_clks, arb_clks+dram_clks);
+                $display("NOTE: TAP  arb_clk/word  = %0.2f", arb_clks*1.0/tap_words);
+                $display("NOTE: TAP  dram_clk/word = %0.2f", dram_clks*1.0/tap_words);
+                $display("NOTE: TAP  total clk/word = %0.2f  (arb+dram)", (arb_clks+dram_clks)*1.0/tap_words);
+            end
             // Fitment predicted ~18-21 MB/s from a ~10-11 clk/word ESTIMATE. This
             // cycle-accurate sim MEASURES the envelope: all-READ = 11.06 clk/word = 17.4 MB/s
             // (dead-center in band); the real iter-2 mix is 84% VRAM WRITES (framebuffer-

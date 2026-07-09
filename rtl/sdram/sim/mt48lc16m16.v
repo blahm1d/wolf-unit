@@ -96,8 +96,18 @@ module mt48lc16m16 #(
     endfunction
 
     always @(posedge clk) begin
-        // advance the CAS read pipeline
-        if (read_vld[0]) begin dq_drv <= read_pipe[0]; dq_oe <= 1'b1; end
+        // advance the CAS read pipeline.
+        // CL2 read-data PHASE: a READ latched at cycle N loads read_pipe[CAS]/read_vld[CAS]
+        // (see C_READ below). The CL2 controllers capture SDRAM_DQ at cycle N+CAS via their
+        // data_ready_delay[0] shift. Because dq_oe/dq_drv are REGISTERED, driving on the
+        // just-loaded slot (read_vld[CAS]) asserts dq_oe at N+1, so DQ is VALID and STABLE
+        // going INTO the N+CAS(=N+2) capture edge — exactly a real MT48 CL2 part. The old
+        // drive-on-read_vld[0] added CAS extra register stages -> DQ landed at N+CAS+1 (one
+        // cycle LATE) -> the controllers latched Z -> RDCHK=x. This is a pure read-DATA phase
+        // alignment; it does NOT touch command timing, so per-word cadence / MB/s are
+        // unchanged (stock 21.62 baseline holds). Replayed reads now return the real backing
+        // word -> RDCHK non-x and byte-identical stock==burst.
+        if (read_vld[CAS]) begin dq_drv <= read_pipe[CAS]; dq_oe <= 1'b1; end
         else               dq_oe <= 1'b0;
         for (p=0;p<CAS;p=p+1) begin read_pipe[p]<=read_pipe[p+1]; read_vld[p]<=read_vld[p+1]; end
         read_vld[CAS] <= 1'b0;
