@@ -11,6 +11,23 @@ DPYTAP) that NBA's actual `MAIN.ASM` register-init table (`gspioinit_t`) immedia
 Grep `SRC/*.ASM`/`SRC/*.EQU` for the register/constant name FIRST, not just MAME's C++ reconstruction
 of it. Standing rule, not a one-off — do not wait to be reminded.
 
+**★★★★★ CAB-CONFIRMED 2026-07-10: BOOT BLOCKER SOLVED (`f9454a0`) — program-ROM reads were
+misrouted to DDR3 under `USE_DDR3_GFX`.** wolf_mem's ONE external-read port (cgfx) carries BOTH
+gfx reads (→DDR3) AND program-ROM reads (→SDRAM @SDRAM_ROMB); `wolf_top` had redirected the whole
+port to `wolf_gfx_ddr_top` and tied off the SDRAM cgfx port → the reset-vector fetch hit
+never-loaded DDR3, read 0, and the CPU ran from ~0 into VRAM (every "endless boot era" on the
+DDR3-GFX builds). Fix: `cgfx_is_rom` (region==R_ROM latched at fetch launch) exported up and used
+as the wolf_top demux key (flag, NOT address — gfx bank-0 [0,0x800000) overlaps ROM). Gate:
+`sim/run_wolf_mem_cgfx_isrom.sh` (mutation-discriminating; MUTATE=1 reproduces the exact bug).
+**Cab proof (`Arcade-UMK3_p0021diag.rbf`): DIAG row1 = 0xFF8178E0 = MAME golden
+`umk3_main_pc.ref` line 1 BIT-EXACT** (note: the "expect FFE0F5C0" comment was the STV donor's
+vector); live PC executes in ROM; derail detector armed + GREEN (the old 0x013A derail has not
+reappeared with P0020/P0021 in). Why sim missed it: `USE_EXT_ROM`/`USE_DDR3_GFX` auto-define only
+under `SYNTHESIS`; the boot smoke served ROM from the internal array (doctrine §6). Overlay
+footnote: under DIAG_BOOT rows 2/3 are download-audit taps (read 0/80000000 on cab — vestigial),
+NOT derail data. NEXT: normal `Arcade-UMK3_p0021.rbf` (same SV2V_EXTRA, no macro) → does boot
+reach self-test/attract on real video? Open flag: LED8 vblank-activity red at the captured stage.
+
 **★★★ CAB-CONFIRMED 2026-07-09: `Arcade-UMK3_coltap.rbf` — screen now centered, right-edge text
 clipping CLEARED.** Both the DDR3-VRAM forwarding fix ("RAM CHIPS BAD" → boot reaches CMOS/dipswitch/
 serial screens) and the `COL_TAP=56` DPYTAP fix (NBA `MAIN.ASM:1150`) are cab-proven. Boot now reaches
