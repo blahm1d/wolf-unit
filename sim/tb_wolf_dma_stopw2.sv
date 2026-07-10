@@ -58,6 +58,8 @@ module tb_wolf_dma_stopw2;
     end
   end
 
+  int n_acks = 0;
+  always @(posedge clk) if (src_ack) n_acks++;
   int fbw = 0;                 // fb writes since last reset of the counter
   int irqs = 0;                // blit_irq rising edges
   logic irq_q = 0;
@@ -108,7 +110,7 @@ module tb_wolf_dma_stopw2;
     REF = fbw;
     if (REF < 60 || irqs != 1) begin
       $display("FAIL(0): reference blit fbw=%0d irqs=%0d (harness broken)", REF, irqs); errors++;
-    end else $display("ok(0): reference full draw = %0d fb writes", REF);
+    end else $display("ok(0): reference full draw = %0d fb writes, %0d src fetches", REF, n_acks);
 
     // ---- (1) single zero-write must NOT abort (protocol is W*2) ------------------------
     fbw = 0; irqs = 0;

@@ -200,6 +200,18 @@ module wolf_dma
   logic [8:0]         sy;                    // dest row, &YPOSMASK (:439)
   logic signed [31:0] pre_r, post_r;         // row skip-byte pre/post, fp (:465,:474)
   logic [7:0]         b0_r;                  // fetched byte base[o>>3]
+  logic [7:0]         b1_r;                  // byte base[(o>>3)+1] (cache-hit path; the
+                                             // fetch path still uses live src_data)
+  // ---- W-THRU1: 2-entry src byte cache (fetch reduction) --------------------
+  // The draw loop fetched TWO bytes per pixel unconditionally; the real UMK3
+  // blits run bpp 4/6 where consecutive pixels SHARE source bytes, and a byte-
+  // aligned field (o_lo3+bpp<=8) never needs byte1 at all. Cache the last two
+  // distinct fetched bytes (gfx ROM is read-only: no invalidation hazard) and
+  // skip handshakes on hits: 2x (bpp8) .. 4x (bpp4) fewer src round trips.
+  // Field math is UNCHANGED — the window is just sourced from cache when valid.
+  logic [31:0] bc_a0, bc_a1;   // byte addresses (most recent first)
+  logic [7:0]  bc_d0, bc_d1;
+  logic        bc_v0, bc_v1;
   logic [7:0]         skipval_r;             // EXTRACTGEN(0xff) result
   logic [7:0]         px_r;                  // EXTRACTGEN(mask) result
   logic [31:0]        sa_cnt;                // remaining skip-ahead rows
@@ -308,10 +320,27 @@ module wolf_dma
   wire [31:0] o_byte0 = {3'b000, o_r[31:3]};
   wire [31:0] o_byte1 = o_byte0 + 32'd1;
   wire [2:0]  o_lo3   = o_r[2:0];
-  wire [15:0] win_now  = {src_data, b0_r};       // b1 arriving | b0 latched
+  // b1 side: live fetch during S_PXB1, else the cache-latched b1_r (don't-care
+  // when !px_straddle — those bits are shifted/masked away below).
+  // live during EVERY state that consumes the arriving byte1 (pixel, row-head
+  // skip, scale skip-ahead); cache-latched b1_r otherwise.
+  wire [7:0]  b1_eff   = ((state == S_PXB1) || (state == S_SKB1) || (state == S_SAB1))
+                         ? src_data : b1_r;
+  wire [15:0] win_now  = {b1_eff, b0_r};         // b1 | b0 latched
+  // cache-only window (S_PIX -> S_WR direct path: both bytes from cache)
+  wire [15:0] win_cache = {hitd1, hitd0};
+  wire [7:0]  px_cache  = (win_cache >> o_lo3) & {8'd0, pixmask};
   wire [15:0] win_sh   = win_now >> o_lo3;
   wire [7:0]  byte_now = win_sh[7:0];            // EXTRACTGEN(0xff)
   wire [8:0]  maskfull = (9'd1 << bpp_c) - 9'd1; // (1<<bpp)-1 (:442)
+  // W-THRU1: does the field spill into byte1? bpp_c is 1..8, o_lo3 0..7.
+  wire        px_straddle = ({2'd0, o_lo3} + {1'b0, bpp_c}) > 5'd8;
+  wire        hit0 = (bc_v0 && (bc_a0 == o_byte0)) || (bc_v1 && (bc_a1 == o_byte0));
+  wire        hit1 = (bc_v0 && (bc_a0 == o_byte1)) || (bc_v1 && (bc_a1 == o_byte1));
+  wire [7:0]  hitd0 = (bc_v0 && (bc_a0 == o_byte0)) ? bc_d0 : bc_d1;
+  wire [7:0]  hitd1 = (bc_v0 && (bc_a0 == o_byte1)) ? bc_d0 : bc_d1;
+  wire        need_f0 = !hit0;
+  wire        need_f1 = px_straddle && !hit1;
   wire [7:0]  pixmask  = maskfull[7:0];
   wire [7:0]  px_now   = byte_now & pixmask;     // EXTRACTGEN(mask)
 
@@ -395,9 +424,13 @@ module wolf_dma
       S_RPAPP:   state_n = S_PIX;
       S_PIX:     if (!pix_remain)      state_n = S_RAMUL0;        // :503 -> row advance
                  else if (!in_clip)    state_n = S_PIX;            // clipped: advance only
-                 else if (need_px_c)   state_n = S_PXB0;
-                 else                  state_n = S_WR;
-      S_PXB0:    if (src_ack) state_n = S_PXB1;
+                 // W-THRU1: skip handshakes the cache can serve
+                 else if (need_px_c && need_f0) state_n = S_PXB0;
+                 else if (need_px_c && need_f1) state_n = S_PXB1;  // b0 cached, b1 not
+                 else                  state_n = S_WR;             // fill/no-read or full hit
+      S_PXB0:    if (src_ack) begin  // W-THRU1: byte1 only if needed
+                   if (need_f1) state_n = S_PXB1; else state_n = S_WR;
+                 end
       S_PXB1:    if (src_ack) state_n = S_WR;
       // Self-pace on fb_ack (yunit pattern): hold until the write is accepted.
       S_WR:      if (do_write_w && !fb_ack) state_n = S_WR; else state_n = S_PIX;
@@ -513,7 +546,9 @@ module wolf_dma
       ix <= 32'sd0; iy <= 32'sd0; width_fp <= 32'sd0; clip_gap <= 1'b1;
       sx <= 10'd0; sy <= 9'd0;
       pre_r <= 32'sd0; post_r <= 32'sd0;
-      b0_r <= 8'd0; skipval_r <= 8'd0; px_r <= 8'd0;
+      b0_r <= 8'd0; b1_r <= 8'd0; skipval_r <= 8'd0; px_r <= 8'd0;
+      bc_a0 <= 32'hFFFFFFFF; bc_a1 <= 32'hFFFFFFFF; bc_d0 <= 8'd0; bc_d1 <= 8'd0;
+      bc_v0 <= 1'b0; bc_v1 <= 1'b0;
       sa_cnt <= 32'd0; txm_r <= 32'd0;
       rowbits_r <= 14'd0; tyr_r <= 9'd0; w2p_r <= 11'd0; w3p_r <= 11'd0;
       radv_r <= 32'd0; w2adv_r <= 32'd0; w3adv_r <= 32'd0;
@@ -610,6 +645,12 @@ module wolf_dma
         // the chain multicycle-2 SAFELY. Cost: clipped pixels skip at half rate
         // (<=width extra cycles per clipped row-edge — noise vs the pixel loop).
         S_PIX: begin
+          // W-THRU1 latches for the reduced-fetch paths (drawn pixel only)
+          if (pix_remain && in_clip && need_px_c) begin
+            if (hit0)                b0_r <= hitd0;   // cache serves byte0
+            if (px_straddle && hit1) b1_r <= hitd1;   // cache serves byte1
+            if (!need_f0 && !need_f1) px_r <= px_cache; // full hit: S_PIX -> S_WR direct
+          end
           if (pix_remain && !in_clip) begin
             if (clip_gap) clip_gap <= 1'b0;       // bubble: let the o_r adder settle
             else begin
@@ -627,7 +668,12 @@ module wolf_dma
           end
         end
 
-        S_PXB0: if (src_ack) b0_r <= src_data;
+        S_PXB0: if (src_ack) begin
+          b0_r <= src_data;
+          // W-THRU1: byte1 fully cached (or not needed) -> compute the pixel NOW
+          // from {b1_r-or-dontcare, arriving b0}; S_PXB1 is skipped.
+          if (!need_f1) px_r <= (({b1_r, src_data} >> o_lo3) & {8'd0, pixmask});
+        end
         S_PXB1: if (src_ack) px_r <= px_now;      // EXTRACTGEN(mask) (:519)
 
         S_WR: begin
@@ -699,6 +745,17 @@ module wolf_dma
 
         default: ;
       endcase
+
+      // W-THRU1 cache maintenance: every served src byte enters the 2-entry
+      // cache (src_addr is this FSM's own request address, so it is exactly
+      // the byte just served). Same-address refresh keeps entry order.
+      if (src_req && src_ack) begin
+        if (bc_v0 && (bc_a0 == src_addr)) bc_d0 <= src_data;
+        else begin
+          bc_a1 <= bc_a0; bc_d1 <= bc_d0; bc_v1 <= bc_v0;
+          bc_a0 <= src_addr; bc_d0 <= src_data; bc_v0 <= 1'b1;
+        end
+      end
 
       // Register-file write port (CPU write or S_DONE bit15 clear); placed
       // LAST so a same-cycle CPU write wins over the internal clear.
