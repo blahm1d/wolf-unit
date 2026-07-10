@@ -189,6 +189,12 @@ module wolf_mem
                                     // SDRAM arb consumes [23:0], bit-identical)
   , input  logic [7:0]  gfx_rdata   // read byte
   , input  logic        gfx_rack    // data-valid strobe
+  , output logic        cgfx_is_rom // 1 = this ext fetch is program ROM (SDRAM), 0 = gfx
+                                    // (DDR3). Latched at fetch launch (region==R_ROM) and held
+                                    // for the whole 6-byte fetch. The top-level cgfx demux keys
+                                    // on THIS (not address): gfx bank-0 [0,0x800000) overlaps
+                                    // program ROM [SDRAM_ROMB,...) so an address compare is
+                                    // ambiguous. Only consumed under USE_DDR3_GFX; harmless else.
 `endif
 `ifdef USE_SDRAM_VRAM
   // Phase 6 W1f: VRAM lives in SDRAM (4Mbit won't fit BRAM). vram_sdram_top multiplexes
@@ -929,6 +935,7 @@ module wolf_mem
       er_run     <= 1'b0;
 `ifdef YM_EXT_RD
       gfx_rd     <= 1'b0;
+      cgfx_is_rom<= 1'b0;
 `endif
 `ifdef USE_HW_VRAM
       er_ph      <= 2'd0;
@@ -1053,6 +1060,7 @@ module wolf_mem
           if (ext_fetch) begin
             mem_ack  <= 1'b0;                          // hold ack until fetched
             gfx_base <= ext_base;                      // byte addr of word0 low byte
+            cgfx_is_rom <= (region == R_ROM);          // demux key: ROM->SDRAM, GFX->DDR3
             gfx_cnt  <= 3'd0;
             gfx_rd   <= 1'b1;
             state    <= M_GFX;

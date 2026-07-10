@@ -210,6 +210,17 @@ module wolf_top
   // ---- memsys external channels ----------------------------------------------
   logic        src_req;  logic [31:0] src_addr;  logic [7:0] src_data;  logic src_ack;   // wolf: 32-bit gfx src
   logic        cgfx_rd;  logic [25:0] cgfx_addr; logic [7:0] cgfx_data; logic cgfx_ack;
+  logic        cgfx_is_rom;   // 1=prog ROM(SDRAM u_arb) 0=gfx(DDR3 u_gfxddr): cgfx read demux key
+`ifdef USE_DDR3_GFX
+  // cgfx read-response demux: program-ROM reads served by the SDRAM arbiter (u_arb), gfx-image
+  // reads by DDR3 (u_gfxddr). Only ONE is requested at a time (gated by cgfx_is_rom on each
+  // side), so select the byte/ack back to wolf_mem on the same flag. (Declared here, ahead of
+  // u_arb/u_gfxddr, for Questa's declaration-before-continuous-assign rule.)
+  logic [7:0] arb_cgfx_data, gfx_cgfx_data;
+  logic       arb_cgfx_ack,  gfx_cgfx_ack;
+  assign cgfx_data = cgfx_is_rom ? arb_cgfx_data : gfx_cgfx_data;
+  assign cgfx_ack  = cgfx_is_rom ? arb_cgfx_ack  : gfx_cgfx_ack;
+`endif
   logic        scan_req; logic [17:0] scan_addr; logic [15:0] scan_data; logic scan_ack;
   // WOLF 1st flash: VRAM on SDRAM (DDR3 deferred). Declare the vsd channel + tie the DDR3
   // master off (wolf_memsys owns VRAM over the SDRAM arb; the DDR3 port is wired to the HPS
@@ -278,6 +289,7 @@ module wolf_top
     .erase_busy(erase_busy), .blit_busy(blit_busy),
     // external gfx/ROM read (CPU gfx window) — serves BOTH gfx (empty, deferred) AND prog ROM
     .cpu_gfx_rd(cgfx_rd), .cpu_gfx_raddr(cgfx_addr), .cpu_gfx_rdata(cgfx_data), .cpu_gfx_rack(cgfx_ack),
+    .cpu_gfx_is_rom(cgfx_is_rom),
     // VRAM SDRAM channel + video scanout (memsys's fb_ack is internal — not a port)
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
 `ifdef USE_DDR3_VRAM
@@ -414,13 +426,17 @@ module wolf_top
     .rsd_addr(rsd_addr), .rsd_din(rsd_din), .rsd_be(rsd_be), .rsd_rd(rsd_rd), .rsd_wr(rsd_wr),
     .rsd_dout(rsd_dout), .rsd_ack(rsd_ack),
 `ifdef USE_DDR3_GFX
-    // gfx ROM moved to DDR3 -> the SDRAM arbiter's SRC (blitter) AND CGFX (CPU gfx-window)
-    // channels are both unused; wolf_dma's src_* port and wolf_mem's cgfx_* port are wired
-    // to wolf_gfx_ddr_top below instead (matches the vsd_* tie-off pattern just above for
-    // the analogous USE_DDR3_VRAM move). The cgfx redirect is what makes the boot ROM-
-    // checksum ("ROM CHIPS BAD") read REAL data — the SDRAM gfx region is a never-loaded
-    // 0x180000-byte stub.
-    .cgfx_rd(1'b0), .cgfx_addr(24'd0), .cgfx_data(), .cgfx_ack(),
+    // Only GFX moved to DDR3. wolf_mem's ONE cgfx read port carries BOTH gfx-image reads
+    // (-> DDR3) AND program-ROM reads (program ROM stays in SDRAM @SDRAM_ROMB — the download
+    // writes maincpu u54/u63 to SDRAM; only gfx index-1 goes to DDR3). Demux on cgfx_is_rom
+    // (region==R_ROM, latched at fetch launch) — NOT on address: gfx bank-0 [0,0x800000)
+    // overlaps program ROM [0x180000,...). ROM reads -> this SDRAM arbiter cgfx port with the
+    // SAME addressing as the non-DDR3 path (proven); gfx reads -> u_gfxddr below. Serving ALL
+    // cgfx (incl. ROM) from DDR3 was the boot bug: the reset-vector fetch hit never-loaded DDR3
+    // and read 0 -> CPU ran from ~0 in VRAM (cab p0020diag: row1=0, live PC in R_VRAM).
+    // The blitter SRC channel is DDR3-only (gfx source) -> stays tied off here.
+    .cgfx_rd(cgfx_rd & cgfx_is_rom), .cgfx_addr(cgfx_addr[23:0]),
+    .cgfx_data(arb_cgfx_data), .cgfx_ack(arb_cgfx_ack),
     .src_rd(1'b0), .src_addr(24'd0), .src_data(), .src_ack(),
 `else
     .cgfx_rd(cgfx_rd), .cgfx_addr(cgfx_addr[23:0]), .cgfx_data(cgfx_data), .cgfx_ack(cgfx_ack),
@@ -441,7 +457,7 @@ module wolf_top
   wolf_gfx_ddr_top u_gfxddr (
     .clk(clk), .rst(core_rst), .sdram_por(sdram_por),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
-    .cg_req(cgfx_rd), .cg_addr(cgfx_addr), .cg_data(cgfx_data), .cg_ack(cgfx_ack),
+    .cg_req(cgfx_rd & ~cgfx_is_rom), .cg_addr(cgfx_addr), .cg_data(gfx_cgfx_data), .cg_ack(gfx_cgfx_ack),
     .dl_wr(gfx_dl_wr), .dl_addr(gfx_dl_addr), .dl_data(gfx_dl_data), .dl_ack(gfx_dl_ack),
     .dbg_wbeats(dbg_gfx_wbeats), .dbg_srd(dbg_gfx_srd), .dbg_cgrd(dbg_gfx_cgrd),
     .ddram_addr(gfx_ddram_addr), .ddram_burstcnt(gfx_ddram_bc),

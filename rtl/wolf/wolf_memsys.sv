@@ -144,6 +144,7 @@ module wolf_memsys
   , output logic [25:0] cpu_gfx_raddr   // [25:24] nonzero only under USE_DDR3_GFX gfxbank
   , input  logic [7:0]  cpu_gfx_rdata
   , input  logic        cpu_gfx_rack
+  , output logic        cpu_gfx_is_rom  // 1=prog ROM(SDRAM) 0=gfx(DDR3): top-level cgfx demux key
 `endif
 `ifdef USE_SDRAM_VRAM
   // VRAM SDRAM channel + video scanout read port — exposed to the top controller/video.
@@ -255,7 +256,7 @@ module wolf_memsys
     .erase_lines(erase_lines), .erase_busy(erase_busy)
 `ifdef YM_EXT_RD
     , .gfx_rd(cpu_gfx_rd), .gfx_raddr(cpu_gfx_raddr),
-      .gfx_rdata(cpu_gfx_rdata), .gfx_rack(cpu_gfx_rack)
+      .gfx_rdata(cpu_gfx_rdata), .gfx_rack(cpu_gfx_rack), .cgfx_is_rom(cpu_gfx_is_rom)
 `endif
 `ifdef USE_SDRAM_VRAM
     , .fb_ack(mem_fb_ack)
