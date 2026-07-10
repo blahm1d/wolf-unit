@@ -141,8 +141,12 @@ module tb_wolf_mem;
     // ---- 5. io_r status (case 4) + port (case 0) ---------------------------
     // offset s = (widx-WB_IO)&7. 0x01800040 -> off 4 -> status; 0x01800000 -> off0 -> port0
     rd(32'h01800040, 6'd16, d); check("io_status_case4", d, {16'h0, (4'h5<<12)|16'h0ABC});
-    rd(32'h01800000, 6'd16, d); check("io_port0", d, 32'h0000AAAA); // inputs[15:0]
-    rd(32'h01800030, 6'd16, d); check("io_port3", d, 32'h0000DDDD); // off3 -> inputs[63:48]
+    rd(32'h01800000, 6'd16, d); check("io_port0", d, 32'h0000AAAA); // inputs[15:0] = IN0
+    // Wolf port order: m_ports = {IN0, IN1, DSW, IN2} (midwunit.h:35) ->
+    // off2 = DSW = inputs[63:48], off3 = IN2 = inputs[47:32] (NOT the donor
+    // Y/T-unit off2=IN2/off3=DSW order — the inherited-enum fork bug).
+    rd(32'h01800020, 6'd16, d); check("io_port2_dsw", d, 32'h0000DDDD); // off2 -> inputs[63:48]
+    rd(32'h01800030, 6'd16, d); check("io_port3_in2", d, 32'h0000CCCC); // off3 -> inputs[47:32]
 
     // ---- 6. io_w case 1 (resets) + case 3 (watchdog) -----------------------
     clr_mon();

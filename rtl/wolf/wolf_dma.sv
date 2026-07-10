@@ -221,6 +221,10 @@ module wolf_dma
   // S_SETUP precomputes rowbits = width*bpp (constant per blit); the pre-states
   // register the narrowed operands and then the *bpp products, so the apply
   // states (S_ROWADV / S_SAAPP) are pure adds. Bit-identical (bounded operands).
+  logic               clip_gap;              // timing bubble: forces >=2 cycles between an
+                                             // ix write and any clip-run o_r consume, making
+                                             // the sdc ix->o_r multicycle-2 architecturally
+                                             // safe (see S_PIX TIMING comment)
   logic [13:0]        rowbits_r;             // width_c * bpp_c (:580 factor)
   logic [8:0]         tyr_r;                 // ty_w, scale row count (<=256)
   logic [10:0]        w2p_r, w3p_r;          // (w2_ns/w3_ns > 0 ? : 0), <=width
@@ -474,7 +478,7 @@ module wolf_dma
       leftclip_c <= 10'd0; rightclip_c <= 10'd0;
       startskip_c <= 32'sd0; endskip_c <= 32'sd0;
       offset_r <= 32'd0; o_r <= 32'd0;
-      ix <= 32'sd0; iy <= 32'sd0; width_fp <= 32'sd0;
+      ix <= 32'sd0; iy <= 32'sd0; width_fp <= 32'sd0; clip_gap <= 1'b1;
       sx <= 10'd0; sy <= 9'd0;
       pre_r <= 32'sd0; post_r <= 32'sd0;
       b0_r <= 8'd0; skipval_r <= 8'd0; px_r <= 8'd0;
@@ -560,19 +564,33 @@ module wolf_dma
         S_RPAPP: begin
           ix  <= ix + $signed(txm_r);             // :487
           o_r <= o_r + ((txm_r >> 8) * bpp32);    // :488
+          clip_gap <= 1'b1;                       // ix just changed -> bubble before any
+                                                  // clip-advance consumes it (see TIMING)
         end
 
         // ---- pixel loop: while (ix < width) (:503-559) ---------------------
+        // TIMING (measured, gfx5 STA): the ix -> dx_w -> *bpp -> o_r chain is ~11ns,
+        // the single deepest cluster in the whole design (191 of the top 200 failing
+        // paths at 96 MHz). Between REAL pixels the FSM spaces updates by >=2 cycles
+        // (PXB0/PXB1/WR ack waits), but a CLIP RUN advanced every cycle — the one
+        // back-to-back case. clip_gap forces every clip advance (and the first after
+        // any other ix writer) onto every OTHER cycle, so rtl/sdram.sdc can declare
+        // the chain multicycle-2 SAFELY. Cost: clipped pixels skip at half rate
+        // (<=width extra cycles per clipped row-edge — noise vs the pixel loop).
         S_PIX: begin
           if (pix_remain && !in_clip) begin
-            // clipped pixel: no read/write, pointers still advance (:541-559)
-            sx <= xflip_c ? (sx - 10'd1) : (sx + 10'd1);
-            if (!scale_c) begin
-              ix  <= ix + 32'sd256;               // :550
-              o_r <= o_r + bpp32;                 // :551
-            end else begin
-              ix  <= ix + xstep_s;                // :556
-              o_r <= o_r + (dx_w[8:0] * bpp_c);   // :558 (narrowed: dx<=256, ==dx_w*bpp32)
+            if (clip_gap) clip_gap <= 1'b0;       // bubble: let the o_r adder settle
+            else begin
+              // clipped pixel: no read/write, pointers still advance (:541-559)
+              sx <= xflip_c ? (sx - 10'd1) : (sx + 10'd1);
+              clip_gap <= 1'b1;
+              if (!scale_c) begin
+                ix  <= ix + 32'sd256;             // :550
+                o_r <= o_r + bpp32;               // :551
+              end else begin
+                ix  <= ix + xstep_s;              // :556
+                o_r <= o_r + (dx_w[8:0] * bpp_c); // :558 (narrowed: dx<=256, ==dx_w*bpp32)
+              end
             end
           end
         end
@@ -588,6 +606,8 @@ module wolf_dma
           end
           if (!do_write_w || fb_ack) begin        // accepted (or nothing) -> advance
             sx <= xflip_c ? (sx - 10'd1) : (sx + 10'd1); // :542-545
+            clip_gap <= 1'b1;                     // bubble before a clip-advance consumes
+                                                  // the ix written here (see S_PIX TIMING)
             if (!scale_c) begin
               ix  <= ix + 32'sd256;               // :550
               o_r <= o_r + bpp32;                 // :551

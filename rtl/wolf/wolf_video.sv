@@ -37,23 +37,34 @@
 module wolf_video
   import wolf_pkg::*;
 #(
-  // Timing = MAME 0.280 midwunit set_raw (midwunit.cpp:647), which the comment
-  // there notes is literally the programmed TMS340 regs (readback-confirmed):
-  //   pixclock 8 MHz, htotal 506, hbend(heblnk) 101, hbstart(hsblnk) 501,
-  //   vtotal 289, vbend(veblnk) 20, vbstart(vsblnk) 274.
+  // Timing = MAME 0.280 midwunit set_raw (midwunit.cpp:647): pixclock 8 MHz, htotal 506,
+  // hbend(heblnk) 101, hbstart(hsblnk) 501, vtotal 289, vbend(veblnk) 20, vbstart(vsblnk) 274.
   //   => active 400x254; refresh 8e6/(506*289) = 54.707 Hz.
-  // FP/SYNC/BP are the faithful split from the 34010 H/VESYNC regs (HESYNC=43,
-  // VESYNC=3); H_BP/V_BP fall out as 0 because sync wraps to exactly active-start.
-  // The exact FP/SYNC/BP split is COSMETIC for the pixel path (only active/DE
-  // pixels carry palette color); active window + col wrap are what matter.
+  // FP/SYNC/BP CORRECTED from the actual T-unit CRTC register program (NBA Hangtime
+  // SRC/MAIN.ASM:1122-1130, same Wolf/T-unit GSP hardware family as UMK3): HESYNC=02Bh=43,
+  // HEBLNK=HEBLNKINIT=65h=101, HSBLNK=1F5h=501, HTOTAL=1F9h+1=506; VESYNC=3, VEBLNK=20,
+  // VSBLNK=274, VTOTAL=288+1=289. Per tms34010.cpp get_display_params/SMART_IOREG, one
+  // line/frame is regions [0,HESYNC)=SYNC, [HESYNC,HEBLNK)=BACK PORCH, [HEBLNK,HSBLNK)=ACTIVE,
+  // [HSBLNK,HTOTAL+1)=FRONT PORCH (wrap). Rotated to this module's ACTIVE-first hc=0 framing:
+  //   H_FP = HTOTAL(506)-HSBLNK(501) = 5;  H_SYNC = HESYNC-0 = 43;  H_BP = HEBLNK-HESYNC = 58.
+  //   V_FP = VTOTAL(289)-VSBLNK(274) = 15; V_SYNC = VESYNC-0 = 3;   V_BP = VEBLNK-VESYNC = 17.
+  // A prior version guessed BP=0 (assumed sync wraps directly to active-start, i.e. HEBLNK==
+  // HESYNC) — false: HEBLNK-HESYNC=58, a real 58-cycle back porch the old split dropped
+  // entirely, likely the cause of the right-edge clip seen on cab (mistimed hsync leaves the
+  // downstream scaler no settle margin before active, and 48 (wrong FP) vs 5 (true FP) pushes
+  // sync tens of cycles later in the line than the real raster).
   parameter int H_ACT  = 400,   // visible pixels (HSBLNK-HEBLNK = 501-101); VRAM 512 cols, 0..399 shown
-  parameter int H_FP   = 48,    // 506 - 400 active = 106 blank; FP=HESYNC_remap-H_ACT
-  parameter int H_SYNC = 58,
-  parameter int H_BP   = 0,
+  parameter int H_FP   = 5,
+  parameter int H_SYNC = 43,
+  parameter int H_BP   = 58,
   parameter int V_ACT  = 254,   // visible lines (VSBLNK-VEBLNK = 274-20)
-  parameter int V_FP   = 18,    // 289 - 254 active = 35 blank
-  parameter int V_SYNC = 17,
-  parameter int V_BP   = 0
+  parameter int V_FP   = 15,
+  parameter int V_SYNC = 3,
+  parameter int V_BP   = 17,
+  parameter logic [11:0] COL_TAP = 56    // DPYTAP=28 (MAIN.ASM:1150) << 1; a real module param (not
+                                 // buried in a localparam) so callers can size their VRAM
+                                 // prefetch window to cover [COL_TAP, COL_TAP+H_ACT) instead
+                                 // of silently under-fetching (see wolf_top.sv NCOL).
 )(
   input  logic        clk,
   input  logic        rst,
@@ -125,17 +136,28 @@ module wolf_video
     s0_vs = (vc >= V_ACT + V_FP) && (vc < V_ACT + V_FP + V_SYNC);
   end
 
-  // frame-buffer address: ((rowaddr<<9) & 0x3fe00) + (x & 0x1ff).
+  // frame-buffer address: ((rowaddr<<9) & 0x3fe00) + ((x + coltap) & 0x1ff).
   // This is exactly midtunit_v.cpp:848 src = &videoram[(rowaddr<<9)&0x3fe00] with
   // rowaddr = base_row + scanline (the measured +1-per-line DPYADR progression)
-  // and the src[coladdr++ & 0x1ff] 512-col wrap (:854). FB_ROWSHIFT=9.
+  // and the src[coladdr++ & 0x1ff] 512-col wrap (:854), coladdr STARTING at
+  // params->coladdr<<1 (tms34010.cpp:1153 get_display_params), NOT 0. FB_ROWSHIFT=9.
+  // COL_TAP: params->coladdr = ((dpyadr&0x7c)<<4) | (DPYTAP&0x3fff); the DPYTAP term is
+  // a fixed boot-time GSP register (NBA Hangtime SRC/MAIN.ASM:1150, same T-unit gspioinit_t
+  // table as the CRTC regs, WRITE-ONCE, never reprogrammed elsewhere in that source) =
+  // 28 -> coladdr contribution 28<<1 = 56 = exactly (512-400)/2, i.e. the visible 400-wide
+  // window is CENTERED in the 512-col VRAM, not left-aligned at column 0. Dropping this
+  // (assumed column 0 = first visible pixel) reads the wrong 400-col sub-window: content
+  // meant for the true window's right side falls outside ours and is lost — the observed
+  // cab right-edge text clip. (The dpyadr&0x7c term is display-cycle-dependent — omitted
+  // here as a simplification; DPYTAP dominates. Revisit only if a smaller residual
+  // horizontal jitter remains after this fix.)
   // The & 0x3fe00 mask is transcribed VERBATIM from :848 — it drops rowaddr bits
   // >= 9 (rowaddr >= 0x200), so the row base wraps within the first 0x3fe00 words
   // of videoram. On UMK3 the game only programs base 0 / 256 (both < 0x200) so the
   // mask is a no-op in normal play, but MAME masks unconditionally and we match it
   // (cross-validated against the Python golden model, mask-truncation vectors).
   assign vram_raddr = FB_ADDR_W'((((base_row + s0_y) << FB_ROWSHIFT) & 32'h3fe00)
-                                 + (s0_x & 12'h1ff));
+                                 + ((s0_x + COL_TAP) & 12'h1ff));
 
   // Three register stages from s0: vram_rdata (external BRAM), pal_rdata
   // (external BRAM), and the vid_* output register. Delay control signals by 3.

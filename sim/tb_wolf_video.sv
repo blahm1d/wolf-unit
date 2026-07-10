@@ -140,8 +140,14 @@ module tb_wolf_video;
 
         // Pre-rotate the contract row by ca so DUT col-i reads contract (ca+i).
         // base = (rowaddr<<9)&0x3fe00 (matches DUT (base_row<<9) for row<0x200).
+        // The DUT now bakes in a fixed +COL_TAP column offset internally (gospel
+        // DPYTAP=28<<1=56, tms34010.cpp:1153 / NBA MAIN.ASM:1150 -- the real hardware's
+        // display-tap register, previously missing here entirely). So pre-rotate by
+        // (ca - COL_TAP), not ca: the DUT's own (s0_x+COL_TAP) addressing still needs
+        // to land on true contract column (ca+i). Verilog's 2's-complement `&` on a
+        // negative `ca` still yields the correct mod-512 wrap (512 is a power of 2).
         base = (rowaddr << 9) & 32'h3fe00;
-        ca   = (coladdr << 1);
+        ca   = (coladdr << 1) - dut.COL_TAP;
         for (k=0;k<512;k=k+1) rowbuf[k]      = vram[base + k];
         for (k=0;k<512;k=k+1) vram[base + k] = rowbuf[(ca + k) & 32'h1ff];
 

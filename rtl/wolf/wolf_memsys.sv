@@ -141,7 +141,7 @@ module wolf_memsys
 `ifdef YM_EXT_RD
   // CPU read-only external port (gfx/ROM in SDRAM) — exposed to the top controller.
   , output logic        cpu_gfx_rd
-  , output logic [23:0] cpu_gfx_raddr
+  , output logic [25:0] cpu_gfx_raddr   // [25:24] nonzero only under USE_DDR3_GFX gfxbank
   , input  logic [7:0]  cpu_gfx_rdata
   , input  logic        cpu_gfx_rack
 `endif

@@ -1,5 +1,312 @@
 # Arcade-UMK3_MiSTer — STATUS (entry point)
 
+## ◆ SOURCE DOCTRINE — READ BEFORE ANY WOLF/T-UNIT WORK
+UMK3 is Midway **Wolf-unit / T-unit**. MAME (`docs/mame-ref/`, `mame-gospel/midway/midtunit*`) is
+BEHAVIORAL gospel (the WHAT), but **NBA Hangtime's real source** (`../nba-hangtime/SRC/*.ASM`,
+`../nba-hangtime/SRC/*.EQU`, `../nba-hangtime/DOC/*.DOC`) is the SAME T-unit hardware family and is
+the board/register-level ground truth MAME's C++ reconstructs FROM. **Always cross-check both before
+concluding a hardware behavior** (CRTC/GSP register values, DMA/blit register semantics, memory map) —
+MAME alone has already produced two wrong "fixes" this project (a porch-split guess, an assumed-zero
+DPYTAP) that NBA's actual `MAIN.ASM` register-init table (`gspioinit_t`) immediately falsified/fixed.
+Grep `SRC/*.ASM`/`SRC/*.EQU` for the register/constant name FIRST, not just MAME's C++ reconstruction
+of it. Standing rule, not a one-off — do not wait to be reminded.
+
+**★★★ CAB-CONFIRMED 2026-07-09: `Arcade-UMK3_coltap.rbf` — screen now centered, right-edge text
+clipping CLEARED.** Both the DDR3-VRAM forwarding fix ("RAM CHIPS BAD" → boot reaches CMOS/dipswitch/
+serial screens) and the `COL_TAP=56` DPYTAP fix (NBA `MAIN.ASM:1150`) are cab-proven. Boot now reaches
+a correctly-framed game/config screen. NEXT: continue past this screen (attract/gameplay) — likely
+needs the GFX pipeline (in progress, see below) since sprites/tiles haven't been wired in yet.
+
+**★★★★ 2026-07-09 GFX DDR3 read path DESIGNED + BUILT + proven at 3 levels (sim only, not yet wired
+into wolf_mem/wolf_top/MRA/hardware).** Real gfx ROM assembled (`sim/make_wolf_gfx_hex.py`, 32MB,
+byte-interleaved per `midwunit.cpp` `ROM_START(umk3)`, CRC-verified + confirmed byte-exact against
+MAME's live-loaded `"video"` memregion). Built a genuine pixel-level oracle (`mame-gospel/trace/
+postblit_dump.lua`) that captures MAME's real VRAM before/after UMK3's actual first content blit.
+**Proven bit-exact (0/120 mismatches) at all three levels:** (1) `sim/run_wolf_dma_realpixels.sh` —
+the Python golden model with real gfx+real offset; (2) `sim/run_wolf_dma_realgfx_rtl.sh` — the actual
+`wolf_dma.sv` RTL directly against a real-data array; (3) `sim/run_wolf_dma_ddr3_realgfx.sh` — the
+FULL new hardware path: `wolf_dma` → new `rtl/sdram/wolf_gfx_ddr_top.sv` → `stv_vram_ddr_agent.sv`
+(REUSED VERBATIM, no changes — it's a generic word-addressed DDR3 Avalon primitive, not VRAM-specific)
+→ the same faithful `ddr3_avalon_model.sv` oracle already cab-proven on the VRAM path. GFX_DDR_BASE=
+`29'h6800000` (byte 0x34000000), clear of VRAM's ~512KB footprint at 0x32000000, inside the region-3
+HPS-DDR3 window. Design follows the ALREADY-DECIDED memory-partition call (gfx ROM → DDR3, cold/
+read-only/burst-friendly, kept off the primary SDRAM already committed to main RAM+VRAM) and the
+Night Slashers/STV precedent. First cut is deliberately simple (no cache, one DDR3 beat per byte
+request) — `wolf_dma`'s own request cadence tolerates arbitrary `src_ack` latency by construction;
+add caching only if a real measurement shows DDR3-starvation (ship-and-measure doctrine). Existing
+DDR3-VRAM regression (P0 loopback + P1 xdiff) and the 160-case `wolf_dma` matrix both re-confirmed
+unaffected. **A real, non-obvious debugging trap hit along the way (worth remembering): the RTL
+initially appeared to draw NOTHING for the real blit — root cause was MY OWN STIM file using
+decimal-looking offset strings ("15","12","13"...) that the TB's `%h`(hex) parser silently
+misread (15→0x15&0xF=5, 12→2, 13→3), NOT an RTL bug. Caught by cycle-level signal tracing
+(`dut.regf[13]` etc.), not by assuming the RTL was wrong.**
+**★★★★★ 2026-07-09 (cont'd) — real player inputs wired (caught+fixed a bit-ordering bug) + the
+DDR3-GFX subsystem fully designed/built/wired into `wolf_top.sv` (gated, not yet flashed).**
+- **Inputs**: `Arcade-SmashTV.sv` `IN0/IN1/IN2` were hardcoded `0xFFFF` (why "ANY BUTTON TO
+  CONTINUE" couldn't be dismissed). Mapped from gospel `mame-gospel/midway/midwunit.cpp
+  INPUT_PORTS_START(mk3):136-215` onto `joystick_0/1` per CONF_STR's existing button list
+  (`High Punch,Low Punch,Block,High Kick,Low Kick,Run,Start,Coin` → bits[11:4]+Start/Coin),
+  UDLR convention matching the proven STV core. **Caught + fixed an off-by-one bit-shift in
+  IN2 (Start2/Start1 landed one bit high) by hand re-verifying bit-by-bit BEFORE flashing** —
+  worth the extra pass. `Arcade-UMK3_inputs2.rbf` build in flight.
+- **DDR3-GFX subsystem, now fully wired into `wolf_top.sv`** (gated behind a new opt-in macro
+  `USE_DDR3_GFX`, default OFF — mirrors how `USE_DDR3_VRAM` itself was introduced, so the
+  cab-proven VRAM-DDR3 path and the input build are completely untouched unless opted in):
+  - `rtl/sdram/wolf_gfx_ddr_top.sv` gained a boot-copy WRITE side (accumulates 8 bytes into a
+    beat, one full-beat write per 8th byte; `dl_active` time-multiplexes it against the
+    blit-time read side — temporally exclusive by construction). Write/read round-trip proven
+    bit-exact, 4096 bytes incl. all beat-alignment edge cases (`tb_wolf_gfx_ddr_top_roundtrip`).
+  - **NEW `rtl/sdram/wolf_ddr3_arb.sv`** — the framework provides only ONE physical HPS DDR3
+    port; VRAM's `stv_vram_ddr_top` already uses it directly, so GFX needs a 2-way grant-held
+    arbiter (VRAM priority), not its own connection. **Caught + fixed a real deadlock via sim**
+    (`tb_wolf_ddr3_arb`): a naive "busy=1 whenever ungranted" design de-granted a READ the
+    instant its `rd` pulse dropped — which happens the moment the request is merely ACCEPTED,
+    before the data beats actually arrive — cutting off `dout_ready` mid-burst and hanging the
+    agent forever. Fixed by tracking each transaction to TRUE completion (write: busy-drop
+    while `we` held; read: count down `burstcnt` beats of `dout_ready`). Proven via 2-master
+    contention (interleaved writes/reads, zero cross-talk).
+  - **NEW `rtl/wolf/wolf_gfx_interleave.sv`** — the byte-interleave transform (linear
+    `ioctl_download` MRA-stream → the 32MB gfx region's real layout), done at download time
+    like this project's own precedent for the prog-ROM u54/u63 interleave. Verified against the
+    already gospel-proven `umk3_gfx.hex`: 5040 checks, 0 mismatches.
+  - `wolf_top.sv`: new `gfx_dl_wr/addr/data/ack/active` ports; under `USE_DDR3_GFX`, `wolf_dma`'s
+    src port routes to `wolf_gfx_ddr_top` (SDRAM arbiter's SRC channel tied off) and VRAM's
+    `stv_vram_ddr_top` routes through `wolf_ddr3_arb`'s "A" side instead of `DDRAM_*` directly.
+    `build_sv2v.sh` + `files.qip` updated for the 2 new sv2v'd modules + 1 Quartus-native
+    module. sv2v-clean with both macros (36 files, 0 errors) — not yet a full Quartus build.
+  - Full regression re-confirmed clean throughout (wolf_dma 160/160, DDR3-VRAM P0+P1, all new
+    gfx tests) — nothing broken by the new wiring.
+**NEXT (not yet done): the boot-copy download FIFO** in `Arcade-SmashTV.sv` (mirror the SAME
+file's existing proven 512-deep/HWM=256 `iol_fifo` pattern for the prog-ROM path — `ioctl_wait`
+needs round-trip-latency headroom, not a 1-cycle stall, per that code's own hard-won comment),
+wired through `ioctl_index==1` → `wolf_gfx_interleave` → the FIFO → `wolf_top`'s new `gfx_dl_*`
+ports, **+ MRA `<rom index="1">` entries** (20 gfx chips, order = `sim/
+make_wolf_gfx_linear_hex.py`'s `CHIPS` list) **+ a full `USE_DDR3_GFX` Quartus build + cab
+flash.**
+
+**★★★★★★ 2026-07-09 NBA-SOURCE AUDIT ("shake the work") — found + fixed a real DSW default bug
+that likely explains "ERRORS DETECTED"; identified a real (separate, lower-priority) `cgfx`
+gap for later.** Per the standing doctrine (STATUS.md top), cross-checked this session's work
+against NBA Hangtime's actual disassembled source, not just MAME's C++ reconstruction:
+- **Active-low input convention independently CONFIRMED** (not just MAME-asserted): NBA's own
+  switch-read code does `move *a2,a0` then `not a0` — the exact active-low→active-high
+  inversion I assumed, from real disassembled source, not just `IP_ACTIVE_LOW` tags.
+- **Blitter gfx addressing confirmed gfxbank-INDEPENDENT** (so `wolf_dma`'s DDR3 wiring needs
+  no gfxbank handling): MAME's `dma_w` gfxoffset computation never references
+  `m_gfxbank_offset` — that only applies to the SEPARATE CPU-direct gfx-window read path.
+- **★ Found: DSW default bug.** `dsw=16'hFFFF` (blanket) matched most DIP fields by
+  coincidence but got **"Powerup Test" (bit9) wrong — real MAME default is OFF, blanket-FFFF
+  forced it ON.** NBA's `DIAG.ASM` (~1690-1725) shows this DIP gates a boot-time gfx-ROM
+  CHECKSUM self-test (`PROMCHIPS`/`IROMCHIPS_8MEG` via `ROMCHECK`, bank-switched through
+  `SYSCTRL`) that sits DIRECTLY BESIDE the `SRAMCHIPS` test this core already passes on the
+  cab — i.e. this is part of NORMAL POST, not a hidden test-menu-only routine. With Powerup
+  Test wrongly forced on, the CPU would checksum gfx ROM that's never been loaded by any
+  build — plausibly THE cause of "ERRORS DETECTED." **Fixed: `dsw` now the gospel-exact OR of
+  each DIP field's real MAME default = `16'hD47D`** (was `16'hFFFF`), cited per-field in the
+  source comment. NOT yet cab-confirmed as the fix — well-grounded hypothesis, needs the next
+  flash to verify (measure, don't just trust the reasoning).
+**★★★★★★★★ 2026-07-09 CAB-CONFIRMED: `Arcade-UMK3_inputs3.rbf` (corrected IN2 + DSW=0xD47D)
+runs PAST "ANY BUTTON" and through a sound-debug screen — new milestone.** User: "this is from
+the 5:40pm build" (matches `Arcade-UMK3_inputs3.rbf`'s build timestamp) — cab shows the game's
+UI chrome (blue bars, likely menu/attract layout) rendering via flat-color blitter fills, with
+a blank/hollow center where sprite/logo graphics would be. **Exactly the expected state**: this
+build never loads gfx ROM (`USE_DDR3_GFX` not enabled), so anything needing real gfx data (vs a
+constant-color fill) is correctly absent. Confirms the boot chain (RAM/DDR3 → video → CMOS/DSW →
+inputs → into game/attract logic) is now solid all the way through. The `gfx1` build (first-ever
+`USE_DDR3_GFX` build) should fill in the missing graphics.
+
+**★★★★★★★ 2026-07-09 (cont'd) — the boot-copy download FIFO + MRA gfx entries are IN**
+(mirrors the proven prog-ROM `iol_fifo` exactly: 512-deep/HWM=256, `sdram_por`-reset — fixed
+one real bug in my own new code before it shipped: I'd initially reset on raw `~locked`
+instead of `sdram_por`, the exact async-CDC hazard P0022 exists to prevent; the pre-existing
+`dl_ytwr_cnt` diagnostic counter tolerates that, a real download data path does not).
+`Arcade-SmashTV.sv`: `gfx_download = ioctl_download & (ioctl_index==1)` → `wolf_gfx_interleave`
+→ FIFO → `wolf_top`'s `gfx_dl_*` ports; `combined_ioctl_wait = yt_ioctl_wait | gfxdl_wait` now
+feeds `hps_io` (was just `yt_ioctl_wait`, prog-ROM only). MRA `<rom index="1">` added: 20 gfx
+chips, RAW linear order (not pre-interleaved — the core does that at download time, matching
+the project's own prog-ROM-interleave precedent), CRCs from gospel `ROM_START(umk3)`. **NOT
+yet built or flashed** — the wiring is inert/harmless in any build without `-DUSE_DDR3_GFX`
+(confirmed structurally: `gfxdl_wait` ties into an OR so it's always 0 when the FIFO never
+receives index=1 traffic; `gfx_dl_active` just never matters since `wolf_top`'s `else` branch
+ties `gfx_dl_ack=0` regardless). **NEXT: a build WITH `-DUSE_DDR3_GFX` — first real end-to-end
+test of the whole pipeline — then cab flash.**
+- **Found (separate, real, lower-priority): the CPU-direct gfx-window read path (`cgfx`,
+  `wolf_mem.sv`'s `cpu_gfx_rd/raddr/rdata/rack`, used for exactly this ROM-checksum self-test
+  and possibly other CPU-side gfx access) is a DIFFERENT SDRAM-arbiter channel from the
+  blitter's `src_*` port and was NOT touched by this session's `USE_DDR3_GFX` wiring — it
+  still points at the old, undersized (`GFX_BYTES=0x180000`), never-loaded SDRAM gfx region.**
+  Even after the DDR3-GFX pipeline is fully wired for the BLITTER (sprite rendering), this
+  CPU-direct path would still return wrong/incomplete data if anything (game code, or a
+  DIP-gated test-menu re-run of this same checksum) exercises it. Needs its own arbitration
+  (a requester ABOVE `wolf_gfx_ddr_top`'s read side, shared with the blitter — CPU-direct
+  checksum access and blit-time rendering are not obviously temporally exclusive the way
+  boot-download and blitting are) — scoped but not started. Lower priority than the FIFO/MRA
+  work above since the DSW fix should clear the IMMEDIATE POST-blocking symptom; this matters
+  once real sprites need to render AND something exercises the CPU-direct path.
+
+**★★★★★★★★★ 2026-07-09 (cont'd) — final pre-flash audit while `gfx1` builds: `cgfx` gap
+DOWNGRADED (evidence, not guess); one arbiter fairness risk flagged (watch, not fixed).**
+While the first `-DUSE_DDR3_GFX` Quartus build ran, re-audited the new wiring fresh (reset
+discipline, MRA-vs-interleave chip ordering) and extended the `cgfx` investigation into NBA's
+**real gameplay code**, not just `DIAG.ASM`:
+- **`cgfx`/CPU-direct-gfx-window priority confirmed LOW with real evidence.** Grepped every
+  `../nba-hangtime/BACKUP/CODE113L/*.ASM` file that references `SYSCTRL` (the gfxbank-select
+  register). `MAIN.ASM`/`NDSP1.ASM`/`UTIL.ASM`'s active writes all manipulate OTHER SYSCTRL
+  bits (watchdog-clear bit 0x2000, init flags, 7-seg LED) and explicitly PRESERVE bits[15:8]
+  (`srl 8,a0 / sll 8,a0` before OR-ing in a low-byte-only value) rather than setting a new
+  gfxbank — none of them bank-switch. `UNZIP.ASM`'s two `SYSCTRL` writes are commented-out
+  dead code. Only `DIAG.ASM` actively sets the gfxbank bits. Combined with MAME's
+  `midwunit_gfxrom_r` mapping (`midwunit.cpp:125`) having no other caller in the driver:
+  **the CPU-direct gfx path is diagnostic/self-test-only, not exercised by normal
+  attract/gameplay.** The `cgfx` gap stays open but is now confirmed low-risk for the
+  sprites-render milestone, not just assumed so — fix it only if/when a cab symptom
+  (garbled self-test screen, DIP-gated re-run of the checksum) actually points at it.
+- **Flagged (not fixed): possible `wolf_ddr3_arb` fairness starvation of the GFX side.**
+  The arbiter (`rtl/sdram/wolf_ddr3_arb.sv`) re-samples `a_req`/`b_req` only from `G_NONE`;
+  if VRAM (A, priority) re-asserts a request in the SAME cycle its grant releases, GFX (B)
+  never gets sampled and could stall indefinitely. Correctness is safe either way (GFX just
+  waits, no corruption), and VRAM's own read cadence is row-burst/cached (not literally
+  zero-gap) plus hblank/vblank give GFX real windows every line and every frame — so this is
+  very likely fine, but unproven. **Watch for it as a specific failure signature**: blits that
+  start but never finish (a sprite region that stays blank indefinitely while everything else
+  renders), especially during dense on-screen action. If seen, the fix is a small "B waited N
+  cycles → force-yield" counter in the arbiter, not a redesign.
+- Re-verified `wolf_gfx_ddr_top.sv`'s reset discipline (agent instance takes `sdram_por` only,
+  no `rst` mixed in — the exact P0022 pattern) and the MRA `<rom index="1">` part order against
+  `sim/make_wolf_gfx_linear_hex.py`'s `CHIPS` list byte-for-byte — both still consistent, no new
+  bugs found.
+
+**★★★★★★★★★★ 2026-07-09 `Arcade-UMK3_gfx1.rbf` BUILT — first-ever full `USE_DDR3_GFX` elaboration,
+0 errors, timing checked (not just skimmed).** `quartus_map`/`fit`/`sta`/`asm` all "successful, 0
+errors" (189/30/24/0 warnings); removal slack +0.224, min-pulse-width slack +0.520 (both positive,
+though removal margin dipped from +0.366 on the prior inputs3 build — expected, more logic added).
+**Went past the build script's own narrow summary this time and read the FULL STA setup/Fmax
+tables** (the script only greps removal/pulse-width, which can miss a real setup shortfall):
+main clock (`emu|pll|...divclk`, target 96.0 MHz) Fmax comes in at **89.44 MHz (slow/100C) / 85.94
+MHz (slow/-40C)** — a genuine ~7-10% worst-corner setup shortfall, not a rounding artifact. Traced
+it before flashing rather than assuming it's fine: cross-referenced the fitter's physical-synthesis
+"Timing optimization" log (1555 total node touches across the whole design) against which modules
+they land in. **Overwhelmingly pre-existing donor debt, not this session's new code**: >1000 touches
+are inside `tms34010_core` (the CPU — this project's own 16-patch history already establishes it as
+the design's known timing hot spot) + 153 in `ascal` (MiSTer's stock video scaler); my 3 new modules
+(`wolf_ddr3_arb`/`wolf_gfx_ddr_top`/`wolf_gfx_interleave`) account for **2 of 1555** (both in
+`wolf_ddr3_arb`'s `beats_left` counter — noted as a possible small future tightening, not worth a
+rebuild cycle for this size of contribution). Matches this project's own established STV precedent
+("timing clean, pre-existing fails are elsewhere, 0 in new DDR3 logic"). **Verdict: ready to flash**
+— the shortfall is real but attributable to already-shipped, already-cab-running CPU/scaler logic,
+not a new risk from tonight's work.
+
+**★★★★★★★★★★★ 2026-07-09 CAB REPORT ON `gfx1` ("same bad rom chips screen, same blue and
+black gradient — no sprites") → ROOT-CAUSED to THREE REAL BUGS + one logistics gap; full
+gfx-path REWORK executed (uncommitted), verification workflow in flight.** The cab report
+forked the diagnosis exactly as instrumentation should:
+- **Bug A (P0022-class, reintroduced by me):** `wolf_gfx_ddr_top`'s boot-copy write FSM was
+  reset by `rst` = `core_rst`, and `core_rst = rst | ~sdram_ready | ioctl_download | ~unp_done`
+  — HIGH during the ENTIRE download by construction → write path frozen for exactly the
+  window it exists to serve. I had put the DDR3 *agent* on `sdram_por` but left the write
+  FSM on core reset. The canonical P0022 failure class, caught on the cab not in sim because
+  (again) no TB held reset high across a download.
+- **Bug B (the fatal one even if A were fixed):** the emu top's `gfx_dl_active_r` phase
+  latch dropped the moment `sdram_por` deasserted — in the idle gap BEFORE the HPS sends a
+  single byte (`!ioctl_download && gfxdl_empty` true right away) → write side gated off
+  before data ever arrived.
+- **Bug C (found by inspection while designing the e2e TB — never reached hardware):** the
+  write side's 8-byte beat ACCUMULATOR assumed the download fills each DDR3 beat densely
+  0..7, but the interleave transform emits STRIDE-4 dest addresses (dest = base + off*4 +
+  lane) → `addr[2:0]==7` never fires for lanes 0-2 → ~75% of the ROM silently dropped. The
+  roundtrip TB passed because it pushed SEQUENTIAL addresses — a self-consistent-TB blind
+  spot (doctrine §5 violation by construction).
+- **The tell that exonerated the RTL on THIS flash:** with the new MRA, bugs A/B would have
+  HUNG the loading bar (FIFO→HWM→`ioctl_wait` stuck forever). The user saw no hang and
+  screens identical to inputs3 ⇒ ZERO index=1 bytes reached the core ⇒ almost certainly the
+  OLD MRA (no gfx block) was still on the SD card. **Next flash needs BOTH the new RBF and
+  the new MRA copied.**
+- **"ROM CHIPS BAD" root cause confirmed as the `cgfx` gap** (the checksum reads the CPU
+  gfx window, which still pointed at the never-loaded 0x180000 SDRAM stub). The earlier
+  "low-priority" call was WRONG — the cab shows the checksum runs on the normal boot path
+  (fresh CMOS likely forces full POST regardless of the Powerup-Test DIP).
+
+**THE REWORK (all uncommitted, sv2v-clean both configs):**
+1. `wolf_gfx_ddr_top.sv` REWRITTEN: no phase latch at all — per-TRANSACTION arbitration
+   (flush > blitter-read > cgfx-read) around the single agent; write front-end + owner FSM
+   on `sdram_por` (run while core_rst is high), read front-ends on `rst`; owner never
+   sequences on a requester that may reset away mid-flight ([[lessons_gate_fsm_not_output]]).
+   **Write path = WRITE-COMBINE + RMW FULL-BEAT (be=FF) with ~64-cycle idle-timeout flush.**
+   An intermediate per-byte partial-BE design was DRAFTED AND KILLED within the hour by the
+   project's own memory: **partial byte-enables on f2h_sdram1 are CAB-REFUTED — STV P1.5
+   `8f49cd4` measured the bridge DROPPING per-byte BE on 1-beat writes** (it's why
+   `ddr3_avalon_model` has `cfg_ignore_be` at all). The combine buffer merges the stream's
+   natural same-beat pairs (bytes 2k/2k+1 of a chip → lanes L, L+4 of one beat) into ONE
+   RMW each; the posted-write stale-read hazard (STV P1.6) is structurally avoided (a beat
+   re-read only ≥1MB of stream / ≥1 timeout later); e2e TB runs `cfg_ignore_be=1` +
+   `cfg_write_lat`=max as the PRIMARY config. New `cg_req/cg_addr[25:0]/cg_data/cg_ack`
+   port + dbg counters.
+2. **cgfx → DDR3:** `wolf_mem.sv` ext-fetch now applies the gospel gfxbank offset
+   (`{gfxbank,23'd0} +`, midtunit_v.cpp:244-248+381, NBA DIAG.ASM IROMCHIPS1/2_8MEG is the
+   consumer) under `USE_DDR3_GFX`; `gfx_raddr` widened 24→26 bits (legacy SDRAM arb takes
+   [23:0], bit-identical); `wolf_top` routes cgfx to `u_gfxddr` and ties the SDRAM arb's
+   cgfx channel off under `USE_DDR3_GFX`.
+3. **FIFO extracted to `rtl/wolf/wolf_gfxdl_fifo.sv`** (from inline emu-top code) so the
+   seam is SIMULABLE; `gfx_dl_active_r` deleted outright; emu also latches `gfx_idx_seen`
+   (raw ioctl_index on non-0/254 downloads — confirms the MRA index=1 convention on-cab).
+4. **DIAG_GFX overlay variant** (rides DIAG_BOOT rows 2/3): row2 = gfx bytes pushed >>10
+   (full = 0x5000); row3 = {idx_seen (expect 01), byte-writes committed >>10 (= row2 when
+   nothing dropped), src-read nibble, cgfx-read nibble}. One flash forks: no-data-sent vs
+   FIFO-vs-DDR3 drop vs reads-dead vs BE-clobber.
+**★★ VERIFICATION COMPLETE (workflow `wf_d9c61278-8a3`, 6 agents) — verifier VERDICT=FAIL
+caught a REAL 4th bug; fixed + gate hardened + all green; `gfx2`/`gfx2diag` builds kicked.**
+All authored gates + regressions reproduced clean (e2e mutants killed for the right
+reasons; gfxbank gate 28-error mutation kill; roundtrip seq+stride-4 bit-exact; realgfx
+strictly 0/120; arb/interleave-5040/dma-160/VRAM-P0+P1 green; Questa boot smoke 8000/8000;
+NO oracle weakening anywhere). But the adversarial RTL read CONFIRMED (differential probe,
+not theory): **(Finding 1) a TIMEOUT-SPLIT same-beat pair loses the first byte** — byte A
+timeout-flushes (WFLUSH_IDLE=64), partner B's flush RMW-read lands INSIDE the bridge's
+posting window (`cfg_write_lat` up to 255) → reads the pre-A beat → be=FF write-back
+erases A. My header's "structurally avoided (timeout ≫ posting latency)" claim was
+arithmetically FALSE (64 < 255). **(Finding 2) the shipped W5 'timeout-split' TB case
+never actually split** — FIFO HWM backlog delivered the pair 2 cycles apart → one merged
+flush → the gate couldn't catch Finding 1 (probe: drain-first + gap 150 FAILs w5=2, gap
+400 PASSes). **FIX: 1-deep same-beat write FORWARDING in the owner FSM** (STV P1.6 exact
+pattern; depth-1 provably sufficient — the bridge posts one write at a time, a second
+write forces the first to commit). **Gate HARDENED:** W5 now drains the pipeline first +
+uses gap 150 (inside the window), and mutant **M4 (forwarding disabled) must FAIL with
+w5_tsplit>0** — verified: M4 fails with exactly 2 stale-read mismatches, real RTL PASSes
+both `cfg_ignore_be` configs, roundtrip + realgfx re-green, sv2v clean. Also `DIAG_GFX`
+now auto-defines `DIAG_BOOT` (emu top) so one `--verilog_macro=DIAG_GFX=1` enables the
+overlay. **Builds chained in background: `Arcade-UMK3_gfx2.rbf` (flash FIRST, with the
+NEW MRA) then `Arcade-UMK3_gfx2diag.rbf` (same fix + gfx-audit overlay rows: row2 =
+pushes>>10 [full=0x5000]; row3 = {idx_seen[8], wbeats>>10 [=row2 when clean], src[4],
+cgfx[4]} — flash if gfx2 still misbehaves; one photo forks
+no-data-sent / FIFO-vs-DDR3-drop / reads-dead).**
+
+**★★★ 2026-07-09 (night) — gfx2diag CAB SESSION = the instrument worked perfectly; gfx3
+(cache) DIED ON TIMING, root-caused via STA not guesswork; pipelined fix in verification.**
+- **gfx2diag cab decode (photo):** row1 00000000 (no derail), row2 0x5000 (all 20MB
+  received), row3 01/5000/0/live (idx=1 CONVENTION PROVEN; all 20MB written to DDR3 with
+  ZERO drops — download path CAB-PROVEN; blitter reads 0; **cgfx reads FLOWING = the ROM
+  checksum grinding through DDR3 on real silicon — CPU-window read path CAB-PROVEN**),
+  row4 PC≈0x00450F00 = executing from RAM (Midway self-test runs from RAM — healthy).
+  srd=0 explained: diagnostics draw text via CPU VRAM writes, not blits; the blit era
+  starts after the (pre-cache ~minutes-long) checksum. Cab left grinding healthily.
+- **gfx3 (32B line cache) cab result: one frame of startup garble → permanent black, OSD
+  alive.** NOT a logic bug: **STA setup on the main core clock regressed -0.765ns/TNS-31
+  (gfx1/2, cab-tolerated) → -1.332ns/TNS-70, Fmax 85.1 vs 96MHz** — the single-cycle
+  hit path (20-bit tag compare + 256-bit 32:1 byte mux + ack) crossed the line where
+  room-temp silicon actually breaks. LESSON REINFORCED: the build script's summary greps
+  only removal/pulse-width — **READ THE FULL SETUP SUMMARY EVERY BUILD; these cores have
+  been shipping negative-slack and surviving on corner margin.**
+- **Arb EXONERATED by the contention rig** (`sim/tb_wolf_ddr3_contention.sv` +
+  `run_wolf_ddr3_contention.sh`, agent-built): REAL stv_vram_ddr_top + wolf_gfx_ddr_top +
+  arb + faithful model, 10 frames saturating concurrent load — 0 data/protocol errors,
+  scanout worst-case 283 cyc vs 6072 budget (contention adds just +37), B side 4.63M reads
+  bit-exact w/ 97% cache hit rate, deadlock/cross-talk mutants killed (M1 dout_ready-gate
+  mutant survives = analyzed genuinely benign). The G_NONE fairness risk did NOT
+  materialize at saturating load.
+- **FIX: pipelined the cache serve path** (stage1 = registered hit + byte select; stage2 =
+  data+ack; fill-done delayed one state so the fresh line propagates through stage1;
+  3-cycle hit turnaround, still ~10x round-trip). Full gate suite re-running; **gfx4 build
+  gates on STA setup back at ≤ gfx1's -0.765/-31 band BEFORE any flash.**
+
 ## ★★★ CURRENT DIRECTIVE (2026-07-08) — BOOT DONE → HW REALIZATION (flash-first; DDR3 DEFERRED)
 **Boot campaign is DONE.** Fresh-CMOS boot proven MAME-faithful byte-for-byte: the real `wolf_pic`
 clears the anti-piracy handshake → FFBC0440 RETS (A0=0x1F/A1=0xA) → FFB9E110 input-poll idle → game

@@ -184,7 +184,9 @@ module wolf_mem
   // arbiter/SDRAM. ONE port: CPU R_GFX and R_ROM serialize through this FSM.
   // SDRAM byte layout: gfx @ 0, program ROM @ SDRAM_ROMB (= gfx byte size).
   , output logic        gfx_rd      // read request (held until gfx_rack)
-  , output logic [23:0] gfx_raddr   // external byte address (gfx or ROM region)
+  , output logic [25:0] gfx_raddr   // external byte address (gfx or ROM region; [25:24]
+                                    // only nonzero under USE_DDR3_GFX gfxbank — the legacy
+                                    // SDRAM arb consumes [23:0], bit-identical)
   , input  logic [7:0]  gfx_rdata   // read byte
   , input  logic        gfx_rack    // data-valid strobe
 `endif
@@ -402,11 +404,11 @@ module wolf_mem
                          M_RDLY=4'd14;
   logic [3:0] state;
 `ifdef YM_EXT_RD
-  logic [23:0] gfx_base;      // byte addr of the 3-word (6-byte) window
+  logic [25:0] gfx_base;      // byte addr of the 3-word (6-byte) window
   logic [2:0]  gfx_cnt;       // 0..5 fetch counter
   logic [7:0]  gfx_buf [0:4]; // bytes 0..4 (byte 5 = gfx_rdata on the last cycle)
   // SDRAM byte layout: gfx region @ 0, program ROM region @ SDRAM_ROMB.
-  localparam logic [23:0] SDRAM_ROMB = 24'(GFX_PIXELS);   // = gfx byte size (0x180000)
+  localparam logic [25:0] SDRAM_ROMB = 26'(GFX_PIXELS);   // = gfx byte size (0x180000)
 `endif
 
   logic [31:0] a_q;
@@ -505,15 +507,29 @@ module wolf_mem
         rel = gw - WB_CMOS;  if (rel < CMOSW) read_word = nvram[rel];
 `endif
       end else if (rgn == R_IO) begin
-        // MAME io_r (midwunit_m.cpp:105): offset = ioshuffle[off%16]; umk3 default
+        // MAME io_r (midwunit_m.cpp:105-116): offset = ioshuffle[off%16]; umk3 default
         // ioshuffle[i]=i%8 -> s = (off%16)%8 = off[2:0]. Ports 0-3 = m_ports[0..3];
         // case 4 = (pic_status<<12) | dcs.control_r(); else = ~0. Boot-poll region.
+        //
+        // WOLF PORT ORDER (fork bug fix): m_ports = { "IN0", "IN1", "DSW", "IN2" }
+        // (midwunit.h:35, required_ioport_array<4> :82) -> case2 = DSW, case3 = IN2.
+        // The donor Y/T-unit order (yunit_mem.sv:380-381; midtunit PORT order
+        // IN0/IN1/IN2/DSW) had case2=IN2/case3=DSW — inherited-enum-ordering fork
+        // bug (DESIGN-RULES.md §4). Five-way trace proof (mame-gospel/trace/
+        // exp2b_iobreak.txt:2-6): idle reads 0187FF80->FFFF(IN0) FF90->FFFF(IN1)
+        // FFA0->FD7D(DSW live value, case 2!) FFB0->FFFF(IN2, all IP_ACTIVE_LOW
+        // inactive) FFC0->1C00(case4). Serving the in2 tie at case2 made the game's
+        // DSW read @0x0187FFA0 see 0xFFFF -> bit9 "Powerup Test"=ON (midwunit.cpp:
+        // 197-199, default Off) -> the FFBA2200 JANE gate (trace/ffba20xx.txt:6-9)
+        // fell into the DIP-gated power-up self-test leg @FFBA6xxx that MAME never
+        // runs = the cab's endless gfx-window-read / zero-blit black-screen loop.
+        // The `inputs` bus packing is {DSW, IN2, IN1, IN0} (wolf_top.sv:56).
         rel = gw - WB_IO;
         case (rel[2:0])
-          3'd0: read_word = inputs[15:0];    // IN0
-          3'd1: read_word = inputs[31:16];   // IN1
-          3'd2: read_word = inputs[47:32];   // IN2
-          3'd3: read_word = inputs[63:48];   // DSW
+          3'd0: read_word = inputs[15:0];    // IN0 (m_ports[0])
+          3'd1: read_word = inputs[31:16];   // IN1 (m_ports[1])
+          3'd2: read_word = inputs[63:48];   // DSW (m_ports[2], midwunit.h:35)
+          3'd3: read_word = inputs[47:32];   // IN2 (m_ports[3], midwunit.h:35)
           3'd4: read_word = {pic_status, 12'd0} | snd_stat; // status word (io_r case 4)
           default: read_word = 16'hFFFF;     // cases 5-7 = ~0
         endcase
@@ -545,29 +561,41 @@ module wolf_mem
   wire [47:0] smask = rmask << boff;                 // field in place
   wire [5:0]  lastb = boff + sz - 6'd1;              // top bit (<=46)
 `ifdef YM_EXT_RD
-  assign gfx_raddr = gfx_base + 24'(gfx_cnt);        // current fetch byte address
+  assign gfx_raddr = gfx_base + 26'(gfx_cnt);        // current fetch byte address
   // Select which (if any) read-only region routes through the external fetch, and
   // its SDRAM byte base. R_GFX: gfx region @0. R_ROM: program ROM @SDRAM_ROMB, and
   // ONLY within the populated program range (out-of-range ROM reads fall through
   // to the normal path -> read_word()=0, byte-identical to the internal array).
   logic        ext_fetch;
-  logic [23:0] ext_base;
+  logic [25:0] ext_base;
   logic [27:0] rom_rel;
   always_comb begin
     ext_fetch = 1'b0;
-    ext_base  = 24'd0;
+    ext_base  = 26'd0;
     rom_rel   = widx - WB_ROM;
   `ifdef USE_EXT_GFX
     if (region == R_GFX && !we_q) begin
       ext_fetch = 1'b1;
-      ext_base  = 24'((widx - WB_GFX) << 1);
+  `ifdef USE_DDR3_GFX
+      // gfxbank (CONTROL bits 9:8, captured below) offsets the CPU gfx window by
+      // 0x800000 * bank — midwunit_gfxrom_r (midtunit_v.cpp:244-248) reads
+      // &m_gfxrom[m_gfxbank_offset[0]] and midwunit_control_w (midtunit_v.cpp:381)
+      // sets m_gfxbank_offset[0] = 0x800000 * ((control >> 8) & 3). The blitter's
+      // own gfxoffset reads are bank-INDEPENDENT (dma_w never touches it) — bank
+      // applies to THIS window only. NBA DIAG.ASM's IROMCHIPS1/2_8MEG checksum
+      // passes bank 1/2 through SYSCTRL ori 0100h/0200h — the exact consumer.
+      // Gated: the legacy SDRAM gfx stub (0x180000, no banks) stays bit-identical.
+      ext_base  = {gfxbank, 23'd0} + 26'((widx - WB_GFX) << 1);
+  `else
+      ext_base  = 26'((widx - WB_GFX) << 1);
+  `endif
     end
   `endif
   `ifdef USE_EXT_ROM
     if (region == R_ROM && !we_q &&
         rom_rel >= ROM_PROG_OFF && (rom_rel - ROM_PROG_OFF) < ROMW) begin
       ext_fetch = 1'b1;
-      ext_base  = SDRAM_ROMB + 24'((rom_rel - ROM_PROG_OFF) << 1);
+      ext_base  = SDRAM_ROMB + 26'((rom_rel - ROM_PROG_OFF) << 1);
     end
   `endif
   end

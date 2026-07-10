@@ -6,11 +6,11 @@
 
               License GNU GPLv2: https://opensource.org/licenses/gpl-2.0.php
 
-     FIRST-FLASH SCOPE: 34010 PROGRAM ROM ONLY. gfx + DCS (ADSP-2105) sound are DEFERRED
-     — this MRA loads just the two maincpu EPROMs so the DIAG_BOOT build can validate the
-     ROM-download / SDRAM / CPU-fetch plumbing (reset-vector + PC advance) on the cab,
-     mirroring the Smash T.V. bring-up. Video will be blank/garbage and there is no audio
-     until the gfx + DCS phases land.
+     gfx ROM loads via USE_DDR3_GFX (index=1, on-chip interleave transform + boot-copy into
+     HPS DDR3 — see rtl/wolf/wolf_gfx_interleave.sv, rtl/sdram/wolf_gfx_ddr_top.sv). Requires
+     the RBF to have been built with -DUSE_DDR3_GFX; a build WITHOUT it just ignores index=1
+     (gfx_dl_active never drops, harmless). DCS (ADSP-2105) sound is still DEFERRED — no
+     audio yet, video sprites should render.
 -->
 
 <!-- ROM LAYOUT (raw parts; the 34010 byte-lane interleave is done on-chip in Arcade-SmashTV.sv):
@@ -33,13 +33,40 @@
     <region>World</region>
 
     <rom index="0" zip="umk3.zip" md5="None">
-        <!-- 34010 program ROM only (gfx + DCS sound deferred) -->
+        <!-- 34010 program ROM (DCS sound still deferred) -->
         <part name="l1.2_mortal_kombat_3_u54_ultimate.u54" crc="712b4db6"/>
         <part name="l1.2_mortal_kombat_3_u63_ultimate.u63" crc="6d301faf"/>
     </rom>
 
-    <!-- UMK3 6-button fighting layout. Matches Arcade-SmashTV.sv CONF_STR J1 (inputs are
-         held INACTIVE in the first-flash emu; this map activates once controls are wired). -->
+    <!-- gfx ROM: 20 chips, RAW linear concatenation (NOT pre-interleaved -- the core's
+         wolf_gfx_interleave does the byte-interleave transform at download time, same as the
+         u54/u63 program-ROM lane interleave above). Order matches sim/make_wolf_gfx_linear_hex.py's
+         CHIPS list and mame-gospel/midway/midwunit.cpp ROM_START(umk3):884-909 EXACTLY -- any
+         reorder here breaks the interleave assumption. Routed via ioctl_index=1. -->
+    <rom index="1" zip="umk3.zip" md5="None">
+        <part name="l1_mortal_kombat_3_u133_game_rom.u133" crc="79b94667"/>
+        <part name="l1_mortal_kombat_3_u132_game_rom.u132" crc="13e95228"/>
+        <part name="l1_mortal_kombat_3_u131_game_rom.u131" crc="41001e30"/>
+        <part name="l1_mortal_kombat_3_u130_game_rom.u130" crc="49379dd7"/>
+        <part name="l1_mortal_kombat_3_u129_game_rom.u129" crc="a8b41803"/>
+        <part name="l1_mortal_kombat_3_u128_game_rom.u128" crc="b410d72f"/>
+        <part name="l1_mortal_kombat_3_u127_game_rom.u127" crc="bd985be7"/>
+        <part name="l1_mortal_kombat_3_u126_game_rom.u126" crc="e7c32cf4"/>
+        <part name="l1_mortal_kombat_3_u125_game_rom.u125" crc="9a52227e"/>
+        <part name="l1_mortal_kombat_3_u124_game_rom.u124" crc="5c750ebc"/>
+        <part name="l1_mortal_kombat_3_u123_game_rom.u123" crc="f0ab88a8"/>
+        <part name="l1_mortal_kombat_3_u122_game_rom.u122" crc="9b87cdac"/>
+        <part name="umk-u121.bin" crc="cc4b95db"/>
+        <part name="umk-u120.bin" crc="1c8144cd"/>
+        <part name="umk-u119.bin" crc="5f10c543"/>
+        <part name="umk-u118.bin" crc="de0c4488"/>
+        <part name="umk-u113.bin" crc="99d74a1e"/>
+        <part name="umk-u112.bin" crc="b5a46488"/>
+        <part name="umk-u111.bin" crc="a87523c8"/>
+        <part name="umk-u110.bin" crc="0038f205"/>
+    </rom>
+
+    <!-- UMK3 6-button fighting layout. Matches Arcade-SmashTV.sv CONF_STR J1. -->
     <buttons names="High Punch,Low Punch,Block,High Kick,Low Kick,Run,Start,Coin"
              default="X,Y,A,B,R,L,Start,Select" count="6"/>
 </misterromdescription>

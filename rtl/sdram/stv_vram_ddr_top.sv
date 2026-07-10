@@ -89,30 +89,54 @@ module stv_vram_ddr_top #(
     logic [63:0] a_rdata;              // driven by L2
     logic [1:0]  a_lane;
     logic [15:0] rmw_din;              // write data held across the read-modify-write
-    logic [63:0] rmw_beat;             // the beat read back, before the lane merge
-    // WRITE = READ-MODIFY-WRITE of the shared 64-bit beat, NOT a masked single-beat write.
-    // A masked write (be = one 2-byte lane) would rely on the real HPS f2h_sdram1 honoring per-byte
-    // write-enables on a 1-BEAT burst — and it does NOT: the cab painted white/purple because every
-    // entry write clobbered its 3 neighbor entries (4 entries share one beat). Reproduced in
-    // tb_vram_ddr_xdiff with cfg_ignore_be=1 (beat -> 4444000000000000 = last-write-wins). So READ
-    // the beat, MERGE the one 16-bit lane, WRITE the FULL beat (be=FF) — correct regardless of how
-    // the bridge treats BE. Reads are unchanged; the 4:1 packing (scanout bandwidth win) is intact.
-    // Cost: 1 extra DDR read per write. Writes are far rarer than the once-per-row scanout burst.
+    logic [63:0] rmw_beat;             // the beat being merged (DDR read OR the write-forward copy)
+    // WRITE = READ-MODIFY-WRITE of the shared 64-bit beat (4 VRAM entries/beat), be=FF, PLUS a 1-deep
+    // WRITE/READ FORWARD of the last beat this side wrote. Two silicon hazards motivate it:
+    //   (a) BE: a masked single-beat write relies on the bridge honoring per-byte write-enables on a
+    //       1-beat burst, which the real f2h_sdram1 does NOT -> full-beat be=FF write instead.
+    //   (b) POSTED WRITES: the bridge accepts a write before the data lands, so a per-entry RMW that
+    //       RE-READS the beat for the next entry can read STALE DDR data and clobber the neighbor.
+    //       This failed the cab's VRAM self-test ("RAM CHIPS BAD"): the game writes all 4 entries of
+    //       every beat back-to-back. FORWARDING makes same-beat accesses use the local copy (fwd_beat)
+    //       instead of re-reading DDR -> correct independent of commit latency. The full-beat write
+    //       still goes to DDR every time (persist + scanout). Sim's DDR model commits instantly so it
+    //       exposed NEITHER hazard -- the same charitable-oracle gap for both.
+    wire  [63:0] rmw_merged = (a_lane==2'd0) ? {rmw_beat[63:16], rmw_din}
+                            : (a_lane==2'd1) ? {rmw_beat[63:32], rmw_din, rmw_beat[15:0]}
+                            : (a_lane==2'd2) ? {rmw_beat[63:48], rmw_din, rmw_beat[31:0]}
+                            :                  {rmw_din, rmw_beat[47:0]};
+    logic [63:0] fwd_beat;             // local copy of the last beat this side wrote
+    logic [25:0] fwd_addr;  logic fwd_valid;
+    wire         fwd_hit = fwd_valid && (fwd_addr == {10'd0, sd_addr[17:2]});
     localparam [2:0] A_IDLE=3'd0, A_WAIT=3'd1, A_ACK=3'd2, A_RMW_RD=3'd3, A_RMW_MRG=3'd4;
     logic [2:0] ats;
     always_ff @(posedge clk) begin
         if (rst) begin
             ats<=A_IDLE; a_start<=1'b0; a_wr<=1'b0; a_addr<=26'd0; a_wdata<=64'd0; a_be<=8'd0;
             a_lane<=2'd0; rmw_din<=16'd0; rmw_beat<=64'd0; sd_ack<=1'b0; sd_dout<=16'd0;
+            fwd_beat<=64'd0; fwd_addr<=26'd0; fwd_valid<=1'b0;
         end else begin
             sd_ack <= 1'b0;
             case (ats)
                 A_IDLE: begin
                     if (sd_rd) begin
-                        a_lane<=sd_addr[1:0]; a_addr<={10'd0,sd_addr[17:2]}; a_wr<=1'b0; a_start<=1'b1; ats<=A_WAIT;
-                    end else if (sd_wr) begin
                         a_lane<=sd_addr[1:0]; a_addr<={10'd0,sd_addr[17:2]};
-                        rmw_din<=sd_din; a_wr<=1'b0; a_start<=1'b1; ats<=A_RMW_RD;   // RMW: read the beat first
+                        if (fwd_hit) begin              // READ-FORWARD: last-written beat, no DDR read
+                            case (sd_addr[1:0])
+                                2'd0: sd_dout<=fwd_beat[15:0]; 2'd1: sd_dout<=fwd_beat[31:16];
+                                2'd2: sd_dout<=fwd_beat[47:32]; default: sd_dout<=fwd_beat[63:48];
+                            endcase
+                            sd_ack<=1'b1; ats<=A_ACK;
+                        end else begin
+                            a_wr<=1'b0; a_start<=1'b1; ats<=A_WAIT;
+                        end
+                    end else if (sd_wr) begin
+                        a_lane<=sd_addr[1:0]; a_addr<={10'd0,sd_addr[17:2]}; rmw_din<=sd_din;
+                        if (fwd_hit) begin              // WRITE-FORWARD: merge into the local copy
+                            rmw_beat<=fwd_beat; ats<=A_RMW_MRG;
+                        end else begin
+                            a_wr<=1'b0; a_start<=1'b1; ats<=A_RMW_RD;   // miss: read the beat from DDR first
+                        end
                     end
                 end
                 A_WAIT: begin                   // completion of a plain READ (sd_rd) OR the RMW full-beat WRITE
@@ -122,18 +146,13 @@ module stv_vram_ddr_top #(
                     endcase
                     if (a_done) begin a_start<=1'b0; sd_ack<=1'b1; ats<=A_ACK; end
                 end
-                A_RMW_RD: begin                 // RMW step 1: read the shared beat (a_wr=0)
+                A_RMW_RD: begin                 // RMW step 1: read the shared beat from DDR (miss, a_wr=0)
                     if (a_rd_valid) rmw_beat<=a_rdata;
                     if (a_done) begin a_start<=1'b0; ats<=A_RMW_MRG; end   // drop start -> L2 bubbles to IDLE
                 end
-                A_RMW_MRG: begin                // RMW step 2: merge the lane, issue the FULL-beat write
-                    case (a_lane)
-                        2'd0: a_wdata<={rmw_beat[63:16], rmw_din};
-                        2'd1: a_wdata<={rmw_beat[63:32], rmw_din, rmw_beat[15:0]};
-                        2'd2: a_wdata<={rmw_beat[63:48], rmw_din, rmw_beat[31:0]};
-                        default: a_wdata<={rmw_din, rmw_beat[47:0]};
-                    endcase
-                    a_be<=8'hFF; a_wr<=1'b1; a_start<=1'b1; ats<=A_WAIT;   // full beat, all bytes enabled
+                A_RMW_MRG: begin                // RMW step 2: merge the lane, write the FULL beat + remember it
+                    a_wdata<=rmw_merged; a_be<=8'hFF; a_wr<=1'b1; a_start<=1'b1; ats<=A_WAIT;
+                    fwd_beat<=rmw_merged; fwd_addr<=a_addr; fwd_valid<=1'b1;
                 end
                 A_ACK: ats<=A_IDLE;            // 1-cyc bubble so sd_rd/sd_wr clear
                 default: ats<=A_IDLE;

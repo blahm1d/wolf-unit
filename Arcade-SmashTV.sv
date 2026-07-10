@@ -222,7 +222,7 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 	.ioctl_addr(ioctl_addr),
 	.ioctl_dout(ioctl_dout),
 	.ioctl_wr(ioctl_wr),
-	.ioctl_wait(yt_ioctl_wait),      // SDRAM download backpressure (from yunit_top)
+	.ioctl_wait(combined_ioctl_wait), // SDRAM (index0) OR gfx-DDR3 (index1) FIFO backpressure
 	.ioctl_download(ioctl_download),
 	.ioctl_index(ioctl_index),
 
@@ -230,6 +230,8 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 	.joystick_1(joystick_1)
 );
 wire yt_ioctl_wait;
+wire gfxdl_wait;
+wire combined_ioctl_wait = yt_ioctl_wait | gfxdl_wait;
 
 ////////////////////////////////////////////////////////////////////////////////
 // VIDEO
@@ -242,9 +244,17 @@ wire [31:0] dbg_pc; wire dbg_illegal, dbg_core_rst, dbg_sdram_ready, dbg_unp_don
 wire dbg_int1, dbg_vblank_irq, dbg_cpu_ce;
 wire dbg_derailed; wire [31:0] dbg_culprit_pc, dbg_derail_pc; wire [15:0] dbg_culprit_instr;
 wire [31:0] dbg_iol_drop, dbg_iol_wrs;   // P0020 download audit (dropped / accepted FIFO pushes)
+wire [25:0] dbg_gfx_wbeats;              // gfx-DDR3 audit (constants 0 unless USE_DDR3_GFX)
+wire [15:0] dbg_gfx_srd, dbg_gfx_cgrd;
 wire [7:0] ov_r, ov_g, ov_b; wire ov_hs, ov_vs, ov_hb, ov_vb, ov_de;
 
 // arcade_video source: the boot overlay under +define+DIAG_BOOT, else the real core.
+// DIAG_GFX (the gfx-download audit rows) rides the same overlay — auto-enable it.
+`ifdef DIAG_GFX
+  `ifndef DIAG_BOOT
+    `define DIAG_BOOT
+  `endif
+`endif
 `ifdef DIAG_BOOT
 wire [7:0] av_r = ov_r, av_g = ov_g, av_b = ov_b;
 wire       av_hs = ov_hs, av_vs = ov_vs, av_hb = ov_hb, av_vb = ov_vb;
@@ -339,26 +349,95 @@ always @(posedge clk_sys) begin
 end
 wire [31:0] dl_diag = {dl_rst_during, 11'b0, dl_ytwr_cnt[19:0]};
 
+////////////////////////////////////////////////////////////////////////////////
+// USE_DDR3_GFX only: gfx ROM boot-copy (MRA <rom index="1">, 20 chips, byte stream).
+// Byte-granular (no word-lane interleave needed like prog ROM -- wolf_gfx_ddr_top's write
+// side does its own beat-accumulation). wolf_gfx_interleave transforms the linear MRA-part
+// stream address into the real byte-interleaved gfx-region address (sim/make_wolf_gfx_hex.py
+// / sim/tb_wolf_gfx_interleave.sv: 5040/5040 verified). Same 512-deep/HWM=256 FIFO depth as
+// the proven prog-ROM iol_fifo above (ioctl_wait round-trip-latency headroom is a function of
+// the HPS polling round-trip, not total transfer size, so the same depth that measured 0
+// drops there applies here too). Unused/inert (gfxdl_wait tied 0, gfx_dl_active stays high
+// forever so wolf_gfx_ddr_top's read side just never activates) when the sv2v'd wolf_top blob
+// wasn't built with USE_DDR3_GFX -- gfx_dl_ack simply never pulses in that config.
+////////////////////////////////////////////////////////////////////////////////
+wire gfx_download = ioctl_download & (ioctl_index == 1);
+wire [24:0] gfx_dest_addr;
+wolf_gfx_interleave u_gfxinterleave (.lin_addr(ioctl_addr[24:0]), .dest_addr(gfx_dest_addr));
+
+// FIFO extracted to rtl/wolf/wolf_gfxdl_fifo.sv (simulable seam). The first cut's
+// gfx_dl_active phase latch is GONE — it dropped in the PLL-lock->download idle gap
+// (before the HPS sent a single byte) and gated wolf_gfx_ddr_top's write side off; the
+// gfx DDR3 block now arbitrates write-vs-read per transaction with no phase input at all.
+wire        gfxdl_dl_wr;
+wire [24:0] gfxdl_dl_addr;
+wire [7:0]  gfxdl_dl_data;
+wire        gfx_dl_ack;
+wire [25:0] gfx_push_cnt;
+wolf_gfxdl_fifo u_gfxdlfifo (
+	.clk(clk_sys), .sdram_por(sdram_por),
+	.push(gfx_download & ioctl_wr), .push_addr(gfx_dest_addr), .push_data(ioctl_dout[7:0]),
+	.wait_o(gfxdl_wait),
+	.dl_wr(gfxdl_dl_wr), .dl_addr(gfxdl_dl_addr), .dl_data(gfxdl_dl_data), .dl_ack(gfx_dl_ack),
+	.dbg_pushes(gfx_push_cnt));
+
+// latch the raw ioctl_index seen on any non-index-0 download write: confirms on the DIAG
+// overlay whether the MRA <rom index="1"> stream really arrives as ioctl_index==1 (the
+// convention this whole path assumes; the STV donor only ever used index 0 + 254).
+reg [7:0] gfx_idx_seen;
+always @(posedge clk_sys) begin
+	if (sdram_por) gfx_idx_seen <= 8'h00;
+	else if (ioctl_download & ioctl_wr & (ioctl_index != 0) & (ioctl_index != 254))
+		gfx_idx_seen <= ioctl_index[7:0];
+end
+
 // ---- DCS (ADSP-2105) sound: DEFERRED for the first flash — no sound ROMs in the MRA.
 //      wolf_top's snd_dl_* download port is tied off at the instance below.
 
 ////////////////////////////////////////////////////////////////////////////////
-// CONTROLS -> Wolf-unit input word {DSW, IN2, IN1, IN0} (active-low). UMK3 uses a
-// 6-button fighting layout (mame-gospel midwunit.cpp INPUT_PORTS_START(umk3)). For
-// the first DIAG flash the exact bit map is DEFERRED — inputs are held INACTIVE (all
-// released), the normal power-on state the boot POST expects (nothing held = no
-// service/test path). Wire the real P1/P2 HP/LP/BL/HK/LK/Run + start/coin map once
-// the boot is confirmed on the cab (measure-then-map).
-////////////////////////////////////////////////////////////////////////////////
-wire [15:0] in0 = 16'hFFFF;
-wire [15:0] in1 = 16'hFFFF;
-wire [15:0] in2 = 16'hFFFF;
-// DSW is ACTIVE-LOW (idle=all-ones). The MRA has no <dip> defaults, so sw[]=0 ->
-// {sw[1],sw[0]}=0x0000 = "all DIPs ON" = the service/self-test path: the CPU snapshots
-// the inputs and spins in the FFBAxxxx diag wait-loop (cab-measured: frozen @FFBA0F90).
-// Held INACTIVE (0xFFFF) here matches the sim TB (inputs=all-ones -> reaches io-poll) and
-// the intent above. Real DIP mapping (with correct polarity) is deferred with the input map.
-wire [15:0] dsw = 16'hFFFF;
+// CONTROLS -> Wolf-unit input word {DSW, IN2, IN1, IN0} (active-low). Gospel:
+// mame-gospel/midway/midwunit.cpp INPUT_PORTS_START(mk3):136-215 (umk3 shares the "mk3"
+// ioport tag per its GAME() macro). Bit map (ACTIVE-LOW; unlisted bits = IPT_UNUSED, tied
+// inactive/1): IN0[3:0]=P1 U/D/L/R, [6:4]=P1 HP/Block/HK, [11:8]=P2 U/D/L/R, [14:12]=P2
+// HP/Block/HK. IN1[2:0]=P1 LP/LK/Run, [6:4]=P2 LP/LK/Run. IN2[0]=Coin1 [1]=Coin2 [2]=Start1
+// [5]=Start2 (Tilt/Service/Coin3-4/Volume/Interlock/Bill left inactive -- not needed for
+// basic play). CONF_STR's "J1,High Punch,Low Punch,Block,High Kick,Low Kick,Run,Start,Coin"
+// puts these at joystick_0/1[11:4] in that order (framework standard: buttons start at bit4
+// in J1-list order, Start/Coin appended after) -- [3:0] directions follow the same
+// bit0=Right/bit1=Left/bit2=Down/bit3=Up convention the proven STV core uses (Arcade-SmashTV
+// .sv:377-381 in the Smash TV tree).
+wire p1_up=joystick_0[3], p1_dn=joystick_0[2], p1_lf=joystick_0[1], p1_rt=joystick_0[0];
+wire p1_hp=joystick_0[4], p1_lp=joystick_0[5], p1_blk=joystick_0[6], p1_hk=joystick_0[7];
+wire p1_lk=joystick_0[8], p1_run=joystick_0[9], p1_start=joystick_0[10], p1_coin=joystick_0[11];
+wire p2_up=joystick_1[3], p2_dn=joystick_1[2], p2_lf=joystick_1[1], p2_rt=joystick_1[0];
+wire p2_hp=joystick_1[4], p2_lp=joystick_1[5], p2_blk=joystick_1[6], p2_hk=joystick_1[7];
+wire p2_lk=joystick_1[8], p2_run=joystick_1[9], p2_start=joystick_1[10], p2_coin=joystick_1[11];
+
+wire [15:0] in0 = ~{1'b0, p2_hk, p2_blk, p2_hp, p2_rt, p2_lf, p2_dn, p2_up,
+                    1'b0, p1_hk, p1_blk, p1_hp, p1_rt, p1_lf, p1_dn, p1_up};
+wire [15:0] in1 = ~{8'd0, 1'b0, p2_run, p2_lk, p2_lp, 1'b0, p1_run, p1_lk, p1_lp};
+wire [15:0] in2 = ~{1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0,
+                    1'b0, 1'b0, p2_start, 1'b0, 1'b0, p1_start, p2_coin, p1_coin};
+// DSW: gospel-exact MAME defaults (mame-gospel/midway/midwunit.cpp INPUT_PORTS_START(mk3):
+// 166-213), NOT a blanket 0xFFFF. That blanket value matched most fields by coincidence
+// (Test Switch=Off, Coinage=USA-1 both happen to be "all associated bits=1") but got
+// **Powerup Test (bit9, 0x0200) wrong: default is OFF (0), blanket-FFFF set it ON (1).**
+// Powerup Test runs a boot-time ROM CHECKSUM self-test (confirmed via the sibling T-unit
+// game NBA Hangtime's real source, SRC/DIAG.ASM ~1690-1725: PROMCHIPS/IROMCHIPS_8MEG via
+// ROMCHECK, bank-switched through SYSCTRL — sits directly beside the SRAMCHIPS test this
+// core already passes, i.e. part of NORMAL POST, not a hidden test-menu-only routine) —
+// with Powerup Test wrongly forced ON, the CPU would checksum the gfx ROM, which has never
+// been loaded by any build so far (GFX_BYTES deferred/undersized) and would report an
+// error, plausibly explaining the "ERRORS DETECTED" screen. Per-field gospel defaults, OR'd:
+// TestSwitch(0x0001) | Counters=Two(0x0000) | Coinage=USA-1(0x007c) | CoinageSrc=CMOS(0x0000)
+// | PowerupTest=Off(0x0000) | BillValidator=Off(0x0400) | AttractSound=On(0x1000)
+// | Blood=On(0x4000) | Violence=On(0x8000) = 0xD47D field defaults. The three
+// IPT_UNUSED bits 8/11/13 are IP_ACTIVE_LOW (midwunit.cpp:196,203,207 = 0x2900) and
+// an inactive active-low input READS 1, so the LIVE port value = 0xD47D | 0x2900 =
+// 0xFD7D — exactly what MAME measures on every idle DSW read (mame-gospel/trace/
+// exp2b_iobreak.txt:3 off=0187FFA0 lastval=FD7D; freshreg.tr:45657 A0=FFFFFD7D
+// right after the FFBA2190 DSW read). Leaving them 0 was wrong-by-measurement.
+wire [15:0] dsw = 16'hFD7D;
 
 wire [63:0] inputs = {dsw, in2, in1, in0};
 
@@ -405,6 +484,14 @@ wolf_top #(.ROM_HEX("")) wolf_top
 	.snd_dl_wr(1'b0),
 	.snd_dl_addr(18'd0),
 	.snd_dl_data(8'd0),
+
+	.gfx_dl_wr(gfxdl_dl_wr),
+	.gfx_dl_addr(gfxdl_dl_addr),
+	.gfx_dl_data(gfxdl_dl_data),
+	.gfx_dl_ack(gfx_dl_ack),
+	.dbg_gfx_wbeats(dbg_gfx_wbeats),
+	.dbg_gfx_srd(dbg_gfx_srd),
+	.dbg_gfx_cgrd(dbg_gfx_cgrd),
 
 	.SDRAM_DQ(SDRAM_DQ),
 	.SDRAM_A(SDRAM_A),
@@ -454,7 +541,16 @@ smashtv_diag2_overlay u_diag2 (
 	//   row2 = words ACCEPTED into the yunit_top FIFO / 16  (0 on HW = FIFO got nothing)
 	//   row3 = {rst_during_dl, 0, emu remap-FSM emit count} — 8xxxxxxx=(b) reset froze FIFO,
 	//          000xxxxx>0=FSM fired (wiring break if row2 still 0), 00000000=(a) FSM never fired
+`ifdef DIAG_GFX
+	// gfx-DDR3 pipeline audit variant: row2 = gfx bytes pushed >>10 (full download shows
+	// 0x5000); row3 = {ioctl index seen (expect 01), DDR3 byte-writes >>10 (full = 0x5000,
+	// same as row2 when nothing dropped), blitter reads low nibble, cgfx reads low nibble
+	// (both ticking = read paths live)}.
+	.culprit_instr(gfx_push_cnt[25:10]),
+	.derail_pc({gfx_idx_seen, dbg_gfx_wbeats[25:10], dbg_gfx_srd[3:0], dbg_gfx_cgrd[3:0]}),
+`else
 	.culprit_instr(dbg_iol_wrs[19:4]), .derail_pc(dl_diag),
+`endif
 	.vid_r(ov_r), .vid_g(ov_g), .vid_b(ov_b),
 	.hsync(ov_hs), .vsync(ov_vs), .hblank(ov_hb), .vblank(ov_vb), .de(ov_de));
 `else

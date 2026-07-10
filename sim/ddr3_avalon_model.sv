@@ -54,6 +54,13 @@ module ddr3_avalon_model #(
     // cfg_maxburst: a charitable BE-honoring oracle passes sim then paints the cab white/purple
     // (masked lane writes clobber their 3 neighbor entries in the shared beat).
     input             cfg_ignore_be,         // 0 = honor BE (correct DDR); 1 = write full din (BE dropped)
+    // FAITHFULNESS (posted writes): the real f2h_sdram1 ACCEPTS a write before the data is committed to
+    // DRAM, so a READ issued shortly after (a separate transaction to the same beat) can return STALE
+    // data. cfg_write_lat=N holds each accepted write "in flight" (not yet in mem) until the NEXT write
+    // accepts (flush) or N cycles elapse (backstop) — a read in between sees the pre-write value. This
+    // is the exact hazard that failed the cab VRAM self-test: a per-entry read-modify-write re-reads
+    // the beat for the next entry and gets the neighbor's stale value. Default 0 = commit-on-accept.
+    input      [ 7:0] cfg_write_lat,
     output reg [31:0] err_count
 );
     localparam integer WORDS = (1<<SW);
@@ -64,7 +71,8 @@ module ddr3_avalon_model #(
     reg [7:0]     bp, lat, rem, gapcnt;
     reg [SW-1:0]  aidx;
     reg [28:0]    cA;  reg [7:0] cB;  reg [7:0] cBE;  reg [63:0] cD;   // captured command
-    integer i, k;
+    reg           pw_v;  reg [SW-1:0] pw_i;  reg [63:0] pw_d;  reg [7:0] pw_be;  reg [7:0] pw_c;  // posted write in flight
+    integer i, k, j;
 
     task region_check(input [28:0] a);
         begin
@@ -99,7 +107,7 @@ module ddr3_avalon_model #(
 
     initial begin
         ms = M_IDLE; busy = 1'b1; dout = 64'bx; dout_ready = 1'b0; err_count = 0;
-        bp = 0; lat = 0; rem = 0; aidx = 0; cA = 0; cB = 0; cBE = 0; cD = 0;
+        bp = 0; lat = 0; rem = 0; aidx = 0; cA = 0; cB = 0; cBE = 0; cD = 0; pw_v = 0; pw_c = 0;
         for (k = 0; k < WORDS; k = k + 1) mem[k] = 64'd0;
     end
 
@@ -107,8 +115,14 @@ module ddr3_avalon_model #(
         dout       <= 64'bx;    // read data invalid unless presented WITH dout_ready
         dout_ready <= 1'b0;
         if (rst) begin
-            ms <= M_IDLE; busy <= 1'b1; bp <= 0; lat <= 0; rem <= 0;
-        end else
+            ms <= M_IDLE; busy <= 1'b1; bp <= 0; lat <= 0; rem <= 0; pw_v <= 1'b0;
+        end else begin
+        // posted-write backstop: an accepted write commits to mem after cfg_write_lat cycles (or is
+        // flushed early by the next write in M_WACC). Until then reads see the PRE-write mem.
+        if (pw_v && (pw_c <= 8'd1)) begin
+            for (j=0;j<8;j=j+1) if (cfg_ignore_be || pw_be[j]) mem[pw_i][8*j +: 8] <= pw_d[8*j +: 8];
+            pw_v <= 1'b0;
+        end else if (pw_v) pw_c <= pw_c - 8'd1;
         case (ms)
             M_IDLE: begin
                 busy <= 1'b1;                       // hold busy high so a fresh request is never falsely accepted
@@ -127,9 +141,14 @@ module ddr3_avalon_model #(
             end
             M_WACC: begin                            // busy==0 this cycle -> master (WE && !busy) accepts here
                 chk_stable_wr;
-                // cfg_ignore_be=1: silicon bridge drops per-byte BE on a 1-beat write -> writes ALL
-                // 8 bytes of din (clobbering the masked-off lanes). cfg_ignore_be=0: honor BE.
-                for (i=0;i<8;i=i+1) if (cfg_ignore_be || cBE[i]) mem[cA-BASE][8*i +: 8] <= cD[8*i +: 8];
+                // cfg_ignore_be=1: bridge drops per-byte BE on a 1-beat write. cfg_write_lat>0: POSTED
+                // write -> hold this beat in flight (reads see stale) until flush/backstop.
+                if (cfg_write_lat == 8'd0) begin
+                    for (i=0;i<8;i=i+1) if (cfg_ignore_be || cBE[i]) mem[cA-BASE][8*i +: 8] <= cD[8*i +: 8];
+                end else begin
+                    if (pw_v) for (i=0;i<8;i=i+1) if (cfg_ignore_be || pw_be[i]) mem[pw_i][8*i +: 8] <= pw_d[8*i +: 8];
+                    pw_v<=1'b1; pw_i<=cA-BASE; pw_d<=cD; pw_be<=cBE; pw_c<=cfg_write_lat;
+                end
                 busy <= 1'b1; ms <= M_IDLE;
             end
             M_RBP: begin
@@ -166,6 +185,7 @@ module ddr3_avalon_model #(
             end
             default: ms <= M_IDLE;
         endcase
+        end
     end
 endmodule
 `default_nettype wire

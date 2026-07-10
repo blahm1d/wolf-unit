@@ -23,8 +23,9 @@
 module wolf_video_top
   import wolf_pkg::*;
 #(
-  parameter int H_ACT=400, H_FP=48, H_SYNC=58, H_BP=0,
-  parameter int V_ACT=254, V_FP=18, V_SYNC=17, V_BP=0,
+  parameter int H_ACT=400, H_FP=5, H_SYNC=43, H_BP=58,
+  parameter int V_ACT=254, V_FP=15, V_SYNC=3, V_BP=17,
+  parameter logic [11:0] COL_TAP=56,   // DPYTAP<<1 (wolf_video.sv); NCOL must cover [COL_TAP,COL_TAP+H_ACT)
   parameter int NCOL=400        // entries to prefetch per row (>= visible cols H_ACT)
 )(
   input  logic        clk,
@@ -50,7 +51,8 @@ module wolf_video_top
 
   wolf_video #(
     .H_ACT(H_ACT), .H_FP(H_FP), .H_SYNC(H_SYNC), .H_BP(H_BP),
-    .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP)
+    .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP),
+    .COL_TAP(COL_TAP)
   ) u_video (
     .clk(clk), .rst(rst), .ce_pix(ce_pix), .disp_row0(disp_row0),
     .vram_raddr(vram_raddr), .vram_rdata(vram_rdata),

@@ -19,8 +19,9 @@ module wolf_top
 #(
   parameter ROM_HEX = "umk3_maindata.hex",
   // video geometry — WOLF (UMK3): 400x254, 34010-programmed raster (wolf_video)
-  parameter int H_ACT=400, H_FP=48, H_SYNC=58, H_BP=0,
-  parameter int V_ACT=254, V_FP=18, V_SYNC=17, V_BP=0,
+  parameter int H_ACT=400, H_FP=5, H_SYNC=43, H_BP=58,
+  parameter int V_ACT=254, V_FP=15, V_SYNC=3, V_BP=17,
+  parameter logic [11:0] COL_TAP=56,   // DPYTAP<<1 (wolf_video.sv); NCOL below must cover it
   parameter int DISP_ROW0=0,
   // SDRAM word-address map. WOLF prog ROM is 0x80000 words (u54/u63) vs the Y-unit donor's
   // 0x20000, spanning [0xC0000,0x140000) -> VRAM MUST sit ABOVE it. The donor's 0xE0000
@@ -68,6 +69,16 @@ module wolf_top
   input  logic        snd_dl_wr,
   input  logic [17:0] snd_dl_addr,
   input  logic [7:0]  snd_dl_data,
+
+  // USE_DDR3_GFX only: gfx ROM boot-copy (byte stream, clk domain, ALREADY interleave-
+  // transformed by the emu top's wolf_gfx_interleave). NO phase/active signal — the gfx
+  // DDR3 block arbitrates write-vs-read per transaction (the first cut's dl_active latch
+  // dropped in the PLL-lock->download idle gap and gated the write path off; see
+  // wolf_gfx_ddr_top.sv header). Unused/tied off when USE_DDR3_GFX is undefined.
+  input  logic        gfx_dl_wr,
+  input  logic [24:0] gfx_dl_addr,
+  input  logic [7:0]  gfx_dl_data,
+  output logic        gfx_dl_ack,
 
   // SDRAM (MT48LC16M16) pins
   inout  wire  [15:0] SDRAM_DQ,
@@ -121,7 +132,11 @@ module wolf_top
   output logic [31:0] dbg_derail_pc,       // where it jumped TO (the bad target)
   // P0020 download audit: dropped vs accepted FIFO pushes (see the iol_* block below).
   output logic [31:0] dbg_iol_drop,        // # download words DROPPED on FIFO overflow (>0 = hps_io outran backpressure)
-  output logic [31:0] dbg_iol_wrs          // # download words ACCEPTED into the FIFO (should reach ~0xD0000)
+  output logic [31:0] dbg_iol_wrs,         // # download words ACCEPTED into the FIFO (should reach ~0xD0000)
+  // gfx-DDR3 pipeline audit (DIAG_GFX overlay; constants 0 unless USE_DDR3_GFX)
+  output logic [25:0] dbg_gfx_wbeats,      // DDR3 byte-writes committed (full download = 0x1400000)
+  output logic [15:0] dbg_gfx_srd,         // blitter gfx reads served (>0 = sprites are being fetched)
+  output logic [15:0] dbg_gfx_cgrd         // CPU gfx-window reads served (>0 = checksum path live)
 );
   // Hold the CPU / memory / video in reset until the SDRAM controller has finished
   // its power-up init (the real MiSTer pattern: the core waits for SDRAM ready +
@@ -194,7 +209,7 @@ module wolf_top
 
   // ---- memsys external channels ----------------------------------------------
   logic        src_req;  logic [31:0] src_addr;  logic [7:0] src_data;  logic src_ack;   // wolf: 32-bit gfx src
-  logic        cgfx_rd;  logic [23:0] cgfx_addr; logic [7:0] cgfx_data; logic cgfx_ack;
+  logic        cgfx_rd;  logic [25:0] cgfx_addr; logic [7:0] cgfx_data; logic cgfx_ack;
   logic        scan_req; logic [17:0] scan_addr; logic [15:0] scan_data; logic scan_ack;
   // WOLF 1st flash: VRAM on SDRAM (DDR3 deferred). Declare the vsd channel + tie the DDR3
   // master off (wolf_memsys owns VRAM over the SDRAM arb; the DDR3 port is wired to the HPS
@@ -204,6 +219,14 @@ module wolf_top
   // main-RAM SDRAM channel (USE_SDRAM_RAM: the 4 Mbit RAM lives in SDRAM @RAMW_BASE, not BRAM)
   logic [24:0] rsd_addr; logic [15:0] rsd_din, rsd_dout; logic [1:0] rsd_be;
   logic        rsd_rd, rsd_wr, rsd_ack;
+`ifdef USE_DDR3_GFX
+  // gfx ROM on DDR3 too -> VRAM's ddram_* goes through wolf_ddr3_arb's "A" (priority) side
+  // instead of driving DDRAM_* directly; GFX is "B". Declared here (ahead of wolf_memsys
+  // below) so both that instantiation and the arbiter block further down can see them.
+  wire [28:0] vram_ddram_addr; wire [7:0] vram_ddram_bc; wire vram_ddram_rd, vram_ddram_we;
+  wire [63:0] vram_ddram_din; wire [7:0] vram_ddram_be; wire vram_ddram_busy;
+  wire [63:0] vram_ddram_dout; wire vram_ddram_dready;
+`endif
 `ifndef USE_DDR3_VRAM
   // No DDR3 VRAM -> the DDRAM_* Avalon master is unused; tie it off. Under USE_DDR3_VRAM
   // the memsys's DDR VRAM agent drives these (see the u_sys instantiation below).
@@ -228,9 +251,20 @@ module wolf_top
     .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
     .inputs(inputs), .int1(int1),
-    // DCS sound: DEFERRED (first flash) -> write taps open, read taps tied 0
+    // DCS sound: DEFERRED -> write taps open, read taps STUBBED AT THE IDLE-DCS VALUES
+    // (were tied 0 = "latches permanently full" = the WRONG protocol state):
+    //  snd_stat = dcs.control_r() = m_latch_control, idle = LCTRL_OUTPUT_EMPTY 0x400
+    //    | LCTRL_INPUT_EMPTY 0x800 = 0x0C00 (dcs.cpp:174-175,1452 — the REV_DCS1
+    //    early-return is commented out "== 1 check breaks mk3", mk3 gets the full
+    //    latch_control). MEASURED: every early io_r case-4 poll reads low12=0xC00
+    //    (mame-gospel/trace/picpoll.txt POLL#1..; exp2b_iobreak.txt:6 lastval=1C00
+    //    = pic bit12 | 0xC00). 0x0C00 = "input consumed + no output pending", so
+    //    every bounded sound wait falls through instead of wedging.
+    //  snd_rdata = dcs.data_r()&0xFF (midwunit_m.cpp:364-370). With no DCS the data
+    //    latch never fills; stub 0xFF (idle/pulled-up bus, all-inactive) rather than
+    //    0x00 (a real DCS response byte value the boot could mistake for a reply).
     .snd_data_wr(), .snd_data_o(), .snd_reset(),
-    .snd_rdata(8'h00), .snd_stat(16'h0000),
+    .snd_rdata(8'hFF), .snd_stat(16'h0C00),
     // Security PIC: wolf_memsys has an INTERNAL wolf_pic; external ports tied off (cf. boot TB).
     .pic_wr(), .pic_wdata(), .pic_reset(),
     .pic_rdata(8'h00), .pic_status(4'h0),
@@ -248,9 +282,15 @@ module wolf_top
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
 `ifdef USE_DDR3_VRAM
     .sdram_por(sdram_por),
+`ifdef USE_DDR3_GFX
+    .ddram_addr(vram_ddram_addr), .ddram_burstcnt(vram_ddram_bc), .ddram_rd(vram_ddram_rd), .ddram_we(vram_ddram_we),
+    .ddram_din(vram_ddram_din), .ddram_be(vram_ddram_be),
+    .ddram_busy(vram_ddram_busy), .ddram_dout(vram_ddram_dout), .ddram_dout_ready(vram_ddram_dready),
+`else
     .ddram_addr(DDRAM_ADDR), .ddram_burstcnt(DDRAM_BURSTCNT), .ddram_rd(DDRAM_RD), .ddram_we(DDRAM_WE),
     .ddram_din(DDRAM_DIN), .ddram_be(DDRAM_BE),
     .ddram_busy(DDRAM_BUSY), .ddram_dout(DDRAM_DOUT), .ddram_dout_ready(DDRAM_DOUT_READY),
+`endif
 `else
     .vsd_addr(vsd_addr), .vsd_din(vsd_din), .vsd_be(vsd_be), .vsd_rd(vsd_rd), .vsd_wr(vsd_wr),
     .vsd_dout(vsd_dout), .vsd_ack(vsd_ack),
@@ -267,7 +307,12 @@ module wolf_top
   wolf_video_top #(
     .H_ACT(H_ACT), .H_FP(H_FP), .H_SYNC(H_SYNC), .H_BP(H_BP),
     .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP),
-    .NCOL(H_ACT)                       // prefetch only the visible cols/row (bandwidth)
+    .COL_TAP(COL_TAP),
+    .NCOL(H_ACT + COL_TAP)             // prefetch [0,H_ACT+COL_TAP): covers reads at
+                                        // (COL_TAP..COL_TAP+H_ACT-1); yunit_scanline's
+                                        // loader always starts filling at column 0, so
+                                        // NCOL=H_ACT alone (pre-COL_TAP bandwidth choice)
+                                        // undershoots and leaves the tail uninitialized.
   ) u_video (
     .clk(clk), .rst(core_rst), .ce_pix(ce_pix), .disp_row0('0),   // first flash: single buffer (double-buffer deferred)
     .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
@@ -368,12 +413,59 @@ module wolf_top
     // main-RAM SDRAM channel (USE_SDRAM_RAM) — RAM stays on SDRAM even under USE_DDR3_VRAM
     .rsd_addr(rsd_addr), .rsd_din(rsd_din), .rsd_be(rsd_be), .rsd_rd(rsd_rd), .rsd_wr(rsd_wr),
     .rsd_dout(rsd_dout), .rsd_ack(rsd_ack),
-    .cgfx_rd(cgfx_rd), .cgfx_addr(cgfx_addr), .cgfx_data(cgfx_data), .cgfx_ack(cgfx_ack),
+`ifdef USE_DDR3_GFX
+    // gfx ROM moved to DDR3 -> the SDRAM arbiter's SRC (blitter) AND CGFX (CPU gfx-window)
+    // channels are both unused; wolf_dma's src_* port and wolf_mem's cgfx_* port are wired
+    // to wolf_gfx_ddr_top below instead (matches the vsd_* tie-off pattern just above for
+    // the analogous USE_DDR3_VRAM move). The cgfx redirect is what makes the boot ROM-
+    // checksum ("ROM CHIPS BAD") read REAL data — the SDRAM gfx region is a never-loaded
+    // 0x180000-byte stub.
+    .cgfx_rd(1'b0), .cgfx_addr(24'd0), .cgfx_data(), .cgfx_ack(),
+    .src_rd(1'b0), .src_addr(24'd0), .src_data(), .src_ack(),
+`else
+    .cgfx_rd(cgfx_rd), .cgfx_addr(cgfx_addr[23:0]), .cgfx_data(cgfx_data), .cgfx_ack(cgfx_ack),
     .src_rd(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
+`endif
     .iol_rd(b_iol_rd), .iol_wr(b_iol_wr), .iol_addr(b_iol_addr), .iol_din(b_iol_din),
     .iol_be(b_iol_be), .iol_dout(iol_dout), .iol_ack(iol_ack),
     .sd_addr(sd_addr), .sd_din(sd_din), .sd_be(sd_be), .sd_rd(sd_rd), .sd_wr(sd_wr),
     .sd_dout(sd_dout), .sd_ack(sd_ack));
+
+`ifdef USE_DDR3_GFX
+  // ---- gfx ROM on DDR3 (2-way arbiter shares the ONE physical DDRAM_* port with VRAM) ------
+  // (vram_ddram_* declared earlier, ahead of the wolf_memsys instantiation that also uses them)
+  wire [28:0] gfx_ddram_addr;  wire [7:0] gfx_ddram_bc;  wire gfx_ddram_rd,  gfx_ddram_we;
+  wire [63:0] gfx_ddram_din;   wire [7:0] gfx_ddram_be;  wire gfx_ddram_busy;
+  wire [63:0] gfx_ddram_dout;  wire gfx_ddram_dready;
+
+  wolf_gfx_ddr_top u_gfxddr (
+    .clk(clk), .rst(core_rst), .sdram_por(sdram_por),
+    .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
+    .cg_req(cgfx_rd), .cg_addr(cgfx_addr), .cg_data(cgfx_data), .cg_ack(cgfx_ack),
+    .dl_wr(gfx_dl_wr), .dl_addr(gfx_dl_addr), .dl_data(gfx_dl_data), .dl_ack(gfx_dl_ack),
+    .dbg_wbeats(dbg_gfx_wbeats), .dbg_srd(dbg_gfx_srd), .dbg_cgrd(dbg_gfx_cgrd),
+    .ddram_addr(gfx_ddram_addr), .ddram_burstcnt(gfx_ddram_bc),
+    .ddram_rd(gfx_ddram_rd), .ddram_we(gfx_ddram_we),
+    .ddram_din(gfx_ddram_din), .ddram_be(gfx_ddram_be),
+    .ddram_busy(gfx_ddram_busy), .ddram_dout(gfx_ddram_dout), .ddram_dout_ready(gfx_ddram_dready));
+
+  wolf_ddr3_arb u_ddr3arb (
+    .clk(clk),
+    .a_addr(vram_ddram_addr), .a_burstcnt(vram_ddram_bc), .a_rd(vram_ddram_rd), .a_we(vram_ddram_we),
+    .a_din(vram_ddram_din), .a_be(vram_ddram_be),
+    .a_busy(vram_ddram_busy), .a_dout(vram_ddram_dout), .a_dout_ready(vram_ddram_dready),
+    .b_addr(gfx_ddram_addr), .b_burstcnt(gfx_ddram_bc), .b_rd(gfx_ddram_rd), .b_we(gfx_ddram_we),
+    .b_din(gfx_ddram_din), .b_be(gfx_ddram_be),
+    .b_busy(gfx_ddram_busy), .b_dout(gfx_ddram_dout), .b_dout_ready(gfx_ddram_dready),
+    .ddram_addr(DDRAM_ADDR), .ddram_burstcnt(DDRAM_BURSTCNT), .ddram_rd(DDRAM_RD), .ddram_we(DDRAM_WE),
+    .ddram_din(DDRAM_DIN), .ddram_be(DDRAM_BE),
+    .ddram_busy(DDRAM_BUSY), .ddram_dout(DDRAM_DOUT), .ddram_dout_ready(DDRAM_DOUT_READY));
+`else
+  assign gfx_dl_ack     = 1'b0;   // gfx_dl_* unused in this config (SDRAM-based gfx, or gfx deferred)
+  assign dbg_gfx_wbeats = 26'd0;
+  assign dbg_gfx_srd    = 16'd0;
+  assign dbg_gfx_cgrd   = 16'd0;
+`endif
 
   // ---- gfx planar->flat unpack (boot only) -----------------------------------
   // Synth: run the pass once when the ROM download drops, holding the core (via

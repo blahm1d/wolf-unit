@@ -124,16 +124,21 @@ module tb_wolf_boot_blit;
     .mem_size(mem_size), .mem_wdata(mem_wdata),
     .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
-    // IN2 (inputs[47:32]) driven FAITHFULLY to MAME's measured live value 0xFD7D
+    // DSW (inputs[63:48], io_r case 2 — m_ports = {IN0,IN1,DSW,IN2}, midwunit.h:35)
+    // driven FAITHFULLY to MAME's measured live value 0xFD7D
     // (mame-gospel/trace/exp2b_iobreak.txt off=0187FFA0 lastval=FD7D). bit9 CLEAR:
     // the FFBA2200 service gate is `MOVE @187FFA0h,A0 / NOT A0 / ANDI 200h,A0 / JANE
     // FFBA5DD0h` (mame-gospel/trace/ffba20xx.txt) — JANE to the GAME path (FFBA5DD0
-    // reboot -> FF817C00 init) is taken iff (~IN2 & 0x200)!=0, i.e. iff IN2 bit9=0.
-    // 0xFD7D bit9=0 -> ~=0x0282, &0x200=0x200 -> A0=0x200 -> JANE TAKEN, matching
-    // freshreg.tr (A0=00000200 @FFBA2200 -> FFBA5DD0). All-ones (bit9=1) instead
-    // fell into the DIP/service-gated RAM self-test @FFBA6xxx that MAME never runs.
+    // reboot -> FF817C00 init) is taken iff (~DSW & 0x200)!=0, i.e. iff DSW bit9
+    // ("Powerup Test", default Off, midwunit.cpp:197-199) = 0. 0xFD7D bit9=0 ->
+    // ~=0x0282, &0x200=0x200 -> A0=0x200 -> JANE TAKEN, matching freshreg.tr
+    // (A0=00000200 @FFBA2200 -> FFBA5DD0). All-ones (bit9=1) instead fell into the
+    // DIP-gated power-up self-test @FFBA6xxx that MAME never runs.
+    // (This TB originally placed 0xFD7D in the IN2 slot to satisfy the PRE-FIX
+    // swapped case order — the same fork bug that black-screened the cab; the
+    // packing moved to the DSW slot when wolf_mem's case2/3 was fixed to gospel.)
     // Other ports left all-ones (unmapped/inactive by default). {DSW,IN2,IN1,IN0}.
-    .inputs(64'hFFFF_FD7D_FFFF_FFFF),
+    .inputs(64'hFD7D_FFFF_FFFF_FFFF),
     .int1(int1),
     .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_reset(snd_reset),
     // snd_stat = dcs.control_r() = m_latch_control. MEASURED faithful DCS-idle

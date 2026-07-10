@@ -40,7 +40,7 @@ module tb_vram_ddr_loopback;
         .clk(clk), .rst(sdram_por), .addr(a_addr), .burstcnt(a_burst), .rd(a_rd), .we(a_we),
         .din(a_din), .be(a_be), .busy(m_busy), .dout(m_dout), .dout_ready(m_dout_ready),
         .cfg_busy(cfg_busy), .cfg_rlat(cfg_rlat), .cfg_maxburst(8'd0), .cfg_gapevery(8'd0),
-        .cfg_ignore_be(1'b0), .err_count(m_err) );
+        .cfg_ignore_be(1'b0), .cfg_write_lat(8'd0), .err_count(m_err) );
 
     // ---- second model driven directly by adversarial masters (oracle mutation test) ----
     reg  [28:0] x_addr = 0;  reg [7:0] x_burst = 8'd1;  reg x_rd = 0, x_we = 0;
@@ -50,7 +50,7 @@ module tb_vram_ddr_loopback;
         .clk(clk), .rst(1'b0), .addr(x_addr), .burstcnt(x_burst), .rd(x_rd), .we(x_we),
         .din(x_din), .be(x_be), .busy(x_busy), .dout(x_dout), .dout_ready(x_dout_ready),
         .cfg_busy(8'd6), .cfg_rlat(8'd2), .cfg_maxburst(8'd0), .cfg_gapevery(8'd0),
-        .cfg_ignore_be(1'b0), .err_count(x_err) );
+        .cfg_ignore_be(1'b0), .cfg_write_lat(8'd0), .err_count(x_err) );
 
     integer tb_err = 0;
 

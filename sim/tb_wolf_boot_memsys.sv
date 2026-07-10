@@ -80,10 +80,16 @@ module tb_wolf_boot_memsys;
     .mem_size(mem_size), .mem_wdata(mem_wdata),
     .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
-    .inputs(64'hFFFF_FFFF_FFFF_FFFF),
+    // {DSW, IN2, IN1, IN0} idle LIVE values, matching the fixed emu top + wolf_top:
+    // DSW = 0xFD7D (field defaults 0xD47D | IPT_UNUSED active-low bits 0x2900,
+    // midwunit.cpp:167-213; measured exp2b_iobreak.txt:3), IN2/IN1/IN0 = 0xFFFF
+    // (all IP_ACTIVE_LOW inactive; exp2b_iobreak.txt:2,4,5).
+    .inputs(64'hFD7D_FFFF_FFFF_FFFF),
     .int1(int1),
     .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_reset(snd_reset),
-    .snd_rdata(8'h00), .snd_stat(16'h0000),
+    // DCS idle stub (matches wolf_top): control_r idle = OUTPUT_EMPTY|INPUT_EMPTY
+    // = 0x0C00 (dcs.cpp:174-175,1452; picpoll.txt low12=C00), data latch idle 0xFF.
+    .snd_rdata(8'hFF), .snd_stat(16'h0C00),
     .pic_wr(pic_wr), .pic_wdata(pic_wdata), .pic_reset(pic_reset),
     .pic_rdata(8'h00), .pic_status(4'h0),
     .watchdog_kick(watchdog_kick), .gfxbank_o(gfxbank_o),

@@ -8,6 +8,10 @@ set_global_assignment -name SDC_FILE rtl/sdram.sdc
 # --- emu wrapper (Quartus-native SystemVerilog; instantiates yunit_top by name) ---
 set_global_assignment -name SYSTEMVERILOG_FILE Arcade-SmashTV.sv
 
+# --- USE_DDR3_GFX only: gfx ROM download interleave transform (plain comb SV, no sv2v needed) ---
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/wolf/wolf_gfx_interleave.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/wolf/wolf_gfxdl_fifo.sv
+
 # --- the sv2v'd core blob (yunit_top + TMS34010 + all yunit_* + sdram) ---
 set_global_assignment -name VERILOG_FILE build_syn/smashtv_core.v
 

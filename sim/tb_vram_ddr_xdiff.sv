@@ -33,6 +33,7 @@ module tb_vram_ddr_xdiff;
     reg  [7:0]  cfg_busy = 8'd2, cfg_rlat = 8'd3;
     reg  [7:0]  cfg_maxburst = 8'd0, cfg_gapevery = 8'd0;   // 0/0 = gapless (old); set to model real f2sdram
     reg         cfg_ignore_be = 1'b0;                       // 1 = model silicon that drops per-byte BE on 1-beat writes
+    reg  [7:0]  cfg_write_lat = 8'd0;                        // >0 = model POSTED writes (accepted before committed)
 
     // ---- SDRAM golden: vram_sdram_top <-> sdram_model ----
     wire [31:0] s_rdata; wire s_done, s_fb_ack, s_erase_busy;
@@ -72,7 +73,7 @@ module tb_vram_ddr_xdiff;
         .din(d_din), .be(d_be), .busy(d_busy), .dout(d_dout), .dout_ready(d_dout_ready),
         .cfg_busy(cfg_busy), .cfg_rlat(cfg_rlat),
         .cfg_maxburst(cfg_maxburst), .cfg_gapevery(cfg_gapevery),
-        .cfg_ignore_be(cfg_ignore_be), .err_count(d_err) );
+        .cfg_ignore_be(cfg_ignore_be), .cfg_write_lat(cfg_write_lat), .err_count(d_err) );
 
     integer tb_err = 0;
 
@@ -286,6 +287,21 @@ module tb_vram_ddr_xdiff;
         scan_row(9'd8, 20);   // end-to-end through the real scanout read path too
         $display("[xdiff] BE-drop robustness (cfg_ignore_be=1): checked (errors so far=%0d)", tb_err);
         cfg_ignore_be = 1'b0;
+
+        // ---- POSTED-WRITE hazard = the cab "RAM CHIPS BAD" VRAM-test failure --------------------
+        // The real f2h_sdram1 ACCEPTS a write before it commits (cfg_write_lat>0), so a per-entry RMW
+        // that re-reads the shared beat for the next entry gets STALE data and clobbers the neighbor.
+        // The VRAM test writes all 4 entries of every beat back-to-back = this exact pattern. The
+        // A-side write/read FORWARDING must make same-beat accesses immune (merge the local copy,
+        // never re-read DDR). Mutation coverage: force fwd_hit=0 in stv_vram_ddr_top and this FAILS.
+        cfg_write_lat = 8'd200; cfg_maxburst = 8'd0; cfg_gapevery = 8'd0;   // latency > the write spacing
+        fb_write(18'h1400, 16'hA1A1); fb_write(18'h1401, 16'hB2B2);   // 4 entries of one beat,
+        fb_write(18'h1402, 16'hC3C3); fb_write(18'h1403, 16'hD4D4);   // written back-to-back (posted)
+        repeat (240) @(negedge clk);                                   // let the last posted write commit
+        chk_entry_val(18'h1400, 16'hA1A1); chk_entry_val(18'h1401, 16'hB2B2);
+        chk_entry_val(18'h1402, 16'hC3C3); chk_entry_val(18'h1403, 16'hD4D4);
+        $display("[xdiff] posted-write forwarding (cfg_write_lat=200): checked (errors so far=%0d)", tb_err);
+        cfg_write_lat = 8'd0;
 
         // ---- RESET-MID-RMW: core rst pulse while the agent (sdram_por) drains a scanout burst ----
         // Must be LAST: the rst pulse resets the golden's SDRAM model, so only DDR3-direct checks

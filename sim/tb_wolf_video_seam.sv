@@ -7,7 +7,12 @@
 `default_nettype none
 module tb_wolf_video_seam;
   import wolf_pkg::*;
-  localparam int HA=16,HF=2,HS=2,HB=0, VA=4,VF=1,VS=1,VB=0;
+  // HB widened from 0: NCOL now covers [COL_TAP,COL_TAP+HA) = 72 entries (was 16 pre-COL_TAP),
+  // and the loader (sdram_model LATENCY=2, ~3 clk/entry incl. issue) needs real per-row time to
+  // fill that many before the next row swap -- HB=0 starved it (errors from row 2 onward = loader
+  // falling behind, not a data bug). H_TOTAL=60 ce_pix * 8 clk/ce_pix (cediv) = 480 raw clk/row,
+  // comfortably > 72*5=360 worst-case budget.
+  localparam int HA=16,HF=2,HS=2,HB=40, VA=4,VF=1,VS=1,VB=0;
   localparam int NENT = 4*512;                 // VRAM entries used (rows 0..3)
   logic clk=0, rst=1; always #5 clk=~clk;
   logic [FB_ADDR_W-1:0] base = '0;             // first-flash single buffer (disp_row0=0)
@@ -36,7 +41,9 @@ module tb_wolf_video_seam;
   logic sc_req; logic [17:0] sc_addr; logic [15:0] sc_data; logic sc_ack;
   logic [7:0] sR,sG,sB; logic s_de,s_hs,s_vs,s_hb,s_vb,s_vi;
   always_ff @(posedge clk) if (ce) s_pdata <= palf(s_paddr);
-  wolf_video_top #(.H_ACT(HA),.H_FP(HF),.H_SYNC(HS),.H_BP(HB),.V_ACT(VA),.V_FP(VF),.V_SYNC(VS),.V_BP(VB),.NCOL(16)) u_dut (
+  // NCOL must cover [COL_TAP, COL_TAP+HA) -- default COL_TAP=56 (both u_ref/u_dut use the
+  // module default), so 16 alone (pre-COL_TAP bandwidth choice) undershoots the prefetch.
+  wolf_video_top #(.H_ACT(HA),.H_FP(HF),.H_SYNC(HS),.H_BP(HB),.V_ACT(VA),.V_FP(VF),.V_SYNC(VS),.V_BP(VB),.NCOL(HA+56)) u_dut (
     .clk(clk),.rst(rst),.ce_pix(ce),.disp_row0(base),.pal_raddr(s_paddr),.pal_rdata(s_pdata),
     .scan_req(sc_req),.scan_addr(sc_addr),.scan_data(sc_data),.scan_ack(sc_ack),
     .vid_r(sR),.vid_g(sG),.vid_b(sB),.hsync(s_hs),.vsync(s_vs),.hblank(s_hb),.vblank(s_vb),.de(s_de),.vblank_irq(s_vi));
@@ -51,7 +58,7 @@ module tb_wolf_video_seam;
   initial begin
     repeat(3) @(posedge clk); rst<=0; @(posedge clk);
     for (int e=0;e<NENT;e++) u_vram.mem[e] = vram_arr[e];
-    repeat(6000) begin
+    repeat(20000) begin
       @(posedge clk);
       if (ce && d_de && s_de && vs_cnt>=2) begin
         nchk++;
