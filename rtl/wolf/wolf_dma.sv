@@ -120,6 +120,11 @@ module wolf_dma
   // ---- Register file -----------------------------------------------------
   logic [15:0] regf [DMA_NREGS];
   logic        busy_r;
+  // DMACTRL STOP (W*2): NBA SYS.EQU:219-224 — COMMAND bit15 "0=STOP DMA (W*2)".
+  // kill_cnt counts consecutive bit15=0 COMMAND writes while busy; the 2nd arms
+  // abort_r, which drains the FSM to S_IDLE at a safe handshake boundary.
+  logic [1:0]  kill_cnt;
+  logic        abort_r;
 
   // Constant-select helpers (continuous assigns; safe on Icarus).
   wire [15:0] cmd_reg  = regf[DMA_COMMAND];
@@ -409,6 +414,31 @@ module wolf_dma
       S_DONE:    if (trig_w) state_n = S_SETUP; else state_n = S_IDLE;
       default:   state_n = S_IDLE;
     endcase
+
+    // ---- DMACTRL STOP (W*2) abort — REAL-HW semantic MAME cannot exhibit ---------
+    // NBA SYS.EQU:219-224: COMMAND bit15 "0=STOP DMA (W*2), 1=START DMA (W)"; the
+    // games' per-frame display pump KILLS any in-flight blit first (NDSP1.ASM
+    // DISPLAY:1083-1085: two 0-writes to DMACTRL) then fires the new queue head.
+    // MAME's blits are instantaneous (drawn inside dma_w) so a busy kill cannot
+    // exist there and dma_w ignores bit15=0; our multi-cycle blit MUST honor it or
+    // the zombie blit eats the next trigger (triggers only start from IDLE/DONE)
+    // -> the queue-head object drops every frame (cab: 'IDWAY PRESENTS', missing
+    // fighters). Abort exits ONLY at safe boundaries: never mid src/fb handshake
+    // (level-held req protocol must not drop a req before its ack), and lets the
+    // sequential divider drain. No S_DONE pass = no blit_irq from an abort (a
+    // stopped DMA never completes; the pump fires the next blit explicitly).
+`ifndef WOLF_NO_STOPW2
+    if (abort_r) begin
+      case (state)
+        S_IDLE:                                    state_n = S_IDLE;
+        S_SKB0, S_SKB1, S_PXB0, S_PXB1,
+        S_SAB0, S_SAB1: if (src_ack)               state_n = S_IDLE;
+        S_WR:           if (!do_write_w || fb_ack) state_n = S_IDLE;
+        S_SKDIV, S_RPDIV: if (!div_busy)           state_n = S_IDLE;
+        default:                                   state_n = S_IDLE;
+      endcase
+    end
+`endif
   end
 
   // source fetch request/address (byte-granular)
@@ -467,6 +497,8 @@ module wolf_dma
       fb_we    <= 1'b0;
       blit_irq <= 1'b0;
       busy_r   <= 1'b0;
+      kill_cnt <= 2'd0;
+      abort_r  <= 1'b0;
       for (i = 0; i < DMA_NREGS; i = i + 1) regf[i] <= 16'h0000;
       bpp_c <= 4'd0; zero_c <= OP_SKIP; nz_c <= OP_SKIP; need_px_c <= 1'b0;
       xflip_c <= 1'b0; yflip_c <= 1'b0; skip_c <= 1'b0; scale_c <= 1'b0;
@@ -678,6 +710,20 @@ module wolf_dma
         blit_irq <= 1'b0;
         if (state == S_IDLE || state == S_DONE) busy_r <= wdata_trig;
       end
+
+`ifndef WOLF_NO_STOPW2
+      // DMACTRL STOP (W*2) arm/track (see the state_n override above)
+      if (!busy_r) begin
+        kill_cnt <= 2'd0;                       // nothing in flight to kill
+        if (state == S_IDLE) abort_r <= 1'b0;   // abort completes when the FSM lands IDLE
+      end else if (reg_we && (regnum_w == DMA_COMMAND)) begin
+        if (!wdata_trig) begin
+          kill_cnt <= kill_cnt + 2'd1;
+          if (kill_cnt != 2'd0) abort_r <= 1'b1; // the SECOND consecutive 0-write arms
+        end else kill_cnt <= 2'd0;               // a trigger write resets the count
+      end
+      if (abort_r && (state_n == S_IDLE)) busy_r <= 1'b0;  // abort landing: DMA idle, no irq
+`endif
     end
   end
 
