@@ -97,14 +97,16 @@ module tb_status_reg;
     rst = 1'b0;
     #1;
 
-    // 2. Selective flag update: n=1, c=0, z=1, v=0. Other ST bits remain 0.
+    // 2. Selective flag update: n=1, c=0, z=1, v=0. Other ST bits keep their
+    //    reset value (FS0=16 ⇒ 0x10) — flag updates touch ONLY the flag bits,
+    //    exactly what check 5 verifies against 0x1234_ABCD.
     flags_in       = '{n: 1'b1, c: 1'b0, z: 1'b1, v: 1'b0};
     flag_update_en = 1'b1;
     @(posedge clk);
     flag_update_en = 1'b0;
     #1;
     check("flag update n=1 z=1",
-          build_st(32'd0, 1'b1, 1'b0, 1'b1, 1'b0),
+          build_st(ST_RESET_VALUE, 1'b1, 1'b0, 1'b1, 1'b0),
           1'b1, 1'b0, 1'b1, 1'b0);
 
     // 3. Another flag update: all set.
@@ -114,7 +116,7 @@ module tb_status_reg;
     flag_update_en = 1'b0;
     #1;
     check("flag update all-1",
-          build_st(32'd0, 1'b1, 1'b1, 1'b1, 1'b1),
+          build_st(ST_RESET_VALUE, 1'b1, 1'b1, 1'b1, 1'b1),
           1'b1, 1'b1, 1'b1, 1'b1);
 
     // 4. Full ST write (POPST style).

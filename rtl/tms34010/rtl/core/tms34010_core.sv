@@ -45,13 +45,19 @@
 module tms34010_core
   import tms34010_pkg::*;
 (
-  input  logic                                clk,
-  input  logic                                ce_cpu,   // P0019 (Y-unit): CPU clock-enable. Runs the
+  input  wire logic                                clk,
+  input  wire logic                                ce_cpu,   // P0019 (Y-unit): CPU clock-enable. Runs the
                                                         // core on clk_sys gated /4 instead of a separate
                                                         // async clk_cpu PLL tap, eliminating the CPU<->
                                                         // memsys CDC (the HW-only "works in sim" bug).
                                                         // Tie high in legacy TBs to keep full-rate behavior.
-  input  logic                                rst,
+  input  wire logic                                ce_pix,   // P00xx: pixel-clock enable for the video-timing
+                                                        // counters (io_regs.u_video) -> HCOUNT/dot,
+                                                        // VCOUNT/line, DPYINT/frame at the DOT rate (not
+                                                        // the core clock). UNCONNECTED in legacy TBs ->
+                                                        // io_regs/u_video default to full rate (their own
+                                                        // ce === 1'b0 guard), so those TBs are unaffected.
+  input  wire logic                                rst,
 
   // Memory request/valid interface (stub in Phase 0 skeleton).
   output logic                                mem_req,
@@ -59,20 +65,20 @@ module tms34010_core
   output logic [ADDR_WIDTH-1:0]               mem_addr,
   output logic [FIELD_SIZE_WIDTH-1:0]         mem_size,
   output logic [DATA_WIDTH-1:0]               mem_wdata,
-  input  logic [DATA_WIDTH-1:0]               mem_rdata,
-  input  logic                                mem_ack,
+  input  wire logic [DATA_WIDTH-1:0]               mem_rdata,
+  input  wire logic                                mem_ack,
 
   // Observability for testbenches (Phase 0..3 — may move to an
   // sva/observability bundle later).
-  output core_state_t                         state_o,
+  output wire core_state_t                         state_o,
   output logic [ADDR_WIDTH-1:0]               pc_o,
-  output instr_word_t                         instr_word_o,
+  output wire instr_word_t                         instr_word_o,
   output logic                                illegal_opcode_o,
 
   // P0016: external interrupt pin LINT1 (level; e.g. Y-unit DMA-done). Mirrored
   // into INTPEND.X1P by the io_regs block. X/Z-safe there, so legacy TBs that
   // leave this port unconnected keep working (unconnected == not asserted).
-  input  logic                                lint1_in
+  input  wire logic                                lint1_in
 );
 
   // ===== P0002 (Arcade-SmashTV): forward declarations hoisted for Questa FSE 25.1std
@@ -2287,6 +2293,7 @@ module tms34010_core
   tms34010_io_regs u_io_regs (
     .clk      (clk),
     .rst      (rst),
+    .ce_pix   (ce_pix),        // P00xx: dot-clock enable -> live video counters + per-frame DPYINT
     .req      (mem_req),
     .we       (mem_we_int),    // the access's write intent
     .addr     (mem_addr),

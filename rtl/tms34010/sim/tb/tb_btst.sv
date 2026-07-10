@@ -81,15 +81,22 @@ module tb_btst;
   // Encoding helpers.
   //
   //   BTST K, Rd  : top6 = 6'b000111 ⇒ base = 0x1C00.
-  //                 Encoding = 0x1C00 | (K<<5) | (R<<4) | Rd
+  //                 Encoding = 0x1C00 | ((~K & 31)<<5) | (R<<4) | Rd
+  //                 P0017: the 5-bit K field holds the ONE'S COMPLEMENT of the
+  //                 bit number (MAME/unidasm-verified: 0x1E60 = "BTST Ch,A0",
+  //                 raw field 19 = ~12). The Rs form is NOT complemented.
   //   BTST Rs, Rd : top7 = 7'b0100_101 ⇒ base = 0x4A00.
   //                 Encoding = 0x4A00 | (Rs<<5) | (R<<4) | Rd
   // ---------------------------------------------------------------------------
   function automatic instr_word_t btst_k_enc(input logic [4:0] k,
                                              input reg_file_t  rf,
                                              input reg_idx_t   rd);
+    // 5-bit temp: keeps the complement self-determined at 5 bits on every
+    // simulator (ModelSim ASE widens `~k` inside a cast; Questa does not).
+    logic [4:0] kc;
+    kc = ~k;
     btst_k_enc = 16'h1C00
-               | (instr_word_t'(k)  << 5)
+               | (instr_word_t'(kc)  << 5)
                | (instr_word_t'(rf) << 4)
                | (instr_word_t'(rd));
   endfunction
@@ -156,23 +163,29 @@ module tb_btst;
     int unsigned i;
     failures = 0;
 
-    // Encoding sanity:
-    //   BTST 0, A0     = 0x1C00
-    //   BTST 1, A2     = 0x1C00 | (1<<5) | 2 = 0x1C22
-    //   BTST 31, A0    = 0x1C00 | (31<<5) | 0 = 0x1FE0
-    //   BTST A3, A4    = 0x4A00 | (3<<5) | 4 = 0x4A64
-    if (btst_k_enc(5'd0, REG_FILE_A, 4'd0) !== 16'h1C00) begin
-      $display("TEST_RESULT: FAIL: btst_k_enc(0,A0) = %04h, expected 1C00",
+    // Encoding sanity (K field = ~K per P0017):
+    //   BTST 0, A0     = 0x1C00 | (31<<5)     = 0x1FE0
+    //   BTST 1, A2     = 0x1C00 | (30<<5) | 2 = 0x1FC2
+    //   BTST 12, A0    = 0x1C00 | (19<<5)     = 0x1E60  (the P0017 ROM opcode)
+    //   BTST 31, A0    = 0x1C00 | (0<<5)      = 0x1C00
+    //   BTST A3, A4    = 0x4A00 | (3<<5) | 4  = 0x4A64  (Rs form: NOT complemented)
+    if (btst_k_enc(5'd0, REG_FILE_A, 4'd0) !== 16'h1FE0) begin
+      $display("TEST_RESULT: FAIL: btst_k_enc(0,A0) = %04h, expected 1FE0",
                btst_k_enc(5'd0, REG_FILE_A, 4'd0));
       failures++;
     end
-    if (btst_k_enc(5'd1, REG_FILE_A, 4'd2) !== 16'h1C22) begin
-      $display("TEST_RESULT: FAIL: btst_k_enc(1,A2) = %04h, expected 1C22",
+    if (btst_k_enc(5'd1, REG_FILE_A, 4'd2) !== 16'h1FC2) begin
+      $display("TEST_RESULT: FAIL: btst_k_enc(1,A2) = %04h, expected 1FC2",
                btst_k_enc(5'd1, REG_FILE_A, 4'd2));
       failures++;
     end
-    if (btst_k_enc(5'd31, REG_FILE_A, 4'd0) !== 16'h1FE0) begin
-      $display("TEST_RESULT: FAIL: btst_k_enc(31,A0) = %04h, expected 1FE0",
+    if (btst_k_enc(5'd12, REG_FILE_A, 4'd0) !== 16'h1E60) begin
+      $display("TEST_RESULT: FAIL: btst_k_enc(12,A0) = %04h, expected 1E60 (P0017 ROM opcode)",
+               btst_k_enc(5'd12, REG_FILE_A, 4'd0));
+      failures++;
+    end
+    if (btst_k_enc(5'd31, REG_FILE_A, 4'd0) !== 16'h1C00) begin
+      $display("TEST_RESULT: FAIL: btst_k_enc(31,A0) = %04h, expected 1C00",
                btst_k_enc(5'd31, REG_FILE_A, 4'd0));
       failures++;
     end
@@ -186,6 +199,12 @@ module tb_btst;
     for (i = 0; i < 256; i++) begin
       u_mem.mem[i] = 16'h0300;
     end
+    // Reset vector (P0001): the core boots by reading PC from bit-address
+    // 0xFFFFFFE0, which sim_memory_model aliases to words DEPTH-2/DEPTH-1.
+    // The NOP prefill just clobbered those slots (PC would come up as
+    // 0x03000300, mid-program). Point the vector back at word 0.
+    u_mem.mem[254] = 16'h0000;   // reset vector low  half — PC = 0x00000000
+    u_mem.mem[255] = 16'h0000;   // reset vector high half
 
     p = 0;
 

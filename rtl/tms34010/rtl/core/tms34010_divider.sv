@@ -26,12 +26,12 @@
 module tms34010_divider
   import tms34010_pkg::*;
 (
-  input  logic                      clk,
-  input  logic                      ce_cpu,     // P0019: CPU clock-enable (see tms34010_core)
-  input  logic                      rst,
-  input  logic                      start,      // 1-cycle pulse to begin
-  input  logic [2*DATA_WIDTH-1:0]   dividend,   // 64-bit
-  input  logic [DATA_WIDTH-1:0]     divisor,    // 32-bit
+  input  wire logic                      clk,
+  input  wire logic                      ce_cpu,     // P0019: CPU clock-enable (see tms34010_core)
+  input  wire logic                      rst,
+  input  wire logic                      start,      // 1-cycle pulse to begin
+  input  wire logic [2*DATA_WIDTH-1:0]   dividend,   // 64-bit
+  input  wire logic [DATA_WIDTH-1:0]     divisor,    // 32-bit
   output logic                      busy,        // high while computing
   output logic                      done,        // high in the result cycle
   output logic [DATA_WIDTH-1:0]     quotient,

@@ -5,7 +5,10 @@
 // Task 0027): LO (lower than), LS (lower or same), HI (higher than),
 // HS (higher or same). All four are well-defined across the field:
 //
-//   LO  (cc=0001): C = 1                  (Rd < Rs unsigned, after CMP/SUB)
+//   LO  (cc=1000): C = 1                  (Rd < Rs unsigned, after CMP/SUB)
+//                  [P0004: unsigned-lower is code 1000 = CC_C ("JRB" borrow
+//                   set). Code 0001 is P (positive), NOT lower — this TB's
+//                   original "CC_LO"=0001 label was the P0004 mislabel.]
 //   LS  (cc=0010): C | Z = 1               (Rd <= Rs unsigned)
 //   HI  (cc=0011): !C & !Z = 1              (Rd > Rs unsigned)
 //   HS  (cc=1001): C = 0                   (Rd >= Rs unsigned; alias "NC")
@@ -168,8 +171,8 @@ module tb_jrcc_unsigned;
     p = place_movi_il(p, REG_FILE_A, 4'd7, 32'h0000_C357);
     p = place_movi_il(p, REG_FILE_A, 4'd8, 32'h0000_C357);
 
-    place_scenario(p, 4'd1, 4'd2, 32'd3,  32'd10, CC_LO, 4'd3, 32'h0000_BEEF);
-    place_scenario(p, 4'd1, 4'd2, 32'd10, 32'd3,  CC_LO, 4'd4, 32'h0000_F00D);
+    place_scenario(p, 4'd1, 4'd2, 32'd3,  32'd10, CC_C , 4'd3, 32'h0000_BEEF);
+    place_scenario(p, 4'd1, 4'd2, 32'd10, 32'd3,  CC_C , 4'd4, 32'h0000_F00D);
     place_scenario(p, 4'd1, 4'd2, 32'd10, 32'd3,  CC_HI, 4'd5, 32'h0000_5555);
     place_scenario(p, 4'd1, 4'd2, 32'd5,  32'd5,  CC_LS, 4'd6, 32'h0000_2222);
     place_scenario(p, 4'd1, 4'd2, 32'd10, 32'd10, CC_HS, 4'd7, 32'h0000_4444);

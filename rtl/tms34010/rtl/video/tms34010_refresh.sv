@@ -28,9 +28,9 @@
 module tms34010_refresh
   import tms34010_pkg::*;
 (
-  input  logic       clk,
-  input  logic       rst,
-  input  logic [1:0] rr,            // CONTROL.RR (bits 4:3)
+  input  wire logic       clk,
+  input  wire logic       rst,
+  input  wire logic [1:0] rr,            // CONTROL.RR (bits 4:3)
 
   output logic [7:0] refresh_row,   // REFCNT row address (ROWADR)
   output logic       refresh_req    // one-clock strobe at each refresh cycle

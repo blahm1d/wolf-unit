@@ -143,6 +143,12 @@ module tb_trap;
     for (i = 0; i < 1024; i++) begin
       u_mem.mem[i] = 16'h0300;
     end
+    // Reset vector (P0001): the core boots by reading PC from bit-address
+    // 0xFFFFFFE0, which sim_memory_model aliases to words DEPTH-2/DEPTH-1.
+    // The prefill above just clobbered those slots (PC would boot into the
+    // middle of the program). Point the vector back at word 0.
+    u_mem.mem[1022] = 16'h0000;   // reset vector low  half - PC = 0x00000000
+    u_mem.mem[1023] = 16'h0000;   // reset vector high half
 
     // ---- Pre-place the TRAP-3 service routine at word 100 -------------
     // The routine writes A6 = 0x0BADC0DE and halts. Updating A6

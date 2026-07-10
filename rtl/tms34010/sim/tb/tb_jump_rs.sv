@@ -144,6 +144,12 @@ module tb_jump_rs;
     for (i = 0; i < 256; i++) begin
       u_mem.mem[i] = 16'h0300;
     end
+    // Reset vector (P0001): the core boots by reading PC from bit-address
+    // 0xFFFFFFE0, which sim_memory_model aliases to words DEPTH-2/DEPTH-1.
+    // The prefill above just clobbered those slots (PC would boot into the
+    // middle of the program). Point the vector back at word 0.
+    u_mem.mem[254] = 16'h0000;   // reset vector low  half - PC = 0x00000000
+    u_mem.mem[255] = 16'h0000;   // reset vector high half
 
     // ---- Pre-init A3 (sentinel for fall-through) ----------------------------
     p = 0;
@@ -184,6 +190,10 @@ module tb_jump_rs;
     u_mem.mem[150] = movi_il_enc(REG_FILE_A, 4'd5);
     u_mem.mem[151] = 32'hCAFE_BABE & 32'h0000_FFFF;
     u_mem.mem[152] = 32'hCAFE_BABE >> 16;
+    // Spin here (JRUC -1): this is the TAKEN path's end — without it the PC
+    // free-runs across the NOP fill into the zeroed reset-vector slots at
+    // 254/255 (0x0000 = illegal opcode).
+    u_mem.mem[153] = 16'hC0FF;
 
     // Words 103-105 = MOVI IL B2 ← target_bit_addr_messy.
     u_mem.mem[103] = movi_il_enc(REG_FILE_B, 4'd2);
@@ -195,6 +205,10 @@ module tb_jump_rs;
     u_mem.mem[107] = movi_il_enc(REG_FILE_A, 4'd3);
     u_mem.mem[108] = FALL_VAL[15:0];
     u_mem.mem[109] = FALL_VAL[31:16];
+    // Spin here (JRUC -1): without a terminator the PC free-runs across the
+    // NOP fill and eventually fetches the zeroed reset-vector slots at
+    // 254/255 as instructions (0x0000 = illegal opcode).
+    u_mem.mem[110] = 16'hC0FF;
 
     // ---- Run ---------------------------------------------------------------
     repeat (3) @(posedge clk);

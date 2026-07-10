@@ -135,6 +135,12 @@ module tb_trap0;
     for (i = 0; i < 1024; i++) begin
       u_mem.mem[i] = 16'h0300;
     end
+    // Reset vector (P0001): the core boots by reading PC from bit-address
+    // 0xFFFFFFE0, which sim_memory_model aliases to words DEPTH-2/DEPTH-1.
+    // The prefill above just clobbered those slots (PC would boot into the
+    // middle of the program). Point the vector back at word 0.
+    u_mem.mem[1022] = 16'h0000;   // reset vector low  half - PC = 0x00000000
+    u_mem.mem[1023] = 16'h0000;   // reset vector high half
 
     // ---- Pre-place service routine at word 100 ------------------------
     // Writes A6 = 0x0BAD_C0DE and halts. We deliberately do NOT RETI
@@ -144,9 +150,11 @@ module tb_trap0;
     p = place_movi_il(p, 4'd6, 32'h0BAD_C0DE);
     u_mem.mem[p] = 16'hC0FF;
 
-    // ---- Pre-place TRAP 0 vector --------------------------------------
-    u_mem.mem[VEC_WORD_LO] = SERVICE_PC[15:0];
-    u_mem.mem[VEC_WORD_HI] = SERVICE_PC[31:16];
+    // ---- TRAP 0 vector: placed LATER, mid-sim -------------------------
+    // The TRAP 0 vector IS the reset vector — both live at bit-address
+    // 0xFFFFFFE0 (aliased to words 1022/1023). P0001 boot reads it for
+    // the initial PC, so at boot time it must be 0 (word 0, the program);
+    // it is retargeted to SERVICE_PC after reset release, below.
 
     // ---- Pre-place sentinels at the would-be push slots ---------------
     // SP_INIT = bit-addr 0x0800 = word 128.
@@ -174,6 +182,14 @@ module tb_trap0;
 
     repeat (3) @(posedge clk);
     rst = 1'b0;
+
+    // Retarget the shared 0xFFFFFFE0 vector to the service routine now
+    // that the boot vector fetch is done (it is the first memory access,
+    // finished within ~10 cycles) and well before the program reaches the
+    // TRAP 0 opcode (~9 instruction words away).
+    repeat (20) @(posedge clk);
+    u_mem.mem[VEC_WORD_LO] = SERVICE_PC[15:0];
+    u_mem.mem[VEC_WORD_HI] = SERVICE_PC[31:16];
 
     repeat (2000) @(posedge clk);
     #1;

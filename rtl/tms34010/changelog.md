@@ -5,6 +5,46 @@ Dates are ISO 8601. Each completed task should add at least one entry.
 
 ## Unreleased
 
+## 2026-07-10
+
+### Fixed (instruction-TB harness revival — suite green again on both simulators)
+- All module ANSI `input` ports now declare an explicit net type
+  (`input wire <type>`). Under the project's `default_nettype none` an
+  `input logic` port is a net of the *default* net type per LRM 1800
+  23.2.2.3, which Questa FSE 25.1std and ModelSim ASE 17.0 reject as
+  vlog-2892 — the whole suite had been uncompilable. Function arguments are
+  unchanged (always variables). No behavioral change.
+- 74 TBs whose full-depth NOP prefill clobbered the P0001 reset-vector alias
+  (bit-address 0xFFFFFFE0 aliases to sim_memory_model words DEPTH-2/DEPTH-1)
+  now re-zero those two slots after the prefill, so the core boots at word 0
+  instead of PC=0x03000300 (mid-program — the "all registers read zero"
+  failure signature).
+- TB encoders/expectations synced to the P-series ISA fixes they predated:
+  P0017 BTST K field = ~K (tb_btst; the encoder now reproduces the real ROM
+  opcode 0x1E60 = "BTST 12"); P0005 SRA/SRL K field = 32-K (tb_shift_k);
+  P0007 MOVK field 0 encodes 32 (tb_movk); P0008 SUBI/CMPI store ~imm
+  (tb_immi_iw, plus the Z-flag-setup CMPIs in tb_dsj / tb_jacc /
+  tb_jrcc_long, which had masqueraded as a DSJEQ/DSJNE condition swap);
+  P0009/P0010 post-blit SADDR/DADDR (tb_pixblt_b/ll/window/xy).
+- Free-running TBs terminate every reachable path with a 0xC0FF self-spin
+  (tb_jump_rs both jump paths, tb_jrcc_long) so the PC no longer walks into
+  the zeroed vector slots (0x0000 fetches as an illegal opcode and the
+  illegal trap re-enters aliased program memory, corrupting sentinels).
+- tb_smoke now acks the P0001 CORE_RESET_VEC read (vector = 0) instead of
+  never acking; tb_trap0 boots with the shared 0xFFFFFFE0 vector = 0 and
+  retargets it to the service routine mid-sim (the TRAP 0 vector IS the
+  reset vector); tb_status_reg checks 2/3 expect non-flag ST bits to keep
+  ST_RESET_VALUE (FS0=16), consistent with its own checks 1/5; tb_refresh
+  samples REFCNT after the clock edge that ends the third strobe;
+  tb_jrcc_unsigned uses CC_C for unsigned-lower (its "CC_LO" was the P0004
+  mislabel).
+- Simulator-portability rule: complement into an explicitly sized temp
+  before casting — ModelSim ASE widens `~k` inside a cast, Questa does not.
+- Full sweep green: every tb_*.sv in sim/tb prints TEST_RESULT: PASS on
+  ModelSim ASE 17.0; tb_btst additionally verified via scripts/sim.sh on
+  Questa FSE 25.1std. Zero RTL behavioral edits — every failure was
+  harness-side.
+
 ## 2026-06-15
 
 ### Added (Task 0117 — PIXT XY per-pixel window checking)

@@ -35,12 +35,12 @@
 module tms34010_shifter
   import tms34010_pkg::*;
 (
-  input  shift_op_t                       op,
-  input  logic [DATA_WIDTH-1:0]           a,
-  input  logic [SHIFT_AMOUNT_WIDTH-1:0]   amount,
+  input  wire shift_op_t                       op,
+  input  wire logic [DATA_WIDTH-1:0]           a,
+  input  wire logic [SHIFT_AMOUNT_WIDTH-1:0]   amount,
 
   output logic [DATA_WIDTH-1:0]           result,
-  output alu_flags_t                      flags
+  output var alu_flags_t                      flags
 );
 
   // Widened amount and its complement (32 - amount). Using 6 bits avoids

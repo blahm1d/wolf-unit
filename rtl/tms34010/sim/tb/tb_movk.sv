@@ -125,9 +125,10 @@ module tb_movk;
     end
 
     // Program: a few MOVK instructions covering K range edges.
-    //   MOVK 1, A0      ← smallest non-zero
-    //   MOVK 31, A14    ← largest 5-bit K, zero-extended to 32-bit
-    //   MOVK 0, A1      ← K=0 (literal zero per A0013)
+    //   MOVK 1, A0      ← smallest constant
+    //   MOVK 31, A14    ← largest direct 5-bit K
+    //   MOVK 32, A1     ← K field 0 ENCODES 32 (P0007, UG: constant range is
+    //                     1..32; supersedes the old A0013 "literal zero" read)
     //   MOVK 16, B3     ← bit 4 of K set
     //   MOVK 5, B12     ← arbitrary
     u_mem.mem[0] = movk_enc(5'd1,  REG_FILE_A, 4'd0);
@@ -148,7 +149,7 @@ module tb_movk;
 
     check_reg("A0  after MOVK 1",  u_core.u_regfile.a_regs[0],  32'h0000_0001);
     check_reg("A14 after MOVK 31", u_core.u_regfile.a_regs[14], 32'h0000_001F);
-    check_reg("A1  after MOVK 0",  u_core.u_regfile.a_regs[1],  32'h0000_0000);
+    check_reg("A1  after MOVK 32 (K field 0, P0007)", u_core.u_regfile.a_regs[1], 32'h0000_0020);
     check_reg("B3  after MOVK 16", u_core.u_regfile.b_regs[3],  32'h0000_0010);
     check_reg("B12 after MOVK 5",  u_core.u_regfile.b_regs[12], 32'h0000_0005);
 

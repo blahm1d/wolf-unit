@@ -15,16 +15,12 @@
 // the host interface, which this FPGA reimplementation does not yet model;
 // resetting every register to 0 is therefore correct here.
 //
-// Scope (Task 0081 — foundation):
-//   - Plain read/write storage for all 32 registers. This is exactly correct
-//     for the control/graphics registers that the instruction set reads
-//     (PSIZE, PMASK, CONVSP, CONVDP, CONTROL, DPYCTL, ...).
-//   - Registers whose real silicon behavior is read-only or has write side
-//     effects (HCOUNT/VCOUNT/REFCNT/DPYADR are driven by video timing;
-//     INTPEND bits are write-to-clear) are MODELLED AS PLAIN STORAGE for now.
-//     Those side effects arrive with the video-timing and interrupt blocks
-//     (see docs/memory_map.md). No instruction implemented so far depends on
-//     them.
+// Scope (Task 0081 — foundation; P00xx — live video counters):
+//   - Plain read/write storage for the control/graphics registers that the
+//     instruction set reads (PSIZE, PMASK, CONVSP, CONVDP, CONTROL, DPYCTL, ...).
+//   - HCOUNT/VCOUNT are now the LIVE horizontal/vertical counters from u_video
+//     (read-only on silicon; see the rdata mux). REFCNT/DPYADR remain plain
+//     storage; INTPEND bits are software-clear with device set-on-event (DI/WV).
 //
 // Port shape:
 //   - Synchronous active-high reset (assumption A0003), all registers -> 0.
@@ -44,13 +40,19 @@
 module tms34010_io_regs
   import tms34010_pkg::*;
 (
-  input  logic                  clk,
-  input  logic                  rst,
+  input  wire logic                  clk,
+  input  wire logic                  rst,
 
-  input  logic                  req,      // access strobe
-  input  logic                  we,       // 1 = write, 0 = read
-  input  logic [ADDR_WIDTH-1:0] addr,     // full 32-bit bit-address
-  input  logic [15:0]           wdata,
+  input  wire logic                  req,      // access strobe
+  input  wire logic                  we,       // 1 = write, 0 = read
+  input  wire logic [ADDR_WIDTH-1:0] addr,     // full 32-bit bit-address
+  input  wire logic [15:0]           wdata,
+
+  // Pixel-clock ENABLE for the video-timing counters (u_video). Threaded from
+  // the emu (Arcade-SmashTV.sv ce_pix = 96 MHz / 12 = 8 MHz) through the core.
+  // Left UNCONNECTED by legacy unit TBs -> u_video defaults to full rate (its
+  // own `ce === 1'b0` guard), so those TBs are unaffected.
+  input  wire logic                  ce_pix,
 
   output logic [15:0]           rdata,    // selected register (0 if not I/O)
   output logic                  is_io,    // addr decodes to I/O space
@@ -66,13 +68,13 @@ module tms34010_io_regs
   output logic [15:0]           intenb_o, // INTENB: maskable-interrupt enables
   output logic [15:0]           intpend_o,// INTPEND: maskable-interrupt pending bits
   output logic [15:0]           hstctlh_o,// HSTCTLH: host control (NMI/NMIM in bits 8/9)
-  input  logic                  nmi_clear,// 1-cycle: clear HSTCTLH.NMI (device took NMI)
-  input  logic                  wvp_set,  // 1-cycle: set INTPEND.WV (window violation)
+  input  wire logic                  nmi_clear,// 1-cycle: clear HSTCTLH.NMI (device took NMI)
+  input  wire logic                  wvp_set,  // 1-cycle: set INTPEND.WV (window violation)
   // P0016: external interrupt pin LINT1 (level). Per the 1988 UG §8.3 the
   // INTPEND.X1P bit REFLECTS the pin level (it is not a latch and cannot be
-  // cleared by writing INTPEND) — so it is OR-mirrored into the INTPEND view
+  // cleared by writing INTPEND) -- so it is OR-mirrored into the INTPEND view
   // (both the dedicated intpend_o tap and CPU reads of the register).
-  input  logic                  lint1_in
+  input  wire logic                  lint1_in
 );
 
   // I/O-space decode: two MSBs = 11 and bits[29:9] = 0 (range C0000000-
@@ -86,25 +88,27 @@ module tms34010_io_regs
   logic [15:0] io_reg [0:IO_REG_COUNT-1];
 
   // ---------------------------------------------------------------------------
-  // Display-interrupt source (P0012, integration — was upstream Task 0097).
+  // Display-interrupt source + live video counters (P0012 + P00xx).
   // The vendored `tms34010_video` block generates DPYINT_PULSE (a 1-clock strobe
-  // at the start of the scan line == DPYINT) from the video-timing registers,
-  // but the core never instantiated it, so INTPEND.DI was never set and any
-  // frame-synced game (e.g. Smash T.V.'s main loop, which spins on a RAM flag
-  // set by the display-interrupt handler) never advanced. Wire it here where all
-  // the timing registers already live. Clocked by the io_regs clk; on real HW
-  // this belongs in the VCLK (pixel-clock) domain (Phase 6 concern) — for the
-  // non-cycle-accurate sim, clk gives a periodic per-"frame" DI, which is all
-  // the frame-sync loop needs. hcount/vcount are left as CPU-visible stored
-  // registers (the game does not read them here).
+  // at the start of the scan line == DPYINT) from the video-timing registers.
+  // Wire it here where all the timing registers already live. It is clocked by
+  // the io_regs clk and gated by ce_pix (the dot-clock enable) so DPYINT fires
+  // ONCE PER FRAME at the DPYINT scan line -- matching real HW / MAME -- instead
+  // of at the core clock (the fork-inherited bug: ~12x too fast, which derailed
+  // NBA/UMK3 init before the RAM interrupt-dispatch table is built).
+  // hcount/vcount are the LIVE counters and are returned on CPU reads of
+  // HCOUNT/VCOUNT (see the rdata mux): NBA display_blank spins on VCOUNT
+  // (BB.ASM #nxt: `move *VCOUNT,a0; jrz` waits for VCOUNT to leave 0) and hangs
+  // forever if the read returns a dead/stored 0.
   // ---------------------------------------------------------------------------
   logic        dpyint_pulse;
-  logic [15:0] vid_hcount_unused, vid_vcount_unused;
+  logic [15:0] vid_hcount, vid_vcount;
   logic        vid_hs_unused, vid_vs_unused, vid_hb_unused, vid_vb_unused, vid_bl_unused;
 
   tms34010_video u_video (
     .clk         (clk),
     .rst         (rst),
+    .ce          (ce_pix),   // dot-clock enable: HCOUNT/dot, VCOUNT/line, DPYINT/frame
     .hesync      (io_reg[IO_IDX_HESYNC]),
     .heblnk      (io_reg[IO_IDX_HEBLNK]),
     .hsblnk      (io_reg[IO_IDX_HSBLNK]),
@@ -114,8 +118,8 @@ module tms34010_io_regs
     .vsblnk      (io_reg[IO_IDX_VSBLNK]),
     .vtotal      (io_reg[IO_IDX_VTOTAL]),
     .dpyint      (io_reg[IO_IDX_DPYINT]),
-    .hcount      (vid_hcount_unused),
-    .vcount      (vid_vcount_unused),
+    .hcount      (vid_hcount),
+    .vcount      (vid_vcount),
     .hsync       (vid_hs_unused),
     .vsync       (vid_vs_unused),
     .hblank      (vid_hb_unused),
@@ -131,7 +135,16 @@ module tms34010_io_regs
   // asserted in sim; synthesis treats it as plain equality.
   logic lint1_lvl;
   assign lint1_lvl = (lint1_in === 1'b1);
+  // HCOUNT/VCOUNT are READ-ONLY-ish counters on real silicon (1988 UG Fig 6-1;
+  // memory_map.md marks them "read-only on silicon"): a CPU read returns the
+  // LIVE horizontal/vertical counter, not the stored io_reg. NBA display_blank
+  // spins on VCOUNT (BB.ASM #nxt) and MAME returns a live, sweeping VCOUNT; a
+  // dead/stored 0 hangs the spin. Writes still fall through to io_reg[idx] (dead
+  // storage for these two indices) -- harmless, and matches MAME, where the
+  // stored write does not feed the computed read.
   assign rdata = !is_io ? 16'h0
+               : (idx == IO_IDX_VCOUNT)  ? vid_vcount
+               : (idx == IO_IDX_HCOUNT)  ? vid_hcount
                : (idx == IO_IDX_INTPEND)
                  ? (io_reg[idx] | (16'(lint1_lvl) << INT_X1_BIT))
                  : io_reg[idx];
@@ -173,9 +186,10 @@ module tms34010_io_regs
       // DIFFERENT register cannot drop the frame's DI. A same-cycle write to
       // INTPEND itself: this bit-select assign wins for bit DI (set-dominant),
       // matching the device-sets / software-clears model (the handler clears DI
-      // by writing INTPEND). One-clock strobe, so it never fights RETI.
-      // Gate on a programmed raster (VTOTAL != 0) so the reset state (all
-      // timing regs 0 -> pulse every clock) doesn't spam INTPEND.DI before the
+      // by writing INTPEND). dpyint_pulse is a ce-gated one-clock strobe (once
+      // per frame), so it never fights RETI.
+      // Gate on a programmed raster (VTOTAL != 0) so the reset state (all timing
+      // regs 0 -> pulse whenever ce fires) doesn't spam INTPEND.DI before the
       // game sets up video. Harmless while IE=0, but keep it clean.
       if (dpyint_pulse && io_reg[IO_IDX_VTOTAL] != 16'h0) begin
         io_reg[IO_IDX_INTPEND][INT_DI_BIT] <= 1'b1;

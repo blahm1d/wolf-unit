@@ -147,6 +147,12 @@ module tb_jacc;
     for (i = 0; i < 256; i++) begin
       u_mem.mem[i] = 16'h0300;
     end
+    // Reset vector (P0001): the core boots by reading PC from bit-address
+    // 0xFFFFFFE0, which sim_memory_model aliases to words DEPTH-2/DEPTH-1.
+    // The prefill above just clobbered those slots (PC would boot into the
+    // middle of the program). Point the vector back at word 0.
+    u_mem.mem[254] = 16'h0000;   // reset vector low  half - PC = 0x00000000
+    u_mem.mem[255] = 16'h0000;   // reset vector high half
 
     // ---- Pre-init sentinels --------------------------------------------------
     p = 0;
@@ -213,7 +219,7 @@ module tb_jacc;
     u_mem.mem[84] = 16'd7;
     u_mem.mem[85] = 16'd0;
     u_mem.mem[86] = cmpi_iw_enc(REG_FILE_A, 4'd0);
-    u_mem.mem[87] = 16'sd7;        // CMPI A0, 7 → Z=1
+    u_mem.mem[87] = 16'hFFF8;      // CMPI A0, 7 → Z=1 (P0008: stores ~imm; ~7 = 0xFFF8)
     u_mem.mem[88] = jacc_op_enc(CC_EQ);
     u_mem.mem[89] = target2_bits[15:0];
     u_mem.mem[90] = target2_bits[31:16];
@@ -227,7 +233,7 @@ module tb_jacc;
     // We already set A0=7 in scen 2, so just CMPI A0, 7 → Z=1.
     // JANE with Z=1 should NOT take → fall-through writes A3 ← FALL_VAL.
     u_mem.mem[103] = cmpi_iw_enc(REG_FILE_A, 4'd0);
-    u_mem.mem[104] = 16'sd7;        // CMPI A0, 7 → Z=1
+    u_mem.mem[104] = 16'hFFF8;      // CMPI A0, 7 → Z=1 (P0008: stores ~imm; ~7 = 0xFFF8)
     u_mem.mem[105] = jacc_op_enc(CC_NE);
     u_mem.mem[106] = 32'd200 * 32'd16;          // bogus target (shouldn't be reached)
     u_mem.mem[107] = (32'd200 * 32'd16) >> 16;

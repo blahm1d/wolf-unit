@@ -29,9 +29,9 @@
 module tms34010_int_ctrl
   import tms34010_pkg::*;
 (
-  input  logic [15:0]            intpend,    // INTPEND register
-  input  logic [15:0]            intenb,     // INTENB register
-  input  logic                   ie,         // ST.IE (global interrupt enable)
+  input  wire logic [15:0]            intpend,    // INTPEND register
+  input  wire logic [15:0]            intenb,     // INTENB register
+  input  wire logic                   ie,         // ST.IE (global interrupt enable)
 
   output logic                   int_req,    // 1 = take a maskable interrupt
   output logic [ADDR_WIDTH-1:0]  int_vector  // trap-vector address of the winner

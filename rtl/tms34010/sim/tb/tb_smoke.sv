@@ -50,11 +50,15 @@ module tb_smoke;
   instr_word_t                       instr_w;
   logic                              illegal_w;
 
-  // Memory stub: never acks. In Phase 0 we just want to see CORE_FETCH;
-  // the core will then sit in CORE_FETCH waiting indefinitely, which is
-  // the expected skeleton behavior.
+  // Memory stub. P0001: the core boots via a CORE_RESET_VEC read of the
+  // reset vector at 0xFFFFFFE0, so ack THAT one read with vector 0 (PC = 0).
+  // Every later request (the first instruction fetch) is left un-acked, so
+  // the core sits in CORE_FETCH — this smoke test's original contract.
   assign mem_rdata = '0;
-  assign mem_ack   = 1'b0;
+  initial mem_ack = 1'b0;
+  always @(posedge clk) begin
+    mem_ack <= (state_w == CORE_RESET_VEC) && mem_req && !mem_ack;
+  end
 
   tms34010_core dut (
     .clk      (clk),

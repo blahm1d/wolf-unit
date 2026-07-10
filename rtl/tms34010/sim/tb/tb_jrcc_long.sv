@@ -146,6 +146,12 @@ module tb_jrcc_long;
     for (i = 0; i < 256; i++) begin
       u_mem.mem[i] = 16'h0300;
     end
+    // Reset vector (P0001): the core boots by reading PC from bit-address
+    // 0xFFFFFFE0, which sim_memory_model aliases to words DEPTH-2/DEPTH-1.
+    // The prefill above just clobbered those slots (PC would boot into the
+    // middle of the program). Point the vector back at word 0.
+    u_mem.mem[254] = 16'h0000;   // reset vector low  half - PC = 0x00000000
+    u_mem.mem[255] = 16'h0000;   // reset vector high half
 
     // Encoding sanity:
     //   JRUC long opcode = 1100 0000 0000 0000 = 0xC000
@@ -197,7 +203,7 @@ module tb_jrcc_long;
     //   Then JREQ long +3 words.
     p = place_movi_il(p, REG_FILE_A, 4'd2, 32'sd42);
     u_mem.mem[p]     = cmpi_iw_enc(REG_FILE_A, 4'd2); p = p + 1;
-    u_mem.mem[p]     = 16'sd42;                       p = p + 1;
+    u_mem.mem[p]     = 16'hFFD5;                      p = p + 1;  // P0008: CMPI stores ~imm; ~42 = 0xFFD5
     u_mem.mem[p]     = jrcc_long_op_enc(CC_EQ);       // [0]
     u_mem.mem[p + 1] = 16'sd3;                         // [1] disp = +3
     u_mem.mem[p + 2] = movi_il_enc(REG_FILE_A, 4'd4);  // fall-through (skipped)
@@ -213,7 +219,7 @@ module tb_jrcc_long;
     //   Then JREQ long +3 — branch should NOT take, A5 gets FALL_VAL.
     p = place_movi_il(p, REG_FILE_A, 4'd2, 32'sd7);
     u_mem.mem[p]     = cmpi_iw_enc(REG_FILE_A, 4'd2); p = p + 1;
-    u_mem.mem[p]     = 16'sd8;                         p = p + 1;
+    u_mem.mem[p]     = 16'hFFF7;                       p = p + 1;  // P0008: CMPI stores ~imm; ~8 = 0xFFF7
     u_mem.mem[p]     = jrcc_long_op_enc(CC_EQ);       // [0]
     u_mem.mem[p + 1] = 16'sd3;                         // [1] disp = +3
     u_mem.mem[p + 2] = movi_il_enc(REG_FILE_A, 4'd5);  // fall-through RUNS
@@ -310,6 +316,10 @@ module tb_jrcc_long;
     u_mem.mem[p + 66] = movi_il_enc(REG_FILE_A, 4'd6);
     u_mem.mem[p + 67] = LAND_VAL[15:0];
     u_mem.mem[p + 68] = LAND_VAL[31:16];
+    // Spin here (JRUC -1): without a terminator the PC free-runs across the
+    // NOP fill and eventually fetches the zeroed reset-vector slots at
+    // DEPTH-2/DEPTH-1 as instructions (0x0000 = illegal opcode).
+    u_mem.mem[p + 69] = 16'hC0FF;
 
     // Reset.
     repeat (3) @(posedge clk);

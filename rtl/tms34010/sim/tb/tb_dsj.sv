@@ -183,7 +183,8 @@ module tb_dsj;
     q = p;
     q = place_movi_il(q, REG_FILE_A, counter_idx, counter_init);
     u_mem.mem[q] = cmpi_iw_enc(REG_FILE_A, 4'd0);            q = q + 1;
-    u_mem.mem[q] = want_z ? 16'sd7 : 16'sd99;                q = q + 1;
+    // P0008: CMPI stores ~imm. A0=7, so ~7=0xFFF8 gives Z=1; ~99=0xFF9C gives Z=0.
+    u_mem.mem[q] = want_z ? 16'hFFF8 : 16'hFF9C;             q = q + 1;
     u_mem.mem[q] = dsj_opcode;                               q = q + 1;
     u_mem.mem[q] = 16'sd3;  q = q + 1;  /* offset = +3 words */
     q = place_movi_il(q, REG_FILE_A, sentinel_idx, FALL_VAL);
@@ -220,6 +221,12 @@ module tb_dsj;
     for (i = 0; i < 512; i++) begin
       u_mem.mem[i] = 16'h0300;
     end
+    // Reset vector (P0001): the core boots by reading PC from bit-address
+    // 0xFFFFFFE0, which sim_memory_model aliases to words DEPTH-2/DEPTH-1.
+    // The prefill above just clobbered those slots (PC would boot into the
+    // middle of the program). Point the vector back at word 0.
+    u_mem.mem[510] = 16'h0000;   // reset vector low  half - PC = 0x00000000
+    u_mem.mem[511] = 16'h0000;   // reset vector high half
 
     // Pre-init the scratch register A0 = 7 (for the Z-setting CMPI),
     // plus the sentinels we plan to check.
@@ -261,7 +268,7 @@ module tb_dsj;
     //   Scen 6: B1 counter init = 9, DSJEQ B1 with Z=0 → no-work
     p = place_movi_il(p, REG_FILE_B, 4'd1, 32'd9);
     u_mem.mem[p] = cmpi_iw_enc(REG_FILE_A, 4'd0);             p = p + 1;
-    u_mem.mem[p] = 16'sd99;                                    p = p + 1;
+    u_mem.mem[p] = 16'hFF9C;  /* P0008: ~99 -> Z=0 */          p = p + 1;
     u_mem.mem[p] = dsjeq_enc(REG_FILE_B, 4'd1);                p = p + 1;
     u_mem.mem[p] = 16'sd3;                                     p = p + 1;
     p = place_movi_il(p, REG_FILE_A, 4'd9, FALL_VAL);          // fall-through sentinel A9
@@ -269,7 +276,7 @@ module tb_dsj;
     //   Scen 7: B2 counter init = 9, DSJNE B2 with Z=0 → take
     p = place_movi_il(p, REG_FILE_B, 4'd2, 32'd9);
     u_mem.mem[p] = cmpi_iw_enc(REG_FILE_A, 4'd0);             p = p + 1;
-    u_mem.mem[p] = 16'sd99;                                    p = p + 1;
+    u_mem.mem[p] = 16'hFF9C;  /* P0008: ~99 -> Z=0 */          p = p + 1;
     u_mem.mem[p] = dsjne_enc(REG_FILE_B, 4'd2);                p = p + 1;
     u_mem.mem[p] = 16'sd3;                                     p = p + 1;
     p = place_movi_il(p, REG_FILE_A, 4'd10, FALL_VAL);
@@ -277,7 +284,7 @@ module tb_dsj;
     //   Scen 8: B12 counter init = 9, DSJNE B12 with Z=1 → no-work
     p = place_movi_il(p, REG_FILE_B, 4'd12, 32'd9);
     u_mem.mem[p] = cmpi_iw_enc(REG_FILE_A, 4'd0);             p = p + 1;
-    u_mem.mem[p] = 16'sd7;                                     p = p + 1;
+    u_mem.mem[p] = 16'hFFF8;  /* P0008: ~7 -> Z=1 */           p = p + 1;
     u_mem.mem[p] = dsjne_enc(REG_FILE_B, 4'd12);               p = p + 1;
     u_mem.mem[p] = 16'sd3;                                     p = p + 1;
     p = place_movi_il(p, REG_FILE_A, 4'd11, FALL_VAL);

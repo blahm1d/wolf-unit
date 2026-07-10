@@ -90,6 +90,12 @@ module tb_cmpxy;
     int unsigned p, i;
     failures = 0;
     for (i = 0; i < 128; i++) u_mem.mem[i] = 16'h0300;
+    // Reset vector (P0001): the core boots by reading PC from bit-address
+    // 0xFFFFFFE0, which sim_memory_model aliases to words DEPTH-2/DEPTH-1.
+    // The prefill above just clobbered those slots (PC would boot into the
+    // middle of the program). Point the vector back at word 0.
+    u_mem.mem[126] = 16'h0000;   // reset vector low  half - PC = 0x00000000
+    u_mem.mem[127] = 16'h0000;   // reset vector high half
 
     p = 0;
     p = place_movi_il(p, 4'd1, 32'h0009_0009);   // Rs = A1 (shared)

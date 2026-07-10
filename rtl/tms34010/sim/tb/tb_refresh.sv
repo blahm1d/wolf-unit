@@ -63,6 +63,10 @@ module tb_refresh;
       $display("TEST_RESULT: FAIL: RR=00 interval=%0d clocks, expected 32", gap);
       failures++;
     end
+    // REFCNT increments on the clock edge that ENDS the req strobe; the last
+    // negedge sample above lands inside strobe 3, half a cycle before the
+    // third increment. Let that edge pass before checking the row.
+    @(posedge clk); #1;
     if (refresh_row != 8'd3) begin
       $display("TEST_RESULT: FAIL: RR=00 row=%0d, expected 3", refresh_row);
       failures++;

@@ -155,13 +155,16 @@ module tb_immi_iw;
     p = place_imm_iw (p, ADDI_IW_TOP11, REG_FILE_A, 4'd1, 16'd50);
 
     p = place_movi_il(p, REG_FILE_A, 4'd2, 32'd100);
-    p = place_imm_iw (p, SUBI_IW_TOP11, REG_FILE_A, 4'd2, 16'd100);
+    // P0008: SUBI/CMPI store the ONE'S COMPLEMENT of the immediate
+    // ("SUBI 4h" encodes 0be0 fffb). ~100 = ~16'h0064 = 16'hFF9B.
+    p = place_imm_iw (p, SUBI_IW_TOP11, REG_FILE_A, 4'd2, 16'hFF9B);
 
     p = place_movi_il(p, REG_FILE_A, 4'd3, 32'd50);
     p = place_imm_iw (p, ADDI_IW_TOP11, REG_FILE_A, 4'd3, 16'hFFF6);  // -10
 
     p = place_movi_il(p, REG_FILE_A, 4'd4, 32'd5);
-    p = place_imm_iw (p, CMPI_IW_TOP11, REG_FILE_A, 4'd4, 16'd5);
+    // P0008: CMPI also stores ~imm. ~5 = ~16'h0005 = 16'hFFFA.
+    p = place_imm_iw (p, CMPI_IW_TOP11, REG_FILE_A, 4'd4, 16'hFFFA);
 
     p = place_movi_il(p, REG_FILE_B, 4'd1, 32'd100);
     p = place_imm_iw (p, ADDI_IW_TOP11, REG_FILE_B, 4'd1, 16'd200);

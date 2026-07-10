@@ -89,6 +89,16 @@ module tb_shift_k;
   localparam logic [5:0] SRL_K_TOP6 = 6'b001011;
   localparam logic [5:0] RL_K_TOP6  = 6'b001100;
 
+  // P0005: the SRA/SRL K-forms store the 2's complement (32 - amount) of the
+  // shift count in the K field (real ROM: "SRL 1Ch" = opcode 0x2C85, raw
+  // field 4 = 32-28). SLA/SLL/RL store the amount directly. 5-bit temp keeps
+  // the complement self-determined on every simulator.
+  function automatic logic [4:0] rshift_field(input logic [4:0] amount);
+    logic [4:0] a;
+    a = ~amount;
+    rshift_field = a + 5'd1;
+  endfunction
+
   function automatic int unsigned place_movi_il(input int unsigned p,
                                                 input reg_file_t   rf,
                                                 input reg_idx_t    i,
@@ -151,10 +161,10 @@ module tb_shift_k;
     p = place_shift_k(p, SLL_K_TOP6, 5'd4, REG_FILE_A, 4'd1);
 
     p = place_movi_il(p, REG_FILE_A, 4'd2, 32'h8000_0000);
-    p = place_shift_k(p, SRA_K_TOP6, 5'd4, REG_FILE_A, 4'd2);
+    p = place_shift_k(p, SRA_K_TOP6, rshift_field(5'd4), REG_FILE_A, 4'd2);  // P0005
 
     p = place_movi_il(p, REG_FILE_A, 4'd3, 32'h8000_0000);
-    p = place_shift_k(p, SRL_K_TOP6, 5'd4, REG_FILE_A, 4'd3);
+    p = place_shift_k(p, SRL_K_TOP6, rshift_field(5'd4), REG_FILE_A, 4'd3);  // P0005
 
     p = place_movi_il(p, REG_FILE_A, 4'd4, 32'h0000_F0F0);
     p = place_shift_k(p, SLA_K_TOP6, 5'd8, REG_FILE_A, 4'd4);
@@ -163,7 +173,7 @@ module tb_shift_k;
     p = place_shift_k(p, RL_K_TOP6, 5'd16, REG_FILE_A, 4'd5);
 
     p = place_movi_il(p, REG_FILE_B, 4'd1, 32'hCAFE_BABE);
-    p = place_shift_k(p, SRL_K_TOP6, 5'd4, REG_FILE_B, 4'd1);
+    p = place_shift_k(p, SRL_K_TOP6, rshift_field(5'd4), REG_FILE_B, 4'd1);  // P0005
 
     repeat (3) @(posedge clk);
     rst = 1'b0;
