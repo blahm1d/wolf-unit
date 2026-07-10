@@ -174,7 +174,7 @@ module wolf_top
   core_state_t state_w; instr_word_t instr_w;
 
   tms34010_core u_core (
-    .clk(clk), .ce_cpu(cpu_ce), .rst(core_rst_sys),
+    .clk(clk), .ce_cpu(cpu_ce), .ce_pix(ce_pix), .rst(core_rst_sys),
     .mem_req(cpu_req), .mem_we(cpu_we), .mem_addr(cpu_addr), .mem_size(cpu_size),
     .mem_wdata(cpu_wdata), .mem_rdata(cpu_rdata), .mem_ack(cpu_ack),
     .state_o(state_w), .pc_o(pc_dbg), .instr_word_o(instr_w),

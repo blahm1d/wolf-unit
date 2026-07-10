@@ -677,3 +677,25 @@ bit that actually differs (the warm-CMOS PIC poll).
 birdybro with a corrected `BTST K` unit vector (birdybro's per-instruction TB
 almost certainly passes the un-complemented field, the same blind spot that hid
 P0003's ANDI and P0008's SUBI/CMPI).
+
+## P0023 — video-timing counters clocked at the CORE clock, not the dot clock (DERAIL CANDIDATE + VCOUNT hang): fork-inherited from Smash TV
+
+**Status:** ✅ APPLIED (proven CORRECT) 2026-07-10 (UMK3 Wolf boot bring-up). Core-side ports + TBs checkpointed in `24ea830` (harness revival commit); the `wolf_top` `ce_pix` wiring that DRIVES them = this completion commit (24ea830 alone leaves `ce_pix` unconnected → video full-rate → bug back). **NOT YET proven to CURE the cab derail — see caveat.**
+
+**Applied edit (two related sub-fixes, one coherent patch):**
+1. `rtl/video/tms34010_video.sv` — new `input ce` (dot-clock enable); all counters (HCOUNT/VCOUNT advance, DPYINT strobe) gated on `ce`. DPYINT now fires ONCE PER FRAME at the DPYINT scan line.
+2. `rtl/io/tms34010_io_regs.sv` — new `input ce_pix` → `u_video.ce`; LIVE hcount/vcount routed to CPU reads (rdata mux for IO_IDX_HCOUNT/VCOUNT), replacing the dead stored io_reg.
+3. `rtl/core/tms34010_core.sv` — new `input ce_pix` + `.ce_pix` on the io_regs instance.
+4. `rtl/wolf/wolf_top.sv` (THIS completion commit) — `.ce_pix(ce_pix)` into `u_core`.
+
+**Problem.** birdybro's `tms34010_video` was instantiated on the 96 MHz CORE clock with no enable, though it is DESIGNED for VCLK (the ~8 MHz dot clock). Two consequences, both fork-inherited from Smash TV (correct there, WRONG for UMK3/NBA):
+- DPYINT fired at 96e6/(506*289)=656 Hz instead of 8e6/(506*289)=54.7 Hz — EXACTLY 12x too fast (96/8).
+- CPU reads of VCOUNT/HCOUNT returned the dead stored io_reg (=0), not the live counter. NBA/UMK3 `display_blank` (BB.ASM) spins on VCOUNT with IRQs disabled → dead VCOUNT = guaranteed hang.
+
+**Gospel.** PIXEL_CLOCK = 8_MHz_XTAL; `screen.set_raw(8MHz, htotal=506, vtotal=289)` → 54.7 Hz (mame-gospel/midway/midwunit.cpp:625,647). HCOUNT=IO idx 0x1C, VCOUNT=0x1D (tms34010_pkg.sv). ce_pix = clk_sys/12 = 96/12 = 8.000 MHz (Arcade-SmashTV.sv:189-191) = MAME PIXEL_CLOCK exactly.
+
+**Verification.** `tb_video_ce_rate` (NEW): counters HOLD off-ce, exactly 1 DPYINT/frame, clk-spacing = K*(HTOTAL+1)*(VTOTAL+1); mutation (ungated) → FAIL. `tb_vcount_read` (NEW): `display_blank` VCOUNT-spin TERMINATES + VCOUNT sweeps; mutation (stored io_reg) → FAIL (hangs). Regression: dma 160/160, video 51/51, boot-smoke 8000/8000 all green.
+
+**CAVEAT (honest, per the adversarial verifier).** Proven-correct for two REAL bugs, but NOT proven to CURE the cab derail. The verifier measured IE=0 (global int disable) + VTOTAL=0 across the ENTIRE simulatable boot window → the DI never fires in sim (pre OR post fix); the "DI derails during init" story needs the game's later `eint`, past the golden's reach; an earlier sim hunt reached attract WITHOUT derailing. The cab is the only oracle. Shipped because the fixes are correct regardless of the derail outcome.
+
+**Cross-fork (Smash TV).** Same fork-inherited bug (yunit_top instantiates tms34010_core with ce_pix unconnected). Port: apply the same video/io_regs/core edits + thread ce_pix through yunit_top. STV frame-sync only needs a periodic DI so it should keep working; VCOUNT/HCOUNT become live. Verify per the relay protocol before landing on STV.
