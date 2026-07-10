@@ -19,7 +19,7 @@ module yunit_scanline #(
   input  logic [FB_ADDR_W-1:0] vram_raddr,     // (row<<9)|col  (from yunit_video)
   output logic [15:0]  vram_rdata,             // registered, 1 ce_pix latency (matches BRAM model)
   output logic         scan_req,
-  output logic [17:0]  scan_addr,
+  output logic [18:0]  scan_addr,
   input  logic [15:0]  scan_data,
   input  logic         scan_ack
 );

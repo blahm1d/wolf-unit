@@ -46,9 +46,9 @@ module vram_sdram #(
   logic [31:0] wd_l; logic [15:0] pal_l;
 
   // entry geometry (from the latched request). e0/e1 = word wi; e2/e3 = word wi+1.
-  wire [17:0] e0 = (wi << 1);            wire [17:0] e1 = (wi << 1) + 18'd1;
-  wire [17:0] e2 = ((wi+28'd1) << 1);    wire [17:0] e3 = ((wi+28'd1) << 1) + 18'd1;
-  wire [17:0] ea = (wi << 1) + {17'd0, bo[3]};
+  wire [18:0] e0 = (wi << 1);            wire [18:0] e1 = (wi << 1) + 19'd1;
+  wire [18:0] e2 = ((wi+28'd1) << 1);    wire [18:0] e3 = ((wi+28'd1) << 1) + 19'd1;
+  wire [18:0] ea = (wi << 1) + {18'd0, bo[3]};
   wire v01   = (((wi<<1)+28'd1) < VRAMW);
   wire v23   = ((((wi+28'd1)<<1)+28'd1) < VRAMW);
   wire vea_v = ((wi<<1)+{27'd0,bo[3]}) < VRAMW;
@@ -73,7 +73,7 @@ module vram_sdram #(
 
   // read/write address + validity by index (0..3). case (not chained ternary — the
   // spaceless `i==2'd0?e0` form trips Questa's lexer, though iverilog tolerated it).
-  function automatic logic [17:0] raddr(input [1:0] i);
+  function automatic logic [18:0] raddr(input [1:0] i);
     if (is8) raddr = ea;
     else case (i) 2'd0: raddr=e0; 2'd1: raddr=e1; 2'd2: raddr=e2; default: raddr=e3; endcase
   endfunction
@@ -81,7 +81,7 @@ module vram_sdram #(
     if (is8) rvalid = vea_v;
     else rvalid = (i < 2'd2) ? v01 : v23;
   endfunction
-  function automatic logic [17:0] waddr(input [1:0] i);
+  function automatic logic [18:0] waddr(input [1:0] i);
     if (is8) waddr = ea;
     else case (i) 2'd0: waddr=e0; 2'd1: waddr=e1; 2'd2: waddr=e2; default: waddr=e3; endcase
   endfunction

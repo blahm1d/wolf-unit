@@ -26,7 +26,7 @@ module vram_sdram_top #(
   output logic         done,
   // blitter framebuffer write (fire req; wait for fb_ack before the next)
   input  logic         fb_we,
-  input  logic [17:0]  fb_addr,
+  input  logic [18:0]  fb_addr,
   input  logic [15:0]  fb_wdata,
   output logic         fb_ack,
   // autoerase sweep trigger (frame-paced); caller gates on the CONTROL /autoerase enable
@@ -37,7 +37,7 @@ module vram_sdram_top #(
   // video scanout READ channel (highest priority = real-time). The video module owns the
   // line-buffer + row-burst sequencing (W3) and drives this raw read channel.
   input  logic         scan_req,       // read request (held until scan_ack)
-  input  logic [17:0]  scan_addr,      // VRAM entry to read
+  input  logic [18:0]  scan_addr,      // VRAM entry to read
   output logic [15:0]  scan_data,      // read data (valid at scan_ack)
   output logic         scan_ack,
   // shared single-word SDRAM channel
@@ -63,7 +63,7 @@ module vram_sdram_top #(
   // ---- blitter fb writer: buffer ONE fb_we (on its RISING edge — the blitter now HOLDS
   // fb_we while waiting for fb_ack, so edge-detect avoids re-latching the same write),
   // write it, ack ----
-  logic [17:0] f_a; logic [15:0] f_d; logic f_pending, fb_we_d;
+  logic [18:0] f_a; logic [15:0] f_d; logic f_pending, fb_we_d;
   always_ff @(posedge clk) begin
     if (rst) begin f_pending <= 1'b0; fb_ack <= 1'b0; fb_we_d <= 1'b0; end
     else begin
@@ -144,7 +144,7 @@ module vram_sdram_top #(
     c_ack_i = 1'b0; f_ack_i = 1'b0; ae_ack_i = 1'b0; scan_ack = 1'b0;
     case (gnt)
       3'd1: begin                        // scanout read (highest priority)
-        sd_addr = VRAM_BASE + {{(SD_AW-18){1'b0}}, scan_addr}; sd_be = 2'b00; sd_rd = scan_req;
+        sd_addr = VRAM_BASE + {{(SD_AW-19){1'b0}}, scan_addr}; sd_be = 2'b00; sd_rd = scan_req;
         scan_ack = sd_ack;
       end
       3'd2: begin                        // CPU field
@@ -152,7 +152,7 @@ module vram_sdram_top #(
         c_ack_i = sd_ack;
       end
       3'd3: begin                        // fb write (full-word)
-        sd_addr = VRAM_BASE + {{(SD_AW-18){1'b0}}, f_a}; sd_din = f_d; sd_be = 2'b11; sd_wr = f_pending;
+        sd_addr = VRAM_BASE + {{(SD_AW-19){1'b0}}, f_a}; sd_din = f_d; sd_be = 2'b11; sd_wr = f_pending;
         f_ack_i = sd_ack;
       end
       3'd4: begin                        // autoerase: read src / write dst (full-word)

@@ -37,7 +37,7 @@ module wolf_video_top
   input  logic [15:0] pal_rdata,
   // SDRAM scanout read channel (to the arbiter / vram backend)
   output logic        scan_req,
-  output logic [17:0] scan_addr,
+  output logic [18:0] scan_addr,
   input  logic [15:0] scan_data,
   input  logic        scan_ack,
   // video output

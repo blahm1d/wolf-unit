@@ -39,7 +39,7 @@ module stv_vram_ddr_top #(
     output logic         done,
     // blitter framebuffer write
     input  logic         fb_we,
-    input  logic [17:0]  fb_addr,
+    input  logic [18:0]  fb_addr,
     input  logic [15:0]  fb_wdata,
     output logic         fb_ack,
     // autoerase sweep
@@ -49,7 +49,7 @@ module stv_vram_ddr_top #(
     output logic         erase_busy,
     // video scanout read
     input  logic         scan_req,
-    input  logic [17:0]  scan_addr,
+    input  logic [18:0]  scan_addr,
     output logic [15:0]  scan_data,
     output logic         scan_ack,
     // DDR3 Avalon master
@@ -76,7 +76,7 @@ module stv_vram_ddr_top #(
         .videobank(videobank), .dma_palette(dma_palette), .rdata(rdata), .done(done),
         .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(fb_ack),
         .erase_start(erase_start), .erase_row0(erase_row0), .erase_lines(erase_lines), .erase_busy(erase_busy),
-        .scan_req(1'b0), .scan_addr(18'd0), .scan_data(), .scan_ack(),
+        .scan_req(1'b0), .scan_addr(19'd0), .scan_data(), .scan_ack(),
         .sd_addr(sd_addr), .sd_din(sd_din), .sd_be(sd_be), .sd_rd(sd_rd), .sd_wr(sd_wr),
         .sd_dout(sd_dout), .sd_ack(sd_ack) );
 
@@ -107,7 +107,7 @@ module stv_vram_ddr_top #(
                             :                  {rmw_din, rmw_beat[47:0]};
     logic [63:0] fwd_beat;             // local copy of the last beat this side wrote
     logic [25:0] fwd_addr;  logic fwd_valid;
-    wire         fwd_hit = fwd_valid && (fwd_addr == {10'd0, sd_addr[17:2]});
+    wire         fwd_hit = fwd_valid && (fwd_addr == {9'd0, sd_addr[18:2]});
     localparam [2:0] A_IDLE=3'd0, A_WAIT=3'd1, A_ACK=3'd2, A_RMW_RD=3'd3, A_RMW_MRG=3'd4;
     logic [2:0] ats;
     always_ff @(posedge clk) begin
@@ -120,7 +120,7 @@ module stv_vram_ddr_top #(
             case (ats)
                 A_IDLE: begin
                     if (sd_rd) begin
-                        a_lane<=sd_addr[1:0]; a_addr<={10'd0,sd_addr[17:2]};
+                        a_lane<=sd_addr[1:0]; a_addr<={9'd0,sd_addr[18:2]};
                         if (fwd_hit) begin              // READ-FORWARD: last-written beat, no DDR read
                             case (sd_addr[1:0])
                                 2'd0: sd_dout<=fwd_beat[15:0]; 2'd1: sd_dout<=fwd_beat[31:16];
@@ -131,7 +131,7 @@ module stv_vram_ddr_top #(
                             a_wr<=1'b0; a_start<=1'b1; ats<=A_WAIT;
                         end
                     end else if (sd_wr) begin
-                        a_lane<=sd_addr[1:0]; a_addr<={10'd0,sd_addr[17:2]}; rmw_din<=sd_din;
+                        a_lane<=sd_addr[1:0]; a_addr<={9'd0,sd_addr[18:2]}; rmw_din<=sd_din;
                         if (fwd_hit) begin              // WRITE-FORWARD: merge into the local copy
                             rmw_beat<=fwd_beat; ats<=A_RMW_MRG;
                         end else begin
@@ -162,8 +162,8 @@ module stv_vram_ddr_top #(
 
     // ================= B: scanout row-burst cache ============================================
     (* ramstyle="no_rw_check" *) logic [63:0] rc [0:127];   // one row = 128 beats x 4 entries
-    logic [8:0]  rc_row;  logic rc_valid;
-    wire  [8:0]  req_row = scan_addr[17:9];   // continuous (NOT `logic = ...`, which is init-only)
+    logic [9:0]  rc_row;  logic rc_valid;
+    wire  [9:0]  req_row = scan_addr[18:9];   // continuous (NOT `logic = ...`, which is init-only)
     wire  [8:0]  req_col = scan_addr[8:0];
     logic [63:0] rc_q;  wire [6:0] rc_raddr = req_col[8:2];  logic [1:0] rc_rlane;
     always_ff @(posedge clk) rc_q <= rc[rc_raddr];          // reads the CURRENT scan col's beat (1 clk)
@@ -183,7 +183,7 @@ module stv_vram_ddr_top #(
     logic [2:0] bts;
     always_ff @(posedge clk) begin
         if (rst) begin
-            bts<=B_IDLE; b_start<=1'b0; b_addr<=26'd0; b_burstlen<=8'd0; rc_valid<=1'b0; rc_row<=9'd0;
+            bts<=B_IDLE; b_start<=1'b0; b_addr<=26'd0; b_burstlen<=8'd0; rc_valid<=1'b0; rc_row<=10'd0;
             fillbeat<=8'd0; rc_rlane<=2'd0; scan_ack<=1'b0; scan_data<=16'd0;
         end else begin
             scan_ack <= 1'b0;
@@ -196,7 +196,7 @@ module stv_vram_ddr_top #(
                     end
                 end
                 B_REQ: begin                                        // set up the next sub-burst from fillbeat
-                    b_addr     <= {10'd0, req_row, 7'd0} + {18'd0, fillbeat};   // beat_base + beats already filled
+                    b_addr     <= {9'd0, req_row, 7'd0} + {18'd0, fillbeat};   // beat_base + beats already filled
                     b_burstlen <= ((8'd128 - fillbeat) > BMAX) ? BMAX : (8'd128 - fillbeat);
                     b_start    <= 1'b1; bts <= B_FILL;
                 end

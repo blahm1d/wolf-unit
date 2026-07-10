@@ -221,7 +221,7 @@ module wolf_top
   assign cgfx_data = cgfx_is_rom ? arb_cgfx_data : gfx_cgfx_data;
   assign cgfx_ack  = cgfx_is_rom ? arb_cgfx_ack  : gfx_cgfx_ack;
 `endif
-  logic        scan_req; logic [17:0] scan_addr; logic [15:0] scan_data; logic scan_ack;
+  logic        scan_req; logic [18:0] scan_addr; logic [15:0] scan_data; logic scan_ack;
   // WOLF 1st flash: VRAM on SDRAM (DDR3 deferred). Declare the vsd channel + tie the DDR3
   // master off (wolf_memsys owns VRAM over the SDRAM arb; the DDR3 port is wired to the HPS
   // by the emu but carries nothing this phase).

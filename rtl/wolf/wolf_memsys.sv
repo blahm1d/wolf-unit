@@ -149,7 +149,7 @@ module wolf_memsys
 `ifdef USE_SDRAM_VRAM
   // VRAM SDRAM channel + video scanout read port — exposed to the top controller/video.
   , input  logic        scan_req
-  , input  logic [17:0] scan_addr
+  , input  logic [18:0] scan_addr
   , output logic [15:0] scan_data
   , output logic        scan_ack
 `ifdef USE_DDR3_VRAM

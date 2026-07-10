@@ -201,7 +201,7 @@ module wolf_mem
   // CPU field RMW + blitter fb writes + autoerase + scanout onto ONE 16-bit SDRAM channel.
   , output logic        fb_ack      // blitter write accepted (self-paces the blitter)
   , input  logic        scan_req    // video scanout read request (held until scan_ack)
-  , input  logic [17:0] scan_addr   // VRAM entry to read
+  , input  logic [18:0] scan_addr   // VRAM entry to read
   , output logic [15:0] scan_data   // scanout read data (valid at scan_ack)
   , output logic        scan_ack
 `ifdef USE_DDR3_VRAM
@@ -743,12 +743,12 @@ module wolf_mem
   // scanout; verified by the byte-identical frame gate). Reads never straddle
   // (measured) -> 1 word = 2 entries. Video scanout (W3) will add a read port.
   // (is_hwvram is defined once above, shared by both HW backends.)
-  logic [17:0] va_addr, vb_addr;  logic va_we, vb_we;  logic [15:0] va_wd, vb_wd, va_q, vb_q;
+  logic [18:0] va_addr, vb_addr;  logic va_we, vb_we;  logic [15:0] va_wd, vb_wd, va_q, vb_q;
 
   // CPU VRAM entry geometry (WB_VRAM=0). e0/e1 = word widx; e2/e3 = word widx+1.
   wire [17:0] ve0 = (widx << 1);              wire [17:0] ve1 = (widx << 1) + 18'd1;
   wire [17:0] ve2 = ((widx+28'd1) << 1);      wire [17:0] ve3 = ((widx+28'd1) << 1) + 18'd1;
-  wire [17:0] vea = (widx << 1) + {17'd0, boff[3]};   // sz<=8 single-pixel entry
+  wire [18:0] vea = (widx << 1) + {18'd0, boff[3]};   // sz<=8 single-pixel entry
   wire v01 = (((widx<<1)+28'd1) < VRAMW);
   wire v23 = ((((widx+28'd1)<<1)+28'd1) < VRAMW);
   wire vea_v = ((widx<<1)+{27'd0,boff[3]}) < VRAMW;
