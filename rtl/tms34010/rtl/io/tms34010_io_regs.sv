@@ -67,6 +67,7 @@ module tms34010_io_regs
   output logic [15:0]           pmask_o,  // PMASK: plane mask (1 bit = plane masked)
   output logic [15:0]           intenb_o, // INTENB: maskable-interrupt enables
   output logic [15:0]           intpend_o,// INTPEND: maskable-interrupt pending bits
+  output logic [15:0]           dpystrt_o,// P0024: DPYSTRT (display start) — double-buffer page tap
   output logic [15:0]           hstctlh_o,// HSTCTLH: host control (NMI/NMIM in bits 8/9)
   input  wire logic                  nmi_clear,// 1-cycle: clear HSTCTLH.NMI (device took NMI)
   input  wire logic                  wvp_set,  // 1-cycle: set INTPEND.WV (window violation)
@@ -154,6 +155,7 @@ module tms34010_io_regs
   assign convdp_o  = io_reg[IO_IDX_CONVDP];
   assign convsp_o  = io_reg[IO_IDX_CONVSP];
   assign control_o = io_reg[IO_IDX_CONTROL];
+  assign dpystrt_o = io_reg[IO_IDX_DPYSTRT];  // P0024
   assign pmask_o   = io_reg[IO_IDX_PMASK];
   assign intenb_o  = io_reg[IO_IDX_INTENB];
   // P0016: X1P mirrors the LINT1 pin level into the pending view.
