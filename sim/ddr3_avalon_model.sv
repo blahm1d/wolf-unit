@@ -66,10 +66,12 @@ module ddr3_avalon_model #(
     localparam integer WORDS = (1<<SW);
     reg [63:0] mem [0:WORDS-1];
 
-    localparam M_IDLE=0, M_WBP=1, M_WACC=2, M_RBP=3, M_RACC=4, M_RLAT=5, M_RSTREAM=6;
-    reg [2:0]     ms;
+    localparam M_IDLE=0, M_WBP=1, M_WACC=2, M_RBP=3, M_RACC=4, M_RLAT=5, M_RSTREAM=6, M_WSTREAM=7;
+    reg [3:0]     ms;
     reg [7:0]     bp, lat, rem, gapcnt;
     reg [SW-1:0]  aidx;
+    reg [7:0]     wbeat, wlim;   // write-burst: current beat, commit limit = min(cB,maxburst)
+    reg [SW-1:0]  wa;            // write-burst base word index
     reg [28:0]    cA;  reg [7:0] cB;  reg [7:0] cBE;  reg [63:0] cD;   // captured command
     reg           pw_v;  reg [SW-1:0] pw_i;  reg [63:0] pw_d;  reg [7:0] pw_be;  reg [7:0] pw_c;  // posted write in flight
     integer i, k, j;
@@ -115,7 +117,7 @@ module ddr3_avalon_model #(
         dout       <= 64'bx;    // read data invalid unless presented WITH dout_ready
         dout_ready <= 1'b0;
         if (rst) begin
-            ms <= M_IDLE; busy <= 1'b1; bp <= 0; lat <= 0; rem <= 0; pw_v <= 1'b0;
+            ms <= M_IDLE; busy <= 1'b1; bp <= 0; lat <= 0; rem <= 0; pw_v <= 1'b0; wbeat <= 0; wlim <= 0;
         end else begin
         // posted-write backstop: an accepted write commits to mem after cfg_write_lat cycles (or is
         // flushed early by the next write in M_WACC). Until then reads see the PRE-write mem.
@@ -149,7 +151,29 @@ module ddr3_avalon_model #(
                     if (pw_v) for (i=0;i<8;i=i+1) if (cfg_ignore_be || pw_be[i]) mem[pw_i][8*i +: 8] <= pw_d[8*i +: 8];
                     pw_v<=1'b1; pw_i<=cA-BASE; pw_d<=cD; pw_be<=cBE; pw_c<=cfg_write_lat;
                 end
-                busy <= 1'b1; ms <= M_IDLE;
+                if (cB <= 8'd1) begin
+                    busy <= 1'b1; ms <= M_IDLE;                 // single beat (unchanged)
+                end else begin                                  // WRITE BURST: stream beats 1..cB-1
+                    wa    <= cA - BASE;
+                    wbeat <= 8'd1;                               // beat 0 committed above
+                    // faithful UNDER-DELIVERY: commit only min(cB,maxburst) beats; drop the rest
+                    wlim  <= (cfg_maxburst != 8'd0 && cB > cfg_maxburst) ? cfg_maxburst : cB;
+                    busy  <= 1'b0;                               // keep accepting (gapless stream)
+                    ms    <= M_WSTREAM;
+                end
+            end
+            M_WSTREAM: begin                                     // one master beat / cycle; 'din' = current beat
+                busy <= 1'b0;
+                if (wbeat < wlim) begin                          // within the deliverable window -> commit
+                    if (cfg_write_lat == 8'd0) begin
+                        for (i=0;i<8;i=i+1) if (cfg_ignore_be || be[i]) mem[wa+wbeat][8*i +: 8] <= din[8*i +: 8];
+                    end else begin                              // 1-deep posted-write chain (burst tail stays posted)
+                        if (pw_v) for (i=0;i<8;i=i+1) if (cfg_ignore_be || pw_be[i]) mem[pw_i][8*i +: 8] <= pw_d[8*i +: 8];
+                        pw_v<=1'b1; pw_i<=wa+wbeat; pw_d<=din; pw_be<=be; pw_c<=cfg_write_lat;
+                    end
+                end                                             // else: beat DROPPED (beyond maxburst) = data loss (the gate signal)
+                if (wbeat == cB - 8'd1) begin busy <= 1'b1; ms <= M_IDLE; end
+                else wbeat <= wbeat + 8'd1;
             end
             M_RBP: begin
                 busy <= 1'b1; chk_stable_rd;
