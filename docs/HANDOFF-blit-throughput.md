@@ -1,0 +1,56 @@
+# HANDOFF — UMK3 blit throughput ("sprites not drawn deep enough")
+
+## Symptom (cab, 2026-07-10)
+Game **speed is correct** (frame-locked to DPYINT at ~54.7 Hz — confirmed: sprite fades / insert-coin
+blink are right; Wolf-unit 8 MHz video counter matches `midwunit.cpp` `pixels_per_clock=1`, cross-
+checked against NBA Hangtime `SRC/DISP.EQU:36 TSEC=53`). But **sprites don't draw to full depth** on
+heavy frames. Mechanism: the game flips the DPYSTRT double-buffer every frame regardless; a too-slow
+blitter shows a **half-finished back page** rather than slowing the game. The blit queue doesn't drain
+before the flip.
+
+## The budget
+Frame budget = 96 MHz / 54.7 Hz ≈ **1.755M cycles**. Median attract frame ≈ 179k px. At the pre-fix
+12.69 clk/px that's ~2.27M cycles — **~30% over budget**. Target: **< ~9.8 clk/px** median, lower for
+peak-fight frames. Real Wolf hardware blits ~41 ns/px ≈ **4 clk/px** at 96 MHz — the ceiling.
+
+## What the blit window actually is (measured, `sim/tb_replay_instr.sv`, f200 replay)
+`wolf_dma` per-pixel loop `S_PIX -> (S_PXB0/S_PXB1 read) -> S_WR (write)`. At 12.69 clk/px:
+- **46% memory stall** (waiting on `fb_ack`/`src_ack`) — split 23% write + 23% read
+- **54% FSM execution** (compute / accept / row-advance) — the floor even with instant memory
+
+**KEY FINDING — it is per-pixel serialized *latency*, not bandwidth.** Idealizing the DDR3 model
+(min backpressure, no gaps, unlimited burst, instant commit) moved 12.69 -> 11.70 (only 8%). The stall
+is the *handshake pipeline* (combiner -> L2 -> agent -> arb -> DDR3 -> back), not the chip. Per-cause
+decomposition (by `wolf_ddr3_arb` grant during the stall):
+- WRITE stall: **0% cross-lane contention**, ~50% own-round-trip, ~50% combiner/L2 pipe.
+- READ stall: ~35% vram-contention, ~28% own-gfx-inflight (misses), ~35% gfx-cache/pipe (3-cyc serve).
+
+The C-lane burst re-arch and "faster memory" both failed because they targeted bandwidth. Confirmed twice.
+
+## DONE: C-lane write-FIFO (`fe8c8ac`) — 12.69 -> 10.86 clk/px
+8-deep FIFO of completed beats between the fb combiner and the flush FSM. Combiner pushes a completed
+beat and immediately accepts the next pixel (`fb_ack`); the `cst` FSM drains in the background. Blit only
+stalls if the FIFO fills (bandwidth-bound — which we are NOT). **Write stall 23% -> 9%.** Gates green:
+replay entry-exact 0/524288, hirow, ddr3_contention (with-gfx + control), ddr_burst_write. In the
+shipped top `rtl/sdram/stv_vram_ddr_top.sv`.
+
+## NEXT LEVERS (ranked value ÷ risk) — still ~10% over budget on heavy frames
+1. **GFX source-read streaming** (read stall ~28%, the big remaining term). STV already has this
+   (`perf1`: 16-bit word fetch + 8-word stream buffer + background prefetch) — UMK3's `wolf_gfx_ddr_top`
+   has only an 8-byte line cache with a 3-cycle pipelined serve. **HIGH RISK / HW-GATED:** that serve
+   path has killed the core on silicon THREE times (4-beat-burst fill wedge; pipeline-collapse timing
+   death at -1.332ns; one-request-lag serve bug) — every time sim was green. Do NOT ship a sim-only
+   change here. Options, low->high risk: (a) fill-path-only next-line prefetch (serve pipeline & single-
+   beat fill untouched, hides sequential-crossing misses, ~0.85 clk/px); (b) 2-entry line + byte-stream
+   serve (the real win, ~STV perf1, but touches the timing-critical serve — needs cab validation).
+2. **Arb fairness** for the 35% vram-contention slice of the read stall. Tricky: scanout (A/VRAM) has a
+   real-time row-cache deadline, so de-prioritizing VRAM risks a scanout miss. The write-FIFO already
+   defers fb writes; measure whether that alone shifted the contention before touching arb priority.
+3. **FSM pipelining** (the 54% execution floor) — toward the ~4 clk/px HW rate. Later phase; not needed
+   to get under budget.
+
+## Method / tools
+- `sim/tb_replay_instr.sv` — per-cause stall decomposition (write/read stall × arb grant). Reusable;
+  point it at any top variant. Build vs the replay module `tb_wolf_replay_contend`.
+- Idealized-DDR3 A/B: `sed` the model `cfg_*` in a build copy (see the throughput-oracle commits).
+- Every RTL change MUST pass the f200 replay entry-exact (0/524288) before it ships.
