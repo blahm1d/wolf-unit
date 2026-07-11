@@ -63,8 +63,10 @@ module stv_vram_ddr_agent #(
     reg [63:0] ddram_din_r;   // single-beat / idle write data (registered)
     // during a burst the slave takes the FWFT head every !busy cycle; else the reg path
     assign ddram_din = (state == ST_WRB) ? tst_wdata : ddram_din_r;
-    // pop the FWFT source the SAME cycle a beat is accepted (comb, so din tracks in time)
-    assign tst_wnext = (state == ST_WRB) && !ddram_busy && (beat != bcnt - 8'd1);
+    // pop the FWFT source the SAME cycle a beat is accepted (comb, so din tracks in time).
+    // Gate on ddram_we too (a beat transfers only on we && !waitrequest) so the phantom first
+    // ST_WRB cycle (we not yet asserted) never pops the source — matches the accept gate below.
+    assign tst_wnext = (state == ST_WRB) && ddram_we && !ddram_busy && (beat != bcnt - 8'd1);
     reg [7:0] beat;     // read beats consumed
     reg [7:0] bcnt;     // latched burst length for the read
 
@@ -115,7 +117,15 @@ module stv_vram_ddr_agent #(
                 end
                 ST_WRB: begin                             // WRITE BURST: hold WE, one beat / !busy cycle
                     ddram_we <= 1'b1;                      // held across the whole burst
-                    if (!ddram_busy) begin                 // slave took ddram_din(=tst_wdata head) THIS cycle
+                    // Gate the accept on ddram_we (registered) being ACTUALLY asserted, like ST_WR
+                    // does — NOT on !ddram_busy alone. In the first ST_WRB cycle ddram_we is still 0
+                    // (raised for next cycle), and a slave/arbiter that reports !busy in that cycle
+                    // (wolf_ddr3_arb drives busy=a_req=0 when this side is ungranted AND we hasn't
+                    // asserted yet) would otherwise be counted as a PHANTOM beat0 -> the agent runs
+                    // one beat ahead of the slave and tears down early, so the slave's final beat
+                    // commits stale din. The bare model holds busy=1 when idle so it hid this; the
+                    // arb seam exposed it (tb_wolf_replay_contend tail-beat shift after the arb fix).
+                    if (ddram_we && !ddram_busy) begin     // slave took ddram_din(=tst_wdata head) THIS cycle
                         if (beat == bcnt - 8'd1) begin     // last beat accepted
                             ddram_we <= 1'b0; tst_busy <= 1'b0; state <= ST_IDLE;
                         end

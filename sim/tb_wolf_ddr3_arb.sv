@@ -27,10 +27,22 @@ module tb_wolf_ddr3_arb;
   wire [28:0] b_addr; wire [7:0] b_bc; wire b_rd, b_we; wire [63:0] b_din; wire [7:0] b_bemask;
   wire b_dbusy; wire [63:0] b_dout; wire b_dready;
 
+  // FWFT burst-write source for A: present a_beats[a_wp], advance on the agent's tst_wnext
+  logic [63:0] a_beats [0:63];
+  logic [7:0]  a_wp = 0;
+  logic        a_bmode = 0;         // 1 while a burst write is streaming through A
+  wire         a_wnext;
+  wire  [63:0] a_wdata_mux = a_bmode ? a_beats[a_wp] : a_wdata;
+  // Standard FWFT: advance on each tst_wnext (beat accepted). The agent only pulses tst_wnext on
+  // a real accepted beat (gated on ddram_we && !ddram_busy), so this tracks model consumption
+  // exactly with no spurious first-cycle pop.
+  always @(posedge clk) if (!sdram_por && a_bmode && a_wnext) a_wp <= a_wp + 8'd1;
+
   stv_vram_ddr_agent #(.VRAM_DDR_BASE(A_BASE)) u_agentA (
     .clk(clk), .sdram_por(sdram_por),
-    .tst_wr_req(a_wr_req), .tst_rd_req(a_rd_req), .tst_addr(a_taddr), .tst_wdata(a_wdata),
+    .tst_wr_req(a_wr_req), .tst_rd_req(a_rd_req), .tst_addr(a_taddr), .tst_wdata(a_wdata_mux),
     .tst_be(a_be), .tst_burstcnt(a_burst), .tst_rdata(a_rdata), .tst_rd_valid(a_rd_valid), .tst_busy(a_busy),
+    .tst_wnext(a_wnext),
     .ddram_addr(a_addr), .ddram_burstcnt(a_bc), .ddram_rd(a_rd), .ddram_we(a_we),
     .ddram_din(a_din), .ddram_be(a_bemask), .ddram_busy(a_dbusy), .ddram_dout(a_dout), .ddram_dout_ready(a_dready));
 
@@ -103,7 +115,37 @@ module tb_wolf_ddr3_arb;
     end
   endtask
 
-  logic [63:0] got;
+  // A-side FWFT burst write (streams n beats through the arb) + burst read-back
+  task automatic a_write_burst(input [25:0] addr, input [7:0] n);
+    integer g;
+    begin
+      for (g=0;g<n;g++) a_beats[g] = {40'hA5A5_0000_00 | {addr[15:0],8'd0}, 8'hB0 + g[7:0], g[7:0]};
+      @(posedge clk); while(a_busy) @(posedge clk);
+      a_wp <= 8'd0; a_bmode <= 1'b1;
+      a_taddr<=addr; a_be<=8'hFF; a_burst<=n; a_wr_req<=1'b1;
+      @(posedge clk); a_wr_req<=1'b0;
+      @(posedge clk); while(a_busy) @(posedge clk);
+      repeat(4) @(posedge clk);       // hold the FWFT source until the slave commits the final beat
+      a_bmode <= 1'b0; a_burst <= 8'd1;
+      @(posedge clk);
+    end
+  endtask
+  logic [63:0] a_brd [0:63];  int a_nrd;
+  task automatic a_read_burst(input [25:0] addr, input [7:0] n);
+    begin
+      @(posedge clk); while(a_busy) @(posedge clk);
+      a_nrd = 0;
+      a_taddr<=addr; a_burst<=n; a_rd_req<=1'b1;
+      @(posedge clk); a_rd_req<=1'b0;
+      while (a_nrd < n) begin @(posedge clk); if (a_rd_valid) begin a_brd[a_nrd]=a_rdata; a_nrd++; end end
+      a_burst <= 8'd1; @(posedge clk);
+    end
+  endtask
+  function automatic [63:0] a_bexp(input [25:0] addr, input [7:0] g);
+    a_bexp = {40'hA5A5_0000_00 | {addr[15:0],8'd0}, 8'hB0 + g, g};
+  endfunction
+
+  logic [63:0] got;  int t;
   initial begin
     repeat(3) @(posedge clk); sdram_por<=0; repeat(50) @(posedge clk);
 
@@ -129,6 +171,25 @@ module tb_wolf_ddr3_arb;
     b_read(26'd20, got); if (got!==64'hBBBB_4444_BBBB_4444) begin errs++; $display("FAIL B20 got=%016x",got); end
     b_read(26'd21, got); if (got!==64'hBBBB_5555_BBBB_5555) begin errs++; $display("FAIL B21 got=%016x",got); end
     b_read(26'd22, got); if (got!==64'hBBBB_6666_BBBB_6666) begin errs++; $display("FAIL B22 got=%016x",got); end
+
+    // ---- BURST WRITE through the arb (the write-burst grant-hold gate) ----------------
+    // The arb must hold the A grant across ALL beats of a burst write. The old arb released
+    // it after beat 0 (gnt<=G_NONE on the first !ddram_busy), so beats 1..n-1 committed 0000
+    // (ungranted ddram_din=0) — exactly the C-lane W-BURST corruption. Interleave a B write
+    // so the freed grant would actually be handed away (realistic contention).
+    fork
+      a_write_burst(26'd40, 8'd6);
+      begin b_write(26'd50, 64'hBBBB_7777_BBBB_7777); b_write(26'd51, 64'hBBBB_8888_BBBB_8888); end
+    join
+    a_read_burst(26'd40, 8'd6);
+    for (t=0;t<6;t++)
+      if (a_brd[t] !== a_bexp(26'd40, t[7:0])) begin
+        errs++; $display("FAIL A-burst beat %0d got=%016x exp=%016x%s", t, a_brd[t], a_bexp(26'd40,t[7:0]),
+                         (a_brd[t]===64'd0) ? "  [ZERO — arb de-granted mid write-burst]" : "");
+      end
+    b_read(26'd50, got); if (got!==64'hBBBB_7777_BBBB_7777) begin errs++; $display("FAIL B50 got=%016x",got); end
+    b_read(26'd51, got); if (got!==64'hBBBB_8888_BBBB_8888) begin errs++; $display("FAIL B51 got=%016x",got); end
+    if (errs==0) $display("[tb] burst-write-through-arb OK (all 6 beats land + B uncorrupted)");
 
     if (errs==0) $display("RESULT: PASS -- wolf_ddr3_arb: no cross-talk between A/B under contention");
     else         $display("RESULT: FAIL -- %0d mismatches", errs);

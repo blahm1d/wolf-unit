@@ -45,18 +45,29 @@ module wolf_ddr3_arb (
     input  logic [63:0]  ddram_dout,
     input  logic         ddram_dout_ready
 );
-    // Grant-hold to TRUE completion, not just the request pulse: a write's `we` is held by
-    // the agent until accepted (busy drops), so gating on `we` alone is fine there. But a
-    // READ's `rd` DROPS the instant the request is ACCEPTED (busy drops while rd=1) --
-    // the agent then still needs `burstcnt` beats of dout_ready to actually arrive, with
-    // rd/we BOTH 0 during that whole data-drain window. Releasing the grant when rd|we
-    // drops (as a first cut did) cuts dout_ready off mid-burst and hangs the requester
-    // forever (found via sim, tb_wolf_ddr3_arb: agent stuck in its RD_RCV state waiting for
-    // a beat that will never come once de-granted). So track the outstanding beat count
-    // ourselves, latched at grant time, and only release once it reaches zero.
+    // Grant-hold to TRUE completion, not just the request pulse. The two directions signal
+    // "burst done" DIFFERENTLY, so each has its own release condition (latched gnt_wr picks it):
+    //   WRITE : the agent HOLDS `we` high across every beat of an Avalon burst write (one beat
+    //           streamed per !busy cycle) and drops it the cycle the LAST beat is accepted. So
+    //           the correct release is simply "we deasserted." A first cut released on the first
+    //           accepted beat (`!ddram_busy` while `we`) — fine for a 1-beat write, but a burst
+    //           then de-grants after beat 0, ddram_din/ddram_we fall to the ungranted default 0
+    //           while the slave is still streaming -> beats 1..N-1 commit 0000 and the counters
+    //           desync (the C-lane W-BURST corruption: consecutive-beat runs shift + tail-zero,
+    //           caught by tb_wolf_replay_contend f200, invisible in the agent+model isolation
+    //           gate which has no arb seam). A second cut counted !busy beats via beats_left, but
+    //           the agent drops `we` ON the last beat's accept cycle, so the counter comes up one
+    //           short and wedges the grant in G_A (tb_wolf_ddr3_arb burst-write test). Gating on
+    //           we-deassert tracks the agent's own contract exactly — no off-by-one.
+    //   READ  : `rd` DROPS the instant the request is ACCEPTED (busy drops while rd=1), then the
+    //           agent still needs `burstcnt` dout_ready beats to arrive with rd/we BOTH 0.
+    //           Releasing on rd|we drop cuts dout_ready off mid-burst and hangs the requester
+    //           (tb_wolf_ddr3_arb: agent stuck in RD_RCV). So track the outstanding beat count
+    //           (beats_left, latched at grant) and release only once it reaches zero.
     localparam [1:0] G_NONE=2'd0, G_A=2'd1, G_B=2'd2;
     logic [1:0] gnt;
     logic [7:0] beats_left;
+    logic       gnt_wr;      // the current grant is a WRITE (release on we-deassert, not dout_ready)
 
     wire a_req = a_rd | a_we;
     wire b_req = b_rd | b_we;
@@ -65,31 +76,27 @@ module wolf_ddr3_arb (
         case (gnt)
             G_NONE: begin
                 if (a_req) begin
-                    gnt <= G_A;
+                    gnt <= G_A; gnt_wr <= a_we;
                     if (a_rd) beats_left <= (a_burstcnt == 8'd0) ? 8'd1 : a_burstcnt;
                 end else if (b_req) begin
-                    gnt <= G_B;
+                    gnt <= G_B; gnt_wr <= b_we;
                     if (b_rd) beats_left <= (b_burstcnt == 8'd0) ? 8'd1 : b_burstcnt;
                 end
             end
             G_A: begin
-                if (a_we) begin
-                    if (!ddram_busy) gnt <= G_NONE;                 // write accepted
-                end else begin                                      // read drain
-                    if (ddram_dout_ready) begin
-                        if (beats_left <= 8'd1) gnt <= G_NONE;
-                        else beats_left <= beats_left - 8'd1;
-                    end
+                if (gnt_wr) begin                                   // WRITE: hold until the agent drops we
+                    if (!a_we) gnt <= G_NONE;
+                end else if (ddram_dout_ready) begin               // READ drain: 1 beat / dout_ready
+                    if (beats_left <= 8'd1) gnt <= G_NONE;
+                    else beats_left <= beats_left - 8'd1;
                 end
             end
             G_B: begin
-                if (b_we) begin
-                    if (!ddram_busy) gnt <= G_NONE;
-                end else begin
-                    if (ddram_dout_ready) begin
-                        if (beats_left <= 8'd1) gnt <= G_NONE;
-                        else beats_left <= beats_left - 8'd1;
-                    end
+                if (gnt_wr) begin
+                    if (!b_we) gnt <= G_NONE;
+                end else if (ddram_dout_ready) begin
+                    if (beats_left <= 8'd1) gnt <= G_NONE;
+                    else beats_left <= beats_left - 8'd1;
                 end
             end
             default: gnt <= G_NONE;
