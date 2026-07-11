@@ -265,11 +265,28 @@ module stv_vram_ddr_top #(
     logic [3:0]  cf_mask;  logic [63:0] cf_data;  logic [16:0] cf_beat;  // latched flush job
     localparam [1:0] C_IDLE=2'd0, C_RD=2'd1, C_MRG=2'd2, C_WR=2'd3;
     logic [1:0] cst;
-    wire c_busy = (cst != C_IDLE) || (wc_mask != 4'd0);
+    // WRITE FIFO: completed beats {mask,beat,data} queue here so the combiner (and the blitter's
+    // per-pixel fb_ack) never wait on the flush round-trip (combiner->L2->agent->arb->DDR3->back,
+    // ~12 clk, the measured 23% write stall). The cst FSM drains the FIFO in the background; the
+    // blit only stalls if the FIFO fills (drain can't keep up = truly bandwidth-bound, which the
+    // idealized-DDR3 experiment says we are NOT). Sequential blit rows never revisit a beat, so
+    // FIFO entries are distinct beats -> a partial-beat RMW never reads a beat still queued.
+    localparam int WF_DEPTH = 8;
+    localparam int WF_AW    = 3;                       // log2(WF_DEPTH)
+    logic [3:0]  wf_mask [0:WF_DEPTH-1];
+    logic [16:0] wf_beat [0:WF_DEPTH-1];
+    logic [63:0] wf_data [0:WF_DEPTH-1];
+    logic [WF_AW:0] wf_wptr, wf_rptr;                  // +1 bit for full/empty disambiguation
+    wire wf_empty = (wf_wptr == wf_rptr);
+    wire wf_full  = (wf_wptr[WF_AW-1:0] == wf_rptr[WF_AW-1:0]) && (wf_wptr[WF_AW] != wf_rptr[WF_AW]);
+    wire c_busy = (cst != C_IDLE) || (wc_mask != 4'd0) || !wf_empty;
     function automatic [63:0] lane_merge(input [63:0] base, input [63:0] neu, input [3:0] m);
         lane_merge = {m[3] ? neu[63:48] : base[63:48], m[2] ? neu[47:32] : base[47:32],
                       m[1] ? neu[31:16] : base[31:16], m[0] ? neu[15:0]  : base[15:0]};
     endfunction
+    wire [WF_AW-1:0] wf_wp = wf_wptr[WF_AW-1:0];
+    wire [WF_AW-1:0] wf_rp = wf_rptr[WF_AW-1:0];
+    wire same_or_empty = (wc_mask == 4'd0) || fb_same;
     always_ff @(posedge clk) begin
         if (rst) begin
             wc_beat<=17'd0; wc_mask<=4'd0; wc_data<=64'd0; wc_idle<=8'd0;
@@ -277,37 +294,47 @@ module stv_vram_ddr_top #(
             c_start<=1'b0; c_wr<=1'b0; c_addr<=26'd0; c_wdata<=64'd0; c_be<=8'd0;
             c_fwd<=64'd0; c_fwd_beat<=17'd0; c_fwd_v<=1'b0;
             cf_mask<=4'd0; cf_data<=64'd0; cf_beat<=17'd0; cst<=C_IDLE;
+            wf_wptr<=0; wf_rptr<=0;
         end else begin
             fb_ack  <= 1'b0;
             fb_we_d <= fb_we;
             if (wc_mask != 4'd0 && wc_idle != 8'hFF) wc_idle <= wc_idle + 8'd1;
-            // accept a pixel: empty or same-beat combiner (one ack per request; a
-            // request that arrives against a full/different-beat combiner PARKS in
-            // fb_pend until the flush frees it — the dma holds addr/data until ack)
-            if (fb_new && (a_start || !(wc_mask == 4'd0 || fb_same))) fb_pend <= 1'b1;
-            if (fb_req && !a_start && (wc_mask == 4'd0 || fb_same)) begin
-                fb_pend <= 1'b0;
+            if (fb_new) fb_pend <= 1'b1;                 // default: park a fresh request (accept clears it)
+            // ---- combiner: accept pixel and/or PUSH the completed beat to the write FIFO ----
+            if (fb_req && !a_start && same_or_empty) begin        // same-beat merge / start-into-empty
+                fb_pend <= 1'b0; fb_ack <= 1'b1; wc_idle <= 8'd0;
                 wc_beat <= fb_beat;
                 wc_mask[fb_addr[1:0]] <= 1'b1;
                 wc_data[fb_addr[1:0]*16 +: 16] <= fb_wdata;
-                fb_ack  <= 1'b1;
-                wc_idle <= 8'd0;
+            end else if (fb_req && !a_start && (wc_mask != 4'd0) && !fb_same && !wf_full) begin
+                // different beat + FIFO room: PUSH the old beat, START a fresh combiner with this pixel
+                wf_mask[wf_wp] <= wc_mask;  wf_beat[wf_wp] <= wc_beat;  wf_data[wf_wp] <= wc_data;
+                wf_wptr <= wf_wptr + 1'b1;
+                fb_pend <= 1'b0; fb_ack <= 1'b1; wc_idle <= 8'd0;
+                wc_beat <= fb_beat;
+                wc_mask <= (4'd1 << fb_addr[1:0]);
+                wc_data[fb_addr[1:0]*16 +: 16] <= fb_wdata;
+            end else if ((wc_mask != 4'd0) && !wf_full && ((wc_idle >= FB_WFLUSH_IDLE) || a_start)) begin
+                // idle-timeout / CPU-op drain: PUSH the lingering beat, no pixel accepted this cycle
+                wf_mask[wf_wp] <= wc_mask;  wf_beat[wf_wp] <= wc_beat;  wf_data[wf_wp] <= wc_data;
+                wf_wptr <= wf_wptr + 1'b1;
+                wc_mask <= 4'd0;
             end
-            // launch a flush job (different-beat pixel arrived, or idle timeout)
-            if ((cst == C_IDLE) && wc_flush_req) begin
-                cf_mask <= wc_mask;  cf_data <= wc_data;  cf_beat <= wc_beat;
-                wc_mask <= 4'd0;                          // combiner free for the next pixel
-                if (wc_mask == 4'hF) begin                // FULL beat: no RMW read
-                    c_addr <= {9'd0, wc_beat};  c_wdata <= wc_data;  c_be <= 8'hFF;
+            // ---- drain the FIFO in the background: pop a beat, issue its write (be=FF) / partial RMW ----
+            if ((cst == C_IDLE) && !wf_empty) begin
+                cf_mask <= wf_mask[wf_rp];  cf_data <= wf_data[wf_rp];  cf_beat <= wf_beat[wf_rp];
+                wf_rptr <= wf_rptr + 1'b1;
+                if (wf_mask[wf_rp] == 4'hF) begin                          // FULL beat: no RMW read
+                    c_addr <= {9'd0, wf_beat[wf_rp]};  c_wdata <= wf_data[wf_rp];  c_be <= 8'hFF;
                     c_wr <= 1'b1;  c_start <= 1'b1;  cst <= C_WR;
-                    c_fwd <= wc_data;  c_fwd_beat <= wc_beat;  c_fwd_v <= 1'b1;
-                end else if (c_fwd_v && (c_fwd_beat == wc_beat)) begin  // partial: own-write fwd
-                    c_wdata <= lane_merge(c_fwd, wc_data, wc_mask);
-                    c_addr <= {9'd0, wc_beat};  c_be <= 8'hFF;
+                    c_fwd <= wf_data[wf_rp];  c_fwd_beat <= wf_beat[wf_rp];  c_fwd_v <= 1'b1;
+                end else if (c_fwd_v && (c_fwd_beat == wf_beat[wf_rp])) begin  // partial: own-write fwd
+                    c_wdata <= lane_merge(c_fwd, wf_data[wf_rp], wf_mask[wf_rp]);
+                    c_addr <= {9'd0, wf_beat[wf_rp]};  c_be <= 8'hFF;
                     c_wr <= 1'b1;  c_start <= 1'b1;  cst <= C_WR;
-                    c_fwd <= lane_merge(c_fwd, wc_data, wc_mask);  c_fwd_beat <= wc_beat;
-                end else begin                             // partial: RMW read first
-                    c_addr <= {9'd0, wc_beat};  c_wr <= 1'b0;  c_start <= 1'b1;  cst <= C_RD;
+                    c_fwd <= lane_merge(c_fwd, wf_data[wf_rp], wf_mask[wf_rp]);  c_fwd_beat <= wf_beat[wf_rp];
+                end else begin                                             // partial: RMW read first
+                    c_addr <= {9'd0, wf_beat[wf_rp]};  c_wr <= 1'b0;  c_start <= 1'b1;  cst <= C_RD;
                 end
             end
             case (cst)
