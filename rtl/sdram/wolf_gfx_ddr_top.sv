@@ -272,11 +272,23 @@ module wolf_gfx_ddr_top #(
     // (be=FF — partial BE is cab-refuted on this bridge, STV P1.5). If a read's requester
     // was reset away mid-flight (src_pend/cg_pend cleared by rst), the owner still drains
     // the agent to completion and the done pulse lands on nothing.
-    localparam [2:0] O_IDLE=3'd0, O_FRD=3'd1, O_FRDW=3'd2, O_FWR=3'd3, O_FWW=3'd4,
-                     O_RISSUE=3'd5, O_RWAIT=3'd6, O_GAP=3'd7;
-    logic [2:0]  ost;
+    localparam [3:0] O_IDLE=4'd0, O_FRD=4'd1, O_FRDW=4'd2, O_FWR=4'd3, O_FWW=4'd4,
+                     O_RISSUE=4'd5, O_RWAIT=4'd6, O_GAP=4'd7, O_PISSUE=4'd8, O_PWAIT=4'd9;
+    logic [3:0]  ost;
     logic        o_is_src;        // which read port owns the in-flight line fill
     logic        o_done_pend;     // fill finished; pulse done from O_GAP (see O_RWAIT)
+    // SRC next-line PREFETCH (fill-path only — the serve pipeline + single-beat fill shape are
+    // UNCHANGED, so none of the 3 documented cab-death modes are touched: no burst fill, no serve
+    // collapse, no address-guard change). After a src line fills, read the NEXT sequential line into
+    // a 1-beat buffer in the background (lowest arb priority). A src miss for that line then PROMOTES
+    // it (line <= pf, no DDR3 round-trip), hiding the row-crossing miss latency (own-gfx-inflight,
+    // ~29% of the read stall). gfx is read-only post-boot, so a speculative next-line read is safe;
+    // a flush to the buffered line invalidates it (belt+braces).
+    logic        pf_valid;
+    logic [21:0] pf_tag;
+    logic [63:0] pf_data;
+    logic [21:0] pf_target;       // line we want prefetched (last src line + 1)
+    logic        pf_want;         // a prefetch of pf_target is desired
     logic [21:0] o_line;          // line being filled = byte_addr[24:3] (one beat)
     logic [21:0] wl_beat;         // latched flush target
     logic [7:0]  wl_mask;
@@ -293,6 +305,7 @@ module wolf_gfx_ddr_top #(
             ost <= O_IDLE; o_is_src <= 1'b0; o_done_pend <= 1'b0; o_line <= 22'd0;
             wl_beat <= 22'd0; wl_mask <= 8'd0; wl_data <= 64'd0;
             fwd_valid <= 1'b0; fwd_beat <= 22'd0; fwd_data <= 64'd0;
+            pf_valid <= 1'b0; pf_tag <= 22'd0; pf_data <= 64'd0; pf_target <= 22'd0; pf_want <= 1'b0;
             line_valid <= 1'b0; line_tag <= 22'd0; line_data <= 64'd0;
             tst_rd_req <= 1'b0; tst_wr_req <= 1'b0;
             src_done <= 1'b0; cg_done <= 1'b0;
@@ -325,8 +338,17 @@ module wolf_gfx_ddr_top #(
                     // eventual done then serves the NEXT request from the WRONG line
                     // (found via tb_cg_probe: every post-first cg fill served the previous
                     // line's byte; the e2e gate caught it as 100% cg mismatches).
-                    else if (src_pend && !src_done) begin o_is_src <= 1'b1; o_line <= src_addr[24:3]; ost <= O_RISSUE; end
+                    else if (src_pend && !src_done) begin
+                        o_is_src <= 1'b1; o_line <= src_addr[24:3];
+                        if (pf_valid && (pf_tag == src_addr[24:3])) begin  // PROMOTE the prefetched line (no DDR3 read)
+                            line_data <= pf_data; line_valid <= 1'b1; line_tag <= pf_tag; pf_valid <= 1'b0;
+                            pf_target <= src_addr[24:3] + 22'd1; pf_want <= 1'b1;  // now want the following line
+                            o_done_pend <= 1'b1; ost <= O_GAP;
+                        end else ost <= O_RISSUE;
+                    end
                     else if (cg_pend  && !cg_done)  begin o_is_src <= 1'b0; o_line <= cg_addr[24:3];  ost <= O_RISSUE; end
+                    // lowest priority: background prefetch of the next sequential src line
+                    else if (pf_want && (!pf_valid || (pf_tag != pf_target))) ost <= O_PISSUE;
                 end
                 // flush RMW: read the shared beat...
                 O_FRD:  begin tst_rd_req <= 1'b1; ost <= O_FRDW; end
@@ -344,6 +366,7 @@ module wolf_gfx_ddr_top #(
                     // a flush may write into the cached line — invalidate (front-ends are
                     // in reset during downloads anyway; this is belt + braces)
                     if (line_valid && (wl_beat == line_tag)) line_valid <= 1'b0;
+                    if (pf_valid   && (wl_beat == pf_tag))   pf_valid   <= 1'b0;  // flush hit the prefetch buffer
                     ost <= O_GAP;
                 end
                 O_FWR:  begin tst_wr_req <= 1'b1; ost <= O_FWW; end
@@ -354,6 +377,7 @@ module wolf_gfx_ddr_top #(
                     line_data   <= tst_rdata;
                     line_valid  <= 1'b1;
                     line_tag    <= o_line;
+                    if (o_is_src) begin pf_target <= o_line + 22'd1; pf_want <= 1'b1; end  // prefetch next line
                     o_done_pend <= 1'b1;   // done pulses from O_GAP, one cycle later —
                                            // the pipelined serve path (src/cg_byte_q)
                                            // needs the fresh line visible one full
@@ -368,6 +392,13 @@ module wolf_gfx_ddr_top #(
                     end
                     ost <= O_IDLE;
                 end
+                // background next-line prefetch: ONE single-beat read into the pf buffer (no done
+                // pulse — it serves no requester; the eventual PROMOTE in O_IDLE does the serve).
+                O_PISSUE: begin tst_rd_req <= 1'b1; ost <= O_PWAIT; end
+                O_PWAIT:  if (tst_rd_valid) begin
+                    pf_data <= tst_rdata; pf_tag <= pf_target; pf_valid <= 1'b1; pf_want <= 1'b0;
+                    ost <= O_IDLE;
+                end
                 default: ost <= O_IDLE;
             endcase
         end
@@ -376,7 +407,8 @@ module wolf_gfx_ddr_top #(
     // agent request mux: flush states target the latched beat; line fills read the line's
     // beat. EVERYTHING is single-beat (burstcnt pinned 1) — see the line-size cab lesson.
     wire fsel = (ost == O_FRD) || (ost == O_FRDW) || (ost == O_FWR) || (ost == O_FWW);
-    assign tst_addr     = fsel ? {4'd0, wl_beat} : {4'd0, o_line};
+    wire psel = (ost == O_PISSUE) || (ost == O_PWAIT);
+    assign tst_addr     = fsel ? {4'd0, wl_beat} : psel ? {4'd0, pf_target} : {4'd0, o_line};
     assign tst_burstcnt = 8'd1;
     assign tst_wdata    = wl_data;
 endmodule
