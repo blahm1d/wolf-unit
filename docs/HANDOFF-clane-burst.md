@@ -52,16 +52,24 @@ found it was the full contention replay, not the unit gate.
 - `sim/run_wolf_ddr3_contention.sh` frames=10 vs original RTL: BOTH PASS (no regression).
 - `sim/tb_clane_burst.sv` `+wlat=0` and `+wlat=255`: PASS.
 
-## Open / next
-- The WIP C-lane top (`docs/WIP-clane-burst.sv`) is now UNBLOCKED and proven correct under the
-  contention replay, but is **not yet promoted** to `rtl/sdram/stv_vram_ddr_top.sv`. Measured
-  throughput with the burst path is **~13.78 clk/px vs 13.72 baseline — FLAT**: the fb-write artery
-  is NOT the bottleneck (the profile is dominated by the GFX-SRC read states, ~72%). Promote the WIP
-  top alongside the **gfx-read burst** re-arch (the actual bottleneck), re-running hirow + contention
-  against the promoted top. Bursting the write artery still yields a modest shared-DDR3 bandwidth
-  reclaim for contention headroom.
-- The earlier "GFX-SRC deadlock" the contention rig flagged: not reproduced after these fixes; re-check
-  when the gfx-read burst lands.
+## Open / next — DO NOT promote the burst top (it is a throughput REGRESSION)
+- The WIP C-lane top (`docs/WIP-clane-burst.sv`) is now UNBLOCKED and proven bit-exact, but a clean
+  same-config throughput comparison on the f200 contention replay says **it is SLOWER than the
+  current single-beat W-THRU2 top**, so it must NOT be promoted:
+    - current single-beat `rtl/sdram/stv_vram_ddr_top.sv` + these fixes: **12.69 clk/px** (0/524288)
+    - WIP burst top + these fixes:                                        **13.78 clk/px** (0/524288)
+  The burst re-arch aimed at the wrong bottleneck. The DMA state profile (blit window) is dominated
+  by **GFX-SRC reads: state[14]=26% + state[15]=46% ≈ 72%**; the fb-write artery the burst targets is
+  ~7% (state[5]), and the stage-then-flush burst adds latency there without touching the 72%. Handoff's
+  earlier "flat 13.78 vs 13.72" was a mis-comparison (fixed-burst vs BROKEN-burst, both the WIP top);
+  the real baseline is the single-beat top at 12.69.
+- Net: the write-burst CORRECTNESS bug is fixed (keep the arb+agent fixes — they are inert-but-correct
+  for the single-beat top and load-bearing if the burst path is ever revived). The next real throughput
+  lever is a **GFX-SRC read burst** (the 72% term), not the write artery. Only revisit the C-lane burst
+  if a gfx-read burst frees enough DDR3 that the write artery becomes the bottleneck.
+- Shipping build uses the current single-beat top: `SV2V_EXTRA="-DUSE_DDR3_VRAM -DUSE_DDR3_GFX"
+  ./quartus/build_hw.sh "" <name>` (config recovered from the last build's sv2v blob).
+- The earlier "GFX-SRC deadlock" the contention rig flagged: not reproduced after these fixes.
 
 ## Sizing / constraints (unchanged, rung-1 gospel-checked)
 32-beat cap (STV P1.4 `BMAX`), 128-beat FIFO (1 M10K), be=FF full-beat (P1.5), same-beat posted-write
