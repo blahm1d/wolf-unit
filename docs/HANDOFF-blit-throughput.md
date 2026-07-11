@@ -27,27 +27,36 @@ decomposition (by `wolf_ddr3_arb` grant during the stall):
 
 The C-lane burst re-arch and "faster memory" both failed because they targeted bandwidth. Confirmed twice.
 
-## DONE: C-lane write-FIFO (`fe8c8ac`) — 12.69 -> 10.86 clk/px
+## DONE 1: C-lane write-FIFO (`fe8c8ac`) — 12.69 -> 10.86 clk/px
 8-deep FIFO of completed beats between the fb combiner and the flush FSM. Combiner pushes a completed
 beat and immediately accepts the next pixel (`fb_ack`); the `cst` FSM drains in the background. Blit only
-stalls if the FIFO fills (bandwidth-bound — which we are NOT). **Write stall 23% -> 9%.** Gates green:
-replay entry-exact 0/524288, hirow, ddr3_contention (with-gfx + control), ddr_burst_write. In the
-shipped top `rtl/sdram/stv_vram_ddr_top.sv`.
+stalls if the FIFO fills (bandwidth-bound — which we are NOT). **Write stall 23% -> 9%.** In the shipped
+top `rtl/sdram/stv_vram_ddr_top.sv`.
 
-## NEXT LEVERS (ranked value ÷ risk) — still ~10% over budget on heavy frames
-1. **GFX source-read streaming** (read stall ~28%, the big remaining term). STV already has this
-   (`perf1`: 16-bit word fetch + 8-word stream buffer + background prefetch) — UMK3's `wolf_gfx_ddr_top`
-   has only an 8-byte line cache with a 3-cycle pipelined serve. **HIGH RISK / HW-GATED:** that serve
-   path has killed the core on silicon THREE times (4-beat-burst fill wedge; pipeline-collapse timing
-   death at -1.332ns; one-request-lag serve bug) — every time sim was green. Do NOT ship a sim-only
-   change here. Options, low->high risk: (a) fill-path-only next-line prefetch (serve pipeline & single-
-   beat fill untouched, hides sequential-crossing misses, ~0.85 clk/px); (b) 2-entry line + byte-stream
-   serve (the real win, ~STV perf1, but touches the timing-critical serve — needs cab validation).
-2. **Arb fairness** for the 35% vram-contention slice of the read stall. Tricky: scanout (A/VRAM) has a
-   real-time row-cache deadline, so de-prioritizing VRAM risks a scanout miss. The write-FIFO already
-   defers fb writes; measure whether that alone shifted the contention before touching arb priority.
-3. **FSM pipelining** (the 54% execution floor) — toward the ~4 clk/px HW rate. Later phase; not needed
-   to get under budget.
+## DONE 2: GFX source next-line prefetch (`<pf>`) — 10.86 -> 9.45 clk/px (UNDER median budget)
+Fill-path-only prefetch in `wolf_gfx_ddr_top`'s owner FSM: after a src line fills, read the NEXT
+sequential line into a 1-beat buffer in the background; a src miss PROMOTES it (no DDR3 round-trip).
+**Read stall 28% -> 16% (own-gfx-inflight/misses 29% -> 11%).** The timing-critical serve pipeline,
+its address-guard, and the single-beat fill shape are ALL UNCHANGED — avoids all three documented
+gfx-path cab-death modes. Gates: replay entry-exact 0/524288, gfx roundtrip, realgfx bit-exact vs
+MAME, ddr3_contention with-gfx (scanout deadline met).
+
+**RESULT: 12.69 -> 9.45 clk/px (-25%). Median frame (179k px) now FITS the 1.755M budget** -> sprites
+draw to full depth on most scenes. The ARB-HINT idea (defer fb-writes to gfx reads) was TRIED and is a
+DUD (0.02 clk/px): the read-side contention is scanout (rightly prioritized) or grant-held, not
+arbitration-reducible. Reverted.
+
+## REMAINING — heaviest frames only (peak ~250k-px fight scenes need ~7 clk/px)
+At 9.45 the stall is 11% write + 16% read; the zero-stall FSM floor is ~6.9 clk/px (which WOULD fit
+peak). The residual reducible stall is small and lives in the two hardest places:
+1. **Serve-pipeline latency** (gfx-cache/pipe, ~0.6 clk/px) — collapsing the 3-cyc serve is the
+   pipeline-collapse timing death (-1.332ns). HW-GATED; a small-buffer byte-stream (STV perf1 shape)
+   might be timing-safe but must be cab-validated.
+2. **Blitter FSM pipelining** (the 54% execution floor -> the path to ~6.9 for peak). In `wolf_dma`
+   (NOT the death-prone gfx serve, so different risk), but a major change to the MAME-faithful blit FSM
+   (overlap read+write per pixel). Gateable by entry-exact + realgfx, but big.
+3. Scanout contention on reads (~0.7 clk/px) is mostly irreducible (real-time deadline).
+Net: 9.45 is roughly the safe sim-provable limit. Peak-frame coverage needs #1 and/or #2 = cab-in-loop.
 
 ## Method / tools
 - `sim/tb_replay_instr.sv` — per-cause stall decomposition (write/read stall × arb grant). Reusable;
