@@ -162,6 +162,13 @@ module tb_wolf_replay_contend;
 
   // ---- main ------------------------------------------------------------------------------
   integer fh, code, nw = 0, nblit = 0;
+  // throughput oracle: cycles spent while the blitter is busy / pixels written
+  int blit_cycles = 0, fbpx = 0; logic ack_q2 = 0;
+  int stcnt [0:31];
+  always @(posedge clk) if (!rst) begin
+    if (busy) begin blit_cycles++; stcnt[u_dma.state]++; end
+    if (fb_ack && !ack_q2) fbpx++;  ack_q2 <= fb_ack;
+  end
   reg [8*16-1:0] tok;
   reg [31:0] a_v, d_v;
   integer errors = 0, wrote_wrong = 0, missing_write = 0;
@@ -201,6 +208,10 @@ module tb_wolf_replay_contend;
       end
     end
     $display("replayed %0d blits (%0d reg writes); ddr-protocol errs=%0d", nblit, nw, derr);
+    $display("THROUGHPUT: %0d cycles for %0d fb pixels = %0d.%02d clk/px (blit window only)",
+              blit_cycles, fbpx, blit_cycles/fbpx, (blit_cycles*100/fbpx)%100);
+    for (int st = 0; st < 22; st++)
+      if (stcnt[st] > 1000) $display("  state[%0d]: %0d cycles (%0d%%)", st, stcnt[st], stcnt[st]*100/blit_cycles);
     if (errors == 0)
       $display("PASS: tb_wolf_replay_contend — frame-200 replay UNDER CONTENTION entry-exact (%0d entries)", VRAMW);
     else

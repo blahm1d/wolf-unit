@@ -366,7 +366,7 @@ module stv_vram_ddr_top #(
 
     logic [1:0] l_gnt;   // 0=A, 1=B, 2=C (fb write-combine + W-BURST)
     assign tst_wdata    = (l_gnt==2'd2 && c_is_burst) ? c_burst_data : tst_wdata_lat;
-    assign c_burst_next = (l_gnt==2'd2 && c_is_burst) && tst_wnext;
+    assign c_burst_next = (l_gnt==2'd2 && c_is_burst && ls==L_RUN) && tst_wnext;
     localparam [1:0] L_IDLE=2'd0, L_ACCEPT=2'd1, L_RUN=2'd2, L_DONE=2'd3;
     logic [1:0] ls;
     always_ff @(posedge clk) begin
