@@ -290,29 +290,12 @@ module stv_vram_ddr_top #(
     wire wf_empty = (wf_wptr == wf_rptr);
     wire wf_full  = (wf_wptr[WF_AW-1:0] == wf_rptr[WF_AW-1:0]) && (wf_wptr[WF_AW] != wf_rptr[WF_AW]);
     wire c_busy = (cst != C_IDLE) || (wc_mask != 4'd0) || !wf_empty;
-    // -------- POSTED-WRITE SETTLE (2026-07-11, DIAG_FLIP verdict = Candidate B) --------------------
-    // The DDRAM (HPS f2h_sdram) bus has NO write-response: writes are fire-and-forget POSTED. The
-    // agent clears tst_busy on the bridge ACCEPTING a beat (ddram_we && !ddram_busy), NOT on the beat
-    // LANDING in DRAM (stv_vram_ddr_agent ST_WR/ST_WRB). So c_busy above falls when the last beat is
-    // ACCEPTED -- the blit-done handshake (wr_busy -> wolf_dma busy_r -> DMACTRL bit15) then lets the
-    // game flip DPYSTRT and scanout read the back buffer BEFORE the posted writes have drained ->
-    // incomplete frame (the cab "no characters / partial backgrounds"). The DIAG_FLIP overlay proved
-    // this exactly: raced=0 (the game DOES wait for busy) + busy_ever=1 (blit_busy pulses) -> the wait
-    // is honored but ENDS TOO EARLY. Fix: after the write path goes idle, hold wr_busy PW_SETTLE
-    // clk_sys(96 MHz) cycles so the posted-write FIFO drains to DRAM before the flip is allowed.
-    // Ordering-ROBUST: waits for physical drain, independent of the bridge's read-after-write ordering
-    // (which the DDRAM port does not expose and the bug itself shows is not strict). ~21 us is 0.13%
-    // of a 16.6 ms frame -- negligible vs the game's own blit-wait self-throttle, >> the f2h drain.
-    // NOTE: c_busy (internal CPU-lane arbitration gate, line ~510) is intentionally NOT extended --
-    // the settle affects ONLY the blit-done handshake we are fixing.
-    localparam int PW_SETTLE = 2048;             // ~21 us @ 96 MHz; single-localparam tuning knob
-    logic [11:0] pw_cnt;                          // 12 bits: holds 0..PW_SETTLE
-    always_ff @(posedge clk) begin
-        if (rst)                  pw_cnt <= 12'd0;
-        else if (c_busy)          pw_cnt <= PW_SETTLE[11:0];   // reload while writes are in flight
-        else if (pw_cnt != 12'd0) pw_cnt <= pw_cnt - 12'd1;    // count down the drain-settle after last accept
-    end
-    assign wr_busy = c_busy || (pw_cnt != 12'd0);  // blit "done" waits for writes to LAND (accept + posted-drain settle)
+    // wr_busy = write path ACCEPTED all beats (cst idle + combiner + FIFO empty). NOTE: on the real
+    // DDRAM (HPS f2h_sdram) bus this is bridge-ACCEPT, not DRAM-LAND (no write-response exists). The
+    // POSTED-WRITE SETTLE that holds blit-"done" across the physical drain lives in wolf_dma's S_DONE
+    // (where busy_r is), NOT here -- keeping its counter out of this module avoids congesting the
+    // routing-bound wf_rptr->run_len_r run-detector critical path. See wolf_dma PW_SETTLE.
+    assign wr_busy = c_busy;
     function automatic [63:0] lane_merge(input [63:0] base, input [63:0] neu, input [3:0] m);
         lane_merge = {m[3] ? neu[63:48] : base[63:48], m[2] ? neu[47:32] : base[47:32],
                       m[1] ? neu[31:16] : base[31:16], m[0] ? neu[15:0]  : base[15:0]};
@@ -340,15 +323,18 @@ module stv_vram_ddr_top #(
     wire head_full = (wf_mask[wf_rp] == 4'hF);
     wire pair_asc  = (wf_occ >= 2) && head_full && (wf_mask[wf_rp+1'b1]==4'hF) && (wf_beat[wf_rp+1'b1]==wf_beat[wf_rp]+17'd1);
     wire pair_desc = (wf_occ >= 2) && head_full && (wf_mask[wf_rp+1'b1]==4'hF) && (wf_beat[wf_rp+1'b1]==wf_beat[wf_rp]-17'd1);
-    localparam int SCAN_MAX = 8;                        // max sub-burst = consecutive full beats from the head
+    // SCAN_MAX 8->4 (2026-07-12): the 8-way parallel FIFO scan fanning out of wf_rptr was the
+    // dominant setup-critical path (wf_rptr -> Mux85 array-read -> Add10 -> run_len_r, ROUTING-bound,
+    // -1.30ns and seed-insensitive). Halving the scan width halves that fanout/congestion. Max burst
+    // is now 4 beats (still amortizes the bridge round-trip 4:1 vs single-beat); throughput cost is
+    // modest and does not change the coarse starvation-vs-commit blit-count discrimination. NOTE: the
+    // eventual throughput-critical FIX build should instead PIPELINE the detector (register the array
+    // reads) to keep SCAN_MAX=8; this trim is the low-risk unblock for the measurement build.
+    // (casez pattern width is tied to SCAN_MAX — update both together.)
+    localparam int SCAN_MAX = 4;                        // max sub-burst = consecutive full beats from the head
     logic [7:0]          run_len;
     logic [SCAN_MAX-1:0] cons;                          // cons[k]=1: beat rp+k is full AND consecutive (head +/- k)
     integer k;
-    // TIMING (2026-07-11): the run detector must NOT be a serialized `run_len==rk` chain — that made a
-    // wf_rptr -> run_len -> drain-decision -> c_addr path of 16.18ns on clk_sys (-6.432 setup, measured).
-    // Compute each offset's consecutive-flag INDEPENDENTLY (parallel), then take the leading-1 count with
-    // a small priority encoder. Bit-exact-identical run_len to the serial form, ~1/5 the logic depth.
-    // (casez pattern width is tied to SCAN_MAX=8 — update both together.)
     always_comb begin
         for (k = 0; k < SCAN_MAX; k = k + 1)
             cons[k] = (k < wf_occ) && (wf_mask[wf_rp + k[WF_AW-1:0]] == 4'hF) &&
@@ -356,15 +342,11 @@ module stv_vram_ddr_top #(
                         pair_desc ? (wf_beat[wf_rp + k[WF_AW-1:0]] == (wf_beat[wf_rp] - k[16:0])) :
                                     (k == 0) );
         casez (cons)                                    // leading-consecutive-ones count (find first 0 from LSB)
-            8'b???????0: run_len = 8'd0;                // head not a full beat
-            8'b??????01: run_len = 8'd1;
-            8'b?????011: run_len = 8'd2;
-            8'b????0111: run_len = 8'd3;
-            8'b???01111: run_len = 8'd4;
-            8'b??011111: run_len = 8'd5;
-            8'b?0111111: run_len = 8'd6;
-            8'b01111111: run_len = 8'd7;
-            default:     run_len = 8'd8;                // all SCAN_MAX consecutive (cons==8'hFF)
+            4'b???0: run_len = 8'd0;                    // head not a full beat
+            4'b??01: run_len = 8'd1;
+            4'b?011: run_len = 8'd2;
+            4'b0111: run_len = 8'd3;
+            default: run_len = 8'd4;                    // all SCAN_MAX consecutive (cons==4'hF)
         endcase
     end
     // LAZY drain: for a run, wait until it's sealed (a non-consecutive beat follows) or the FIFO is

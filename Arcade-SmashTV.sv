@@ -562,6 +562,9 @@ smashtv_diag2_overlay u_diag2 (
 `else
 	.culprit_instr(dbg_iol_wrs[19:4]), .derail_pc(dl_diag),
 `endif
+	// game video in -> overlay COMPOSITES (diag in top-left quadrant, game shows elsewhere)
+	.g_r(r), .g_g(g), .g_b(b),
+	.g_hs(hsync), .g_vs(vsync), .g_hb(hblank), .g_vb(vblank), .g_de(de),
 	.vid_r(ov_r), .vid_g(ov_g), .vid_b(ov_b),
 	.hsync(ov_hs), .vsync(ov_vs), .hblank(ov_hb), .vblank(ov_vb), .de(ov_de));
 `else

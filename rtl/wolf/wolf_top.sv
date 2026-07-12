@@ -576,31 +576,43 @@ module wolf_top
   //   row2 = flags: bit0 = blit_busy NOW, bit1 = busy_ever (EVER high), bit2 = raced_sticky
   //          -> 0000 = blit_busy NEVER high (stuck-low; game never waits = the bug); 0002+ = it pulses
   //   row3 = busy_total = free-running count of blit_busy-high cycles (0 = stuck low)
-  logic [15:0] dpystrt_q2, total_flips, raced_flips;
-  logic        raced_sticky, busy_ever;
-  logic [31:0] busy_total;
+  // REPURPOSED 2026-07-11: flip-race is RESOLVED (raced=0 across 2 cab reads -> the game DOES
+  // wait; it never flips while blit_busy). The open question is now commit-timing vs PUMP
+  // STARVATION: does the core ISSUE as many blits/frame as MAME (golden: select 136 avg / 200
+  // peak, fight 90/142)? Count blit_busy edges/frame: rising = blit trigger (issued), falling =
+  // blit commit-complete. Reset+latch each frame at vblank_irq; track PEAK across frames.
+  //   row1 dbg_culprit_pc    = {trig_peak[15:0], cmpl_peak[15:0]}  <- PEAK issued|completed / frame
+  //   row2 dbg_culprit_instr = trig_last[15:0]                     <- live last-frame triggers
+  //   row3 dbg_derail_pc     = trig_total[31:0]                    <- running total triggers
+  // ON CAB: navigate to SELECT, read row1 hi16. ~00C8 (200) => core issues all blits => NOT
+  // starvation (bug is downstream write/scanout). << 200 (e.g. ~0030) => STARVATION (pump fix).
+  logic        blit_busy_q;
+  logic [15:0] trig_frame, cmpl_frame, trig_peak, cmpl_peak, trig_last;
+  logic [31:0] trig_total;
   always_ff @(posedge clk) begin
     if (core_rst_sys) begin
-      dpystrt_q2<=16'hFFFC; total_flips<=16'd0; raced_flips<=16'd0; raced_sticky<=1'b0;
-      busy_ever<=1'b0; busy_total<=32'd0;
+      blit_busy_q<=1'b0; trig_frame<=16'd0; cmpl_frame<=16'd0;
+      trig_peak<=16'd0; cmpl_peak<=16'd0; trig_last<=16'd0; trig_total<=32'd0;
       dbg_derailed<=1'b0; dbg_culprit_pc<=32'd0; dbg_culprit_instr<=16'd0; dbg_derail_pc<=32'd0;
     end else begin
-      dpystrt_q2 <= dpystrt_w;
-      if (dpystrt_w != dpystrt_q2) begin                 // DPYSTRT double-buffer flip (page swap)
-        if (total_flips != 16'hFFFF) total_flips <= total_flips + 16'd1;
-        if (blit_busy) begin
-          if (raced_flips != 16'hFFFF) raced_flips <= raced_flips + 16'd1;
-          raced_sticky <= 1'b1;
-        end
+      blit_busy_q <= blit_busy;
+      if (blit_busy & ~blit_busy_q) begin                // rising edge = blit TRIGGER (issued)
+        if (trig_frame != 16'hFFFF) trig_frame <= trig_frame + 16'd1;
+        if (trig_total != 32'hFFFFFFFF) trig_total <= trig_total + 32'd1;
       end
-      if (blit_busy) begin
-        busy_ever <= 1'b1;
-        if (busy_total != 32'hFFFFFFFF) busy_total <= busy_total + 32'd1;
+      if (~blit_busy & blit_busy_q) begin                // falling edge = blit COMMIT-complete
+        if (cmpl_frame != 16'hFFFF) cmpl_frame <= cmpl_frame + 16'd1;
       end
-      dbg_derailed      <= raced_sticky;
-      dbg_culprit_pc    <= {raced_flips, total_flips};
-      dbg_culprit_instr <= {13'd0, raced_sticky, busy_ever, blit_busy};
-      dbg_derail_pc     <= busy_total;
+      if (vblank_irq) begin                              // per-frame: latch + track peak + reset
+        trig_last <= trig_frame;
+        if (trig_frame > trig_peak) trig_peak <= trig_frame;
+        if (cmpl_frame > cmpl_peak) cmpl_peak <= cmpl_frame;
+        trig_frame <= 16'd0; cmpl_frame <= 16'd0;
+      end
+      dbg_derailed      <= 1'b0;                          // status GREEN (unused here)
+      dbg_culprit_pc    <= {trig_peak, cmpl_peak};        // row1: PEAK triggers | PEAK completes /frame
+      dbg_culprit_instr <= trig_last;                     // row2: live last-frame triggers
+      dbg_derail_pc     <= trig_total;                    // row3: running total triggers
     end
   end
 `else

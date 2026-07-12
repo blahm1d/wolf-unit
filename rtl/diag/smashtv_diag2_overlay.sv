@@ -32,6 +32,11 @@ module smashtv_diag2_overlay
   input  logic [31:0] culprit_pc,
   input  logic [15:0] culprit_instr,
   input  logic [31:0] derail_pc,
+  // GAME VIDEO passthrough (2026-07-11): the overlay now COMPOSITES — it draws the diag scaled
+  // into the top-left QUADRANT (~1/4 area) and shows the real game everywhere else, so you can
+  // read the numbers AND see which scene (select/fight) you are on. Fed the core's live raster.
+  input  logic [7:0]  g_r, g_g, g_b,
+  input  logic        g_hs, g_vs, g_hb, g_vb, g_de,
   output logic [7:0]  vid_r, vid_g, vid_b,
   output logic        hsync, vsync, hblank, vblank, de
 );
@@ -56,30 +61,31 @@ module smashtv_diag2_overlay
     fpix = (col==3'd0)?rb[2] : (col==3'd1)?rb[1] : (col==3'd2)?rb[0] : 1'b0;
   endfunction
 
-  // slow-sampled live PC
-  logic [31:0] pc_q, pc_qq, pc_show; logic [23:0] frame; logic [11:0] hc, vc;
+  // Track the GAME's active raster (gx,gy) from its de/vblank. The diag renders into the top-left
+  // quadrant using VIRTUAL full-frame coords hc=gx<<1, vc=gy<<1 (the existing 410x256 layout maps
+  // 1:1 into a ~205x128 quadrant = ~1/4 area). s0_de (hc<H_ACT && vc<V_ACT) then IS "in the diag
+  // quadrant"; outside it the game passes through so you can see which scene you're on.
+  logic [11:0] gx, gy; logic de_q, vb_q; logic [23:0] frame;
+  logic [31:0] pc_q, pc_qq, pc_show;
   always_ff @(posedge clk) begin
-    if (rst) begin pc_q<=0; pc_qq<=0; pc_show<=0; end
-    else begin pc_q<=pc; pc_qq<=pc_q;
-      if (frame[4:0]==5'd0 && vc==12'd0 && hc==12'd0) pc_show<=pc_qq; end
-  end
-
-  always_ff @(posedge clk) begin
-    if (rst) begin hc<=0; vc<=0; frame<=0; end
+    if (rst) begin gx<=0; gy<=0; de_q<=0; vb_q<=0; frame<=0; pc_q<=0; pc_qq<=0; pc_show<=0; end
     else if (ce_pix) begin
-      if (hc==H_TOTAL-1) begin hc<=0; if (vc==V_TOTAL-1) begin vc<=0; frame<=frame+24'd1; end else vc<=vc+12'd1; end
-      else hc<=hc+12'd1;
+      de_q<=g_de; vb_q<=g_vb; pc_q<=pc; pc_qq<=pc_q;
+      if (g_vb && !vb_q) begin gy<=12'd0; gx<=12'd0; frame<=frame+24'd1;  // vblank rising = new frame
+        if (frame[4:0]==5'd0) pc_show<=pc_qq; end
+      else if (g_de) gx<=gx+12'd1;                                        // active pixel
+      else if (de_q && !g_de) begin gx<=12'd0; gy<=gy+12'd1; end          // line end -> next row
     end
   end
-  wire s0_de=(hc<H_ACT)&&(vc<V_ACT); wire s0_hb=(hc>=H_ACT); wire s0_vb=(vc>=V_ACT);
-  wire s0_hs=(hc>=H_ACT+H_FP)&&(hc<H_ACT+H_FP+H_SYNC);
-  wire s0_vs=(vc>=V_ACT+V_FP)&&(vc<V_ACT+V_FP+V_SYNC);
+  wire [11:0] hc = gx << 1;      // virtual full-frame column (diag layout space)
+  wire [11:0] vc = gy << 1;      // virtual full-frame row
+  wire s0_de = (hc<H_ACT) && (vc<V_ACT);     // = inside the top-left diag quadrant
 
   // ---- boot-gate LED strip (P0019): per-frame activity detect + sticky illegal -------------
   // Activity lanes (cpu_req/mem_ack/int1/vblank/cpu_ce) go GREEN only if the signal was seen
   // BOTH high and low within a frame (toggling = alive); a stuck signal stays RED. cpu_ce is
   // sampled on clk so its 1-in-4 pulse reliably registers. Steady lanes use the live level.
-  wire frame_tick = ce_pix && (hc==H_TOTAL-1) && (vc==V_TOTAL-1);
+  wire frame_tick = ce_pix && g_vb && !vb_q;   // game vblank rising = per-frame boundary
   logic a1_req,a0_req, a1_ack,a0_ack, a1_i1,a0_i1, a1_vb,a0_vb, a1_ce,a0_ce;
   logic alive_req, alive_ack, alive_i1, alive_vb, alive_ce, illegal_sticky;
   always_ff @(posedge clk) begin
@@ -160,8 +166,9 @@ module smashtv_diag2_overlay
   wire live_col  = (hc == frame[8:0]);
 
   always_ff @(posedge clk) if (ce_pix) begin
-    de<=s0_de; hsync<=s0_hs; vsync<=s0_vs; hblank<=s0_hb; vblank<=s0_vb;
-    if (!s0_de)              begin vid_r<=0; vid_g<=0; vid_b<=0; end
+    de<=g_de; hsync<=g_hs; vsync<=g_vs; hblank<=g_hb; vblank<=g_vb;   // GAME timing passthrough
+    if (!g_de)               begin vid_r<=8'd0; vid_g<=8'd0; vid_b<=8'd0; end  // outside active video
+    else if (!s0_de)         begin vid_r<=g_r;  vid_g<=g_g;  vid_b<=g_b;  end  // GAME (outside diag quadrant)
     else if (vc<12'd20)      begin vid_r<=cbr; vid_g<=cbg; vid_b<=cbb; end
     else if (live_col)       begin vid_r<=8'hFF; vid_g<=8'hFF; vid_b<=8'hFF; end
     else if (in_status)      begin  // derailed=red, running=green
