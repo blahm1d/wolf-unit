@@ -137,6 +137,7 @@ module wolf_memsys
   output logic        erase_busy,
 
   // Observability
+  output logic        vram_wr_busy,  // VRAM write path draining (accept-level) -> DPYSTRT flip gate
   output logic        blit_busy
 `ifdef YM_EXT_RD
   // CPU read-only external port (gfx/ROM in SDRAM) — exposed to the top controller.
@@ -234,6 +235,7 @@ module wolf_memsys
   wire  dma_fb_ack = 1'b1;
   wire  dma_wr_busy = 1'b0;          // BRAM: fb_ack already means committed
 `endif
+  assign vram_wr_busy = dma_wr_busy;  // expose to wolf_top -> wolf_video DPYSTRT flip gate
 
   wolf_mem #(
     .ROM_WORDS(ROM_WORDS), .ROM_PROG_OFF(ROM_PROG_OFF), .RAM_WORDS(RAM_WORDS),

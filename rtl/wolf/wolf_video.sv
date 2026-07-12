@@ -76,6 +76,7 @@ module wolf_video
   // only 0 (buffer A) or 256 (buffer B) — the double-buffer swap. Latched at the
   // start of each vertical blank so it is stable for the whole frame.
   input  logic [FB_ADDR_W-1:0] disp_row0,
+  input  logic                 wr_busy,   // VRAM write path draining -> gate the flip (commit-timing)
 
   // Frame-buffer read (registered, 1-clk latency): word address -> videoram word.
   output logic [FB_ADDR_W-1:0] vram_raddr,
@@ -100,14 +101,23 @@ module wolf_video
   logic        s0_de, s0_hs, s0_vs, s0_hb, s0_vb;
   logic [11:0] s0_x, s0_y;
 
-  // per-frame latched display base (double-buffer). Latch at the entry to vblank
-  // (same instant vblank_irq pulses) so the whole visible frame uses one base,
-  // exactly as the 34010 loads DPYADR<-DPYSTRT at VSBLNK (tms34010.cpp:1030-1035).
-  logic [FB_ADDR_W-1:0] base_row;
+  // per-frame latched display base (double-buffer). GATED FLIP (2026-07-12, commit-timing fix):
+  // capture DPYSTRT at vblank entry but DON'T apply it until the VRAM write path has drained
+  // (wr_busy low) AND a settle window covering the HPS posted-write LAND (accept != land -- the
+  // DDRAM bus has no write-response). Serviced across vblank (~2ms of idle ce_pix), so the OLD
+  // (valid) frame keeps showing until the new back-buffer's writes have LANDED -> kills the
+  // top-of-screen tear where scanout reads the flipped buffer before its writes committed (the
+  // desert-stage top-corrupt/bottom-clean gradient + empty select portraits). Once per frame, in
+  // the video domain -> zero per-blit CPU cost (no pump starvation).
+  localparam [7:0] FLIP_SETTLE = 8'd128;   // ce_pix cycles held after wr_busy drops (~16us; << vblank)
+  logic [FB_ADDR_W-1:0] base_row, disp_row0_pend;
+  logic        flip_armed;
+  logic [7:0]  flip_settle;
 
   always_ff @(posedge clk) begin
     if (rst) begin
       hc <= '0; vc <= '0; vblank_irq <= 1'b0; base_row <= '0;
+      disp_row0_pend <= '0; flip_armed <= 1'b0; flip_settle <= FLIP_SETTLE;
     end else if (ce_pix) begin
       vblank_irq <= 1'b0;
       if (hc == H_TOTAL-1) begin
@@ -116,11 +126,19 @@ module wolf_video
         else begin
           vc <= vc + 12'd1;
           if (vc == V_ACT-1) begin
-            vblank_irq <= 1'b1;         // entering vblank
-            base_row   <= disp_row0;    // latch the frame's display base here
+            vblank_irq     <= 1'b1;         // entering vblank
+            disp_row0_pend <= disp_row0;    // capture the flip target -- do NOT apply yet
+            flip_armed     <= 1'b1;         // arm the gated flip
+            flip_settle    <= FLIP_SETTLE;
           end
         end
       end else hc <= hc + 12'd1;
+      // gated flip service: commit base_row only once writes have drained + settled
+      if (flip_armed) begin
+        if (wr_busy)                flip_settle <= FLIP_SETTLE;          // still draining -> reload
+        else if (flip_settle != 8'd0) flip_settle <= flip_settle - 8'd1;// count the accept->land settle
+        else begin base_row <= disp_row0_pend; flip_armed <= 1'b0; end   // LANDED -> apply the flip
+      end
     end
   end
 

@@ -32,6 +32,7 @@ module wolf_video_top
   input  logic        rst,
   input  logic        ce_pix,
   input  logic [FB_ADDR_W-1:0] disp_row0,   // 34010 DPYSTRT-derived display base row (0 for first flash)
+  input  logic        wr_busy,              // VRAM write path draining -> gate the double-buffer flip
   // palette read (15-bit index -> xRGB1555, to the emu's palette BRAM; 1-clk registered)
   output logic [14:0] pal_raddr,
   input  logic [15:0] pal_rdata,
@@ -54,7 +55,7 @@ module wolf_video_top
     .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP),
     .COL_TAP(COL_TAP)
   ) u_video (
-    .clk(clk), .rst(rst), .ce_pix(ce_pix), .disp_row0(disp_row0),
+    .clk(clk), .rst(rst), .ce_pix(ce_pix), .disp_row0(disp_row0), .wr_busy(wr_busy),
     .vram_raddr(vram_raddr), .vram_rdata(vram_rdata),
     .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
     .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),

@@ -246,6 +246,7 @@ module wolf_top
   assign DDRAM_DIN=64'd0;  assign DDRAM_BE=8'd0;       assign DDRAM_WE=1'b0;
 `endif
   logic        erase_busy, blit_busy;
+  logic        vram_wr_busy;   // VRAM write path draining (from memsys) -> DPYSTRT flip gate
   // palette write-tap (wolf: 15-bit palette index, 32768-color)
   logic        palv_we_a, palv_we_b; logic [14:0] palv_aa, palv_ba; logic [15:0] palv_awd, palv_bwd;
 
@@ -287,7 +288,7 @@ module wolf_top
     // must tie the trigger off; else a full sweep wipes VRAM with pattern rows 510/511 AND steals
     // SDRAM bandwidth EVERY vblank (scanout-starvation class). Matches all 4 wolf TBs.
     .erase_start(1'b0), .erase_row0(9'd0), .erase_lines(10'd0),
-    .erase_busy(erase_busy), .blit_busy(blit_busy),
+    .erase_busy(erase_busy), .blit_busy(blit_busy), .vram_wr_busy(vram_wr_busy),
     // external gfx/ROM read (CPU gfx window) — serves BOTH gfx (empty, deferred) AND prog ROM
     .cpu_gfx_rd(cgfx_rd), .cpu_gfx_raddr(cgfx_addr), .cpu_gfx_rdata(cgfx_data), .cpu_gfx_rack(cgfx_ack),
     .cpu_gfx_is_rom(cgfx_is_rom),
@@ -332,6 +333,7 @@ module wolf_top
     // tms34010.cpp:1150-1152); the game flips 0xFFFC<->0xEFFC per frame = base row
     // 0<->256 (wolf_video.sv:30 measured). wolf_video latches it at vblank entry.
     .disp_row0(19'((dpystrt_w ^ 16'hfffc) >> 4)),   // (was hardcoded row0)
+    .wr_busy(vram_wr_busy),   // gate the double-buffer flip until VRAM writes drain (commit-timing)
     .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
     .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
@@ -581,21 +583,26 @@ module wolf_top
   // STARVATION: does the core ISSUE as many blits/frame as MAME (golden: select 136 avg / 200
   // peak, fight 90/142)? Count blit_busy edges/frame: rising = blit trigger (issued), falling =
   // blit commit-complete. Reset+latch each frame at vblank_irq; track PEAK across frames.
-  //   row1 dbg_culprit_pc    = {trig_peak[15:0], cmpl_peak[15:0]}  <- PEAK issued|completed / frame
-  //   row2 dbg_culprit_instr = trig_last[15:0]                     <- live last-frame triggers
-  //   row3 dbg_derail_pc     = trig_total[31:0]                    <- running total triggers
-  // ON CAB: navigate to SELECT, read row1 hi16. ~00C8 (200) => core issues all blits => NOT
-  // starvation (bug is downstream write/scanout). << 200 (e.g. ~0030) => STARVATION (pump fix).
-  logic        blit_busy_q;
-  logic [15:0] trig_frame, cmpl_frame, trig_peak, cmpl_peak, trig_last;
+  //   row1 dbg_culprit_pc    = {trig_peak[15:0], cmpl_peak[15:0]}   <- PEAK issued|completed /frame
+  //   row2 dbg_culprit_instr = {trig_last[7:0], cmpl_last[7:0]}     <- LIVE issued|completed /frame
+  //   row3 dbg_derail_pc     = {blit_busy_now,7'0,trig_total[23:0]} <- busy-now flag + running total
+  // FIX 2026-07-12: vblank_irq is a MULTI-CYCLE level on clk (ce_pix-wide) -> the old `if(vblank_irq)`
+  // re-latched trig_last every cycle it was high, clobbering it to 0 after the first (reset) cycle.
+  // Edge-detect it so the per-frame latch fires ONCE. row2 now carries the live per-frame rate: read
+  // it DURING a fight -- ~8C/5A (140/90) => not starved (commit-timing); ~00/00 or busy_now stuck =>
+  // the CPU is stalled on the write path (starvation/wedge). Peak (row1) survives the old bug (0>peak
+  // is false) so 199|199 is trustworthy = the core CAN do ~200 somewhere (select).
+  logic        blit_busy_q, vblank_q;
+  logic [15:0] trig_frame, cmpl_frame, trig_peak, cmpl_peak;
+  logic [7:0]  trig_last, cmpl_last;
   logic [31:0] trig_total;
   always_ff @(posedge clk) begin
     if (core_rst_sys) begin
-      blit_busy_q<=1'b0; trig_frame<=16'd0; cmpl_frame<=16'd0;
-      trig_peak<=16'd0; cmpl_peak<=16'd0; trig_last<=16'd0; trig_total<=32'd0;
+      blit_busy_q<=1'b0; vblank_q<=1'b0; trig_frame<=16'd0; cmpl_frame<=16'd0;
+      trig_peak<=16'd0; cmpl_peak<=16'd0; trig_last<=8'd0; cmpl_last<=8'd0; trig_total<=32'd0;
       dbg_derailed<=1'b0; dbg_culprit_pc<=32'd0; dbg_culprit_instr<=16'd0; dbg_derail_pc<=32'd0;
     end else begin
-      blit_busy_q <= blit_busy;
+      blit_busy_q <= blit_busy; vblank_q <= vblank_irq;
       if (blit_busy & ~blit_busy_q) begin                // rising edge = blit TRIGGER (issued)
         if (trig_frame != 16'hFFFF) trig_frame <= trig_frame + 16'd1;
         if (trig_total != 32'hFFFFFFFF) trig_total <= trig_total + 32'd1;
@@ -603,16 +610,16 @@ module wolf_top
       if (~blit_busy & blit_busy_q) begin                // falling edge = blit COMMIT-complete
         if (cmpl_frame != 16'hFFFF) cmpl_frame <= cmpl_frame + 16'd1;
       end
-      if (vblank_irq) begin                              // per-frame: latch + track peak + reset
-        trig_last <= trig_frame;
+      if (vblank_irq & ~vblank_q) begin                  // RISING edge only: latch ONCE per frame
+        trig_last <= trig_frame[7:0]; cmpl_last <= cmpl_frame[7:0];
         if (trig_frame > trig_peak) trig_peak <= trig_frame;
         if (cmpl_frame > cmpl_peak) cmpl_peak <= cmpl_frame;
         trig_frame <= 16'd0; cmpl_frame <= 16'd0;
       end
       dbg_derailed      <= 1'b0;                          // status GREEN (unused here)
-      dbg_culprit_pc    <= {trig_peak, cmpl_peak};        // row1: PEAK triggers | PEAK completes /frame
-      dbg_culprit_instr <= trig_last;                     // row2: live last-frame triggers
-      dbg_derail_pc     <= trig_total;                    // row3: running total triggers
+      dbg_culprit_pc    <= {trig_peak, cmpl_peak};        // row1: PEAK issued | PEAK completed /frame
+      dbg_culprit_instr <= {trig_last, cmpl_last};        // row2: LIVE issued | completed /frame
+      dbg_derail_pc     <= {blit_busy, 7'd0, trig_total[23:0]};  // row3: busy-now flag + total
     end
   end
 `else
