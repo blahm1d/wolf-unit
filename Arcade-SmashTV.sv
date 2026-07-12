@@ -255,6 +255,12 @@ wire [7:0] ov_r, ov_g, ov_b; wire ov_hs, ov_vs, ov_hb, ov_vb, ov_de;
     `define DIAG_BOOT
   `endif
 `endif
+// DIAG_FLIP (blit-busy vs DPYSTRT-flip race) rides the DIAG_BOOT overlay too — auto-enable it.
+`ifdef DIAG_FLIP
+  `ifndef DIAG_BOOT
+    `define DIAG_BOOT
+  `endif
+`endif
 `ifdef DIAG_BOOT
 wire [7:0] av_r = ov_r, av_g = ov_g, av_b = ov_b;
 wire       av_hs = ov_hs, av_vs = ov_vs, av_hb = ov_hb, av_vb = ov_vb;
@@ -548,6 +554,11 @@ smashtv_diag2_overlay u_diag2 (
 	// (both ticking = read paths live)}.
 	.culprit_instr(gfx_push_cnt[25:10]),
 	.derail_pc({gfx_idx_seen, dbg_gfx_wbeats[25:10], dbg_gfx_srd[3:0], dbg_gfx_cgrd[3:0]}),
+`elsif DIAG_FLIP
+	// FLIP-race: row2 = {13'd0, raced_sticky, busy_ever, blit_busy_now};
+	//   row3 = busy_total (free-running blit_busy-high cycle count; 00000000 = blit_busy STUCK LOW).
+	.culprit_instr(dbg_culprit_instr),
+	.derail_pc(dbg_derail_pc),
 `else
 	.culprit_instr(dbg_iol_wrs[19:4]), .derail_pc(dl_diag),
 `endif

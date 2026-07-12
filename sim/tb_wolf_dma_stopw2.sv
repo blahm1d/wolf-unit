@@ -37,7 +37,7 @@ module tb_wolf_dma_stopw2;
     .reg_we(reg_we), .reg_addr(reg_addr), .reg_wdata(reg_wdata), .reg_rdata(reg_rdata),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
     .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(1'b1),
-    .busy(busy), .blit_irq(blit_irq), .dma_palette(dma_palette));
+    .wr_busy(1'b0), .busy(busy), .blit_irq(blit_irq), .dma_palette(dma_palette));
 
   // slow src stub: LAT-cycle latency per byte; ERRORS if a held req is dropped pre-ack
   localparam int LAT = 12;

@@ -556,6 +556,54 @@ module wolf_top
   //   row4 (overlay live PC) = where the CPU is NOW
   //   status: GREEN = running / not derailed (if PC advances in-region, CPU runs -> video bug);
   //           RED   = derailed (rows 2/3 show the death site).
+`ifdef DIAG_FLIP
+  // ---- FLIP-RACE diagnostic (+define+DIAG_FLIP) — reuses the DIAG_BOOT overlay verbatim ----
+  // Blit engine + scanout are proven correct in sim; the remaining suspect is the double-buffer
+  // page-flip racing uncommitted DDR3 writes. blit_busy is COMMIT-GATED (held high until the
+  // write path drains). So blit_busy HIGH at the DPYSTRT flip = the game flipped WHILE the
+  // blitter was still committing = the empty-rectangle race. Overlay read-off (attract demo
+  // exercises the double-buffer, no input needed):
+  //   status: RED  = at least one DPYSTRT flip happened while blit_busy was high (RACE CONFIRMED)
+  //           GREEN = every flip saw blit_busy low (handshake holds -> bug is elsewhere/commit)
+  //   row1 dbg_culprit_pc    = {raced_flips[15:0], total_flips[15:0]}
+  //   row2 dbg_culprit_instr = max blit_busy cycles in one frame (commit load; 0 = blitter idle)
+  //   row3 dbg_derail_pc     = {busy_cyc_max[15:0], 15'd0, blit_busy_now}
+  // v2: free-running, vblank-INDEPENDENT busy count + sticky busy_ever. v1 gated busy_cyc_max on the
+  // vblank_irq edge -> read 0 whether blit_busy was stuck-low OR just never sampled (ambiguous). Now
+  // "does blit_busy EVER pulse?" is unambiguous. Overlay read-off (attract demo, no input):
+  //   status: RED = a DPYSTRT flip caught blit_busy high (race) / GREEN = no such flip
+  //   row1 = {raced_flips[31:16], total_flips[15:0]}
+  //   row2 = flags: bit0 = blit_busy NOW, bit1 = busy_ever (EVER high), bit2 = raced_sticky
+  //          -> 0000 = blit_busy NEVER high (stuck-low; game never waits = the bug); 0002+ = it pulses
+  //   row3 = busy_total = free-running count of blit_busy-high cycles (0 = stuck low)
+  logic [15:0] dpystrt_q2, total_flips, raced_flips;
+  logic        raced_sticky, busy_ever;
+  logic [31:0] busy_total;
+  always_ff @(posedge clk) begin
+    if (core_rst_sys) begin
+      dpystrt_q2<=16'hFFFC; total_flips<=16'd0; raced_flips<=16'd0; raced_sticky<=1'b0;
+      busy_ever<=1'b0; busy_total<=32'd0;
+      dbg_derailed<=1'b0; dbg_culprit_pc<=32'd0; dbg_culprit_instr<=16'd0; dbg_derail_pc<=32'd0;
+    end else begin
+      dpystrt_q2 <= dpystrt_w;
+      if (dpystrt_w != dpystrt_q2) begin                 // DPYSTRT double-buffer flip (page swap)
+        if (total_flips != 16'hFFFF) total_flips <= total_flips + 16'd1;
+        if (blit_busy) begin
+          if (raced_flips != 16'hFFFF) raced_flips <= raced_flips + 16'd1;
+          raced_sticky <= 1'b1;
+        end
+      end
+      if (blit_busy) begin
+        busy_ever <= 1'b1;
+        if (busy_total != 32'hFFFFFFFF) busy_total <= busy_total + 32'd1;
+      end
+      dbg_derailed      <= raced_sticky;
+      dbg_culprit_pc    <= {raced_flips, total_flips};
+      dbg_culprit_instr <= {13'd0, raced_sticky, busy_ever, blit_busy};
+      dbg_derail_pc     <= busy_total;
+    end
+  end
+`else
   logic [1:0]  rd_cnt;
   logic        ack_q;
   logic        d_started;
@@ -582,5 +630,6 @@ module wolf_top
       end
     end
   end
+`endif
 endmodule
 `default_nettype wire

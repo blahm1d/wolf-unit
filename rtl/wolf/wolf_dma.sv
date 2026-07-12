@@ -103,6 +103,14 @@ module wolf_dma
   input  logic        fb_ack,        // write accepted. Tie 1'b1 for BRAM; the
                                      // SDRAM path drives it multi-cycle so the
                                      // blitter self-paces (yunit_dma pattern).
+  // HANDSHAKE FIX (2026-07-11): fb_ack means "write ACCEPTED into the DDR3 write-FIFO", NOT
+  // "committed to VRAM". The game (NBA Hangtime MAIN.ASM:641 dirqdraw + UNZIP.ASM:217
+  // movie_waitdma) WAITS for DMACTRL bit15/blit_irq before flipping the page, so a "done" that
+  // fires while the FIFO is still draining -> the game flips a half-written page (cab: fights
+  // draw incomplete, no characters). wr_busy = the write path is still draining (c_busy from
+  // stv_vram_ddr_top). Hold busy + defer blit_irq until it clears => "done" means COMMITTED.
+  // Tie 1'b0 for BRAM (instant commit).
+  input  logic        wr_busy,
 
   // Status
   output logic        busy,          // live COMMAND bit15 as seen by the CPU
@@ -444,7 +452,9 @@ module wolf_dma
       S_SAMUL0:  state_n = S_SAMUL1;               // reg w3p_r
       S_SAMUL1:  state_n = S_SAAPP;                // reg w3adv_r
       S_SAAPP:   state_n = S_SACHK;
-      S_DONE:    if (trig_w) state_n = S_SETUP; else state_n = S_IDLE;
+      S_DONE:    if (wr_busy)      state_n = S_DONE;    // hold: writes still draining to VRAM
+                 else if (trig_w) state_n = S_SETUP;
+                 else             state_n = S_IDLE;
       default:   state_n = S_IDLE;
     endcase
 
@@ -738,7 +748,10 @@ module wolf_dma
         end
 
         // ---- completion (dma_done :624-628) ---------------------------------
-        S_DONE: begin
+        // GATED on the write path being drained: while wr_busy, hold busy_r=1 (COMMAND bit15
+        // stays set) and DON'T assert blit_irq, so the game's DMACTRL/dirqdraw wait blocks until
+        // VRAM is actually written. Fires exactly once when the FIFO drains (wr_busy falls).
+        S_DONE: if (!wr_busy) begin
           busy_r   <= 1'b0;   // COMMAND bit15 -> 0 (stored bit cleared below)
           blit_irq <= 1'b1;   // m_dma_irq_cb(ASSERT_LINE) (:627)
         end

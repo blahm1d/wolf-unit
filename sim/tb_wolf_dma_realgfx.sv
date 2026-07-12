@@ -45,7 +45,7 @@ module tb_wolf_dma_realgfx;
     .reg_we(reg_we), .reg_addr(reg_addr), .reg_wdata(reg_wdata), .reg_rdata(reg_rdata),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
     .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(fb_ack),
-    .busy(busy), .blit_irq(blit_irq), .dma_palette(dma_palette)
+    .wr_busy(1'b0), .busy(busy), .blit_irq(blit_irq), .dma_palette(dma_palette)
   );
 
   // ---- REAL gfx ROM (sim/build/umk3_gfx.hex, 32MB, byte-per-line hex) ------------------

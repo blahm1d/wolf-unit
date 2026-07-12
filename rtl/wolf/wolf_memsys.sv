@@ -229,8 +229,10 @@ module wolf_memsys
 `ifdef USE_SDRAM_VRAM
   logic mem_fb_ack;
   wire  dma_fb_ack = mem_fb_ack;
+  logic dma_wr_busy;                 // VRAM write path draining (from wolf_mem) -> gates blit "done"
 `else
   wire  dma_fb_ack = 1'b1;
+  wire  dma_wr_busy = 1'b0;          // BRAM: fb_ack already means committed
 `endif
 
   wolf_mem #(
@@ -260,6 +262,7 @@ module wolf_memsys
 `endif
 `ifdef USE_SDRAM_VRAM
     , .fb_ack(mem_fb_ack)
+    , .fb_wr_busy(dma_wr_busy)
     , .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack)
 `ifdef USE_DDR3_VRAM
     , .sdram_por(sdram_por)
@@ -288,6 +291,7 @@ module wolf_memsys
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
     .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
     .fb_ack(dma_fb_ack),   // SDRAM: wolf_mem.fb_ack (blitter self-paces); BRAM: 1'b1
+    .wr_busy(dma_wr_busy), // blit "done" waits for the write path to commit (not just accept)
     .busy(blit_busy), .blit_irq(int1), .dma_palette(dma_palette)   // P0016: -> LINT1
   );
 

@@ -41,13 +41,14 @@ module tb_wolf_replay_contend;
   logic [15:0] reg_rdata;
   logic        src_req;  logic [31:0] src_addr;  logic [7:0] src_data;  logic src_ack;
   logic        fb_we;    logic [FB_ADDR_W-1:0] fb_addr;  logic [15:0] fb_wdata;  logic fb_ack;
-  logic        busy, blit_irq;
+  logic        busy, blit_irq;  logic vram_wr_busy;   // handshake: write path draining -> blit holds "done"
   logic [15:0] dma_palette;
   wolf_dma u_dma (
     .clk(clk), .rst(rst),
     .reg_we(reg_we), .reg_addr(reg_addr), .reg_wdata(reg_wdata), .reg_rdata(reg_rdata),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
     .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(fb_ack),
+    .wr_busy(vram_wr_busy),
     .busy(busy), .blit_irq(blit_irq), .dma_palette(dma_palette));
 
   // ---- A side: REAL stv_vram_ddr_top — fb writes from the dma + raster scanout ----------
@@ -62,7 +63,7 @@ module tb_wolf_replay_contend;
     .clk(clk), .rst(rst), .sdram_por(sdram_por),
     .req(1'b0), .we(1'b0), .widx(28'd0), .boff(4'd0), .sz(6'd0), .wd(32'd0),
     .videobank(1'b0), .dma_palette(dma_palette), .rdata(va_rdata), .done(va_done),
-    .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(fb_ack),
+    .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(fb_ack), .wr_busy(vram_wr_busy),
     .erase_start(1'b0), .erase_row0(9'd0), .erase_lines(10'd0), .erase_busy(erase_busy),
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
     .ddram_addr(va_addr), .ddram_burstcnt(va_bc), .ddram_rd(va_rd), .ddram_we(va_we),
