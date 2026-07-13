@@ -65,6 +65,41 @@ correlate: both absent classes (portraits ~11.3–11.4 MiB gfx-ROM byte offset; 
 ~12.3–12.9 MiB) source from a **lower gfx-ROM address window** than everything that renders
 (≥14.06 MiB, or fills/CPU-direct writes). Untested — a plausible next lead, not a proof.
 
+## ◆ 2026-07-13 DEEPER AUDIT — fault cornered to the SILICON-ONLY gfx-READ path (sim green, cab black)
+A cross-checked 3-agent sim/static audit (prompted by an STV-session "source-data" lead) settled the
+surviving leads with NUMBERS. Net: **source data, blit engine, scale, and command-decode are ALL
+exonerated — the fault is in a path sim cannot model, i.e. the runtime DDR3 gfx READ on silicon.**
+- **SOURCE DATA byte-EXACT → "source absent" REFUTED.** The assembled/interleaved 32MB gfx is
+  byte-for-byte identical to the MAME golden across **all 4,194,304 bytes of group2 AND group3**
+  (0 mismatches, +40k random interleave-transform samples). Portraits (group2, 11.31 MiB) and
+  fighters (group3, 12.30 MiB) have present, nonzero, correctly-placed data — and the RENDERING
+  marble (group3, 15.86 MiB) is the **same four physical chips** (u121-u118) as the absent fighters,
+  proving group3 is resident + correctly addressed. The gfx ROM/interleave/MRA/hole-skip are correct.
+- **BLIT ENGINE EXONERATED.** portrait + fighter + marble all render **bit-exact** through the composed
+  RTL gate (`tb_wolf_dma_ddr3_realgfx`) against the real 32MB gfx (2340/3545/9452 writes, 0 mismatch).
+  The engine correctly renders the very fighter that is absent on the cab.
+- **SCALE REFUTED.** Every captured blit (absent AND present) is UNSCALED (xstep=ystep=0x100,
+  2163/2163). The −0.65ns worst timing path (`ix→Mult3`, the scale multiply) is a functional
+  FALSE-PATH for unscaled blits (the o_r mux selects the plain-add leg) — it cannot cause the symptom.
+  (It IS a real latent risk for SCALED/zoom blits — fatalities/finishers — see the `sdram.sdc` §DMA
+  timing-debt note; deferred, symptom-irrelevant. The `sdram.sdc:90/92` er_row empty-collection
+  warnings are EXPECTED — autoerase is disabled by design, not a bug.)
+- **COMMAND-DECODE REFUTED as a unified cause.** Fighter is command-IDENTICAL to the rendering marble
+  (bpp6, bit7-skip, bit6=0, LRSKIP=0, unscaled) — differing ONLY in source SAG.
+→ **CONCLUSION: classic "sim green, cab black" (doctrine §6). Data resident + engine correct + write/
+  scanout exonerated, yet sprites absent ⇒ the fault is the real silicon DDR3 gfx-READ path**
+  (wolf_gfx_ddr_top read side + line cache + wolf_ddr3_arb) returning wrong/zero bytes for the absent
+  SAG windows under real timing/contention — the ONE gfx-specific path the idealized sim DDR3 model
+  does not reproduce. **`Arcade-UMK3_portrait6b.rbf` is the built, decisive discriminator**: portraits
+  are mode-2 (write-nonzero) → if the blit reads zero gfx on silicon it writes NOTHING → row1
+  (portrait_nz_total) stays ~0 ⇒ CONFIRMS silicon gfx-read fault; row1 climbs ⇒ written-but-lost
+  (would re-open the exonerated write/scanout). **NEXT after that read: a gfx-source-READ diagnostic**
+  — `wolf_gfx_ddr_top` already has `grp_read/grp_nz/g4_cksum` taps; re-point them at the portrait
+  (group2) + fighter (group3-low) SAGs and capture the actual BYTES the blitter reads back on silicon
+  vs the MAME golden at those addresses. Note the 4MB-region (`src_qaddr[24:22]`) granularity CANNOT
+  separate fighter (group3-low) from marble (group3-high) — both are region 3; the read-back diag must
+  capture the actual returned bytes at the specific SAG, not just the region mask.
+
 **Corrected reference numbers for future instrumentation** (replace all 07-12 figures):
 - Char-select portrait-class (bit6-qualified): **22 blits / 51,479 writes/frame** steady (not
   "8 portraits / 18,720" — that was the first 8 lines of a 68-blit dump).

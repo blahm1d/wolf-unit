@@ -101,6 +101,16 @@ set_multicycle_path -hold -end 1 \
 # is bubbled by clip_gap in wolf_dma.sv (advance every OTHER cycle) — so multicycle 2
 # is safe by construction, same pattern as the a_q/er_row/regf relaxations here.
 # Scoped tightly: ONLY the ix/xstep_c -> o_r chain; pix_remain/state/fb_addr stay 1-cycle.
+# TIMING-DEBT FOLLOW-UP (2026-07-13 audit, SCALED-blit only — NOT the absent-sprites symptom):
+# the current netlist's worst setup path is `ix[3] -> Mult3~264` (-0.654ns @100C), the DSP
+# multiplier internal register on the SCALE leg (dx_w*bpp_c). This `-to o_r[*]` constraint does
+# NOT cover a path ending at the Mult3 DSP register, so it stays unrelaxed. It is a functional
+# FALSE-PATH for unscaled blits (the o_r mux selects the plain-add leg; every captured UMK3 blit
+# is unscaled), so it CANNOT cause the absent portraits/fighters. It WOULD corrupt SCALED/zoom
+# blits (fatalities, finishers) at the slow 100C corner. Proper fix (deferred, needs care):
+# multicycle/false-path the ix/xstep_c -> Mult3* DSP endpoints too, or pipeline the scale multiply.
+# Do NOT just widen the o_r glob — the stale timing_debt_paths.txt showed o_r~Duplicate endpoints
+# but the live netlist registers the multiply at Mult3, a different endpoint.
 set_multicycle_path -setup -end 2 \
   -from [get_registers {*u_sys|u_dma|ix[*] *u_sys|u_dma|xstep_c[*]}] \
   -to   [get_registers {*u_sys|u_dma|o_r[*]}]
