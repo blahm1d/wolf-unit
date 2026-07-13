@@ -641,38 +641,70 @@ module wolf_top
   // steady char-select). Still lacks destination-address instrumentation (dbg_fb_addr is wired but
   // unused here) -- splitting by dbg_fb_addr[17] (buffer half) is the recommended NEXT diag, not done
   // in this build.
-  //   row1 dbg_culprit_pc    = portrait_nz_total -- running NON-ZERO portrait fb writes. climbs to
-  //        millions => portraits ARE written (loss is downstream of this accept point); stays ~0 =>
-  //        the portrait blit engine itself outputs nothing (upstream of fb_we).
-  //   row2 dbg_culprit_instr = portrait_nz_peak -- peak non-zero portrait writes/frame; vs MAME 51,479.
-  //   row3 dbg_derail_pc     = portrait_tot_total -- running TOTAL portrait fb writes (incl transparent).
+  // READ+WRITE COMBINED (2026-07-13, STV src-byte-latch technique folded in): the deeper audit proved
+  // source DATA byte-exact + engine bit-exact in sim, cornering the fault to the SILICON gfx-READ path.
+  // This measures BOTH sides of a portrait (bit6) blit in ONE flash: what the DDR3 gfx read RETURNS
+  // (src_ack/src_data, tapped at wolf_top) and whether the engine WRITES (fb_we/ack). src_* are the
+  // wolf_top-level gfx-read wires (this file:212) shared by wolf_dma + wolf_gfx_ddr_top -> src_data at
+  // src_ack IS the byte the silicon DDR3 gfx path returned. Reuses the 3 existing overlay ports (no new
+  // top-level port -> no diag/loopback-top port-sync break) and the single DIAG_FLIP macro.
+  //   row1 dbg_culprit_pc    = {srd_nz_peak[15:0], srd_tot_peak[15:0]} -- READ side, per-frame peak of
+  //        source bytes returned during portrait blits. CAVEAT (STV, banked in [[lessons_scene_identity_goldens]]):
+  //        "nz<<tot" is NOT a root-cause signal by itself -- source gfx legitimately contains transparent
+  //        (zero) bytes, so a HEALTHY blit's nz/tot ratio is graphic-dependent. Compare to the MAME GOLDEN
+  //        ratio, not to tot. GOLDEN for THESE char-select portraits = 99.9% nonzero (measured over their
+  //        source footprints in umk3_gfx.hex -- they are fully OPAQUE dense 7bpp, so the healthy read is
+  //        nz~=tot with a WIDE clean gap to broken). READ: srd_nz ~= srd_tot (~99.9%) => gfx read returns
+  //        REAL data => read FINE, look downstream/write. srd_nz ~0 (ratio << 99.9%) => silicon gfx read
+  //        returns ZEROS for portrait SAGs => ROOT CAUSE = gfx-read path (the cornered suspect). NOTE: if
+  //        ever armed on FIGHTERS (bit7-skip-compressed, real transparent runs) the golden ratio is far
+  //        below 99.9% and graphic-specific -- MUST capture the per-blit golden then, don't reuse this number.
+  //   row2 dbg_culprit_instr = {src_addr_cap[7:0], srcb[7:0]} -- STV single-byte latch: the first source
+  //        byte (low 8b) of a portrait blit + low byte of its source address (high 8b), spot-check vs the
+  //        MAME golden byte at that SAG (portrait grp2 window is nonzero structured data, not 00/FF).
+  //   row3 dbg_derail_pc     = portrait_nz_total -- WRITE side (portrait6b's metric): running NON-ZERO
+  //        portrait fb writes. climbs => engine emits pixels; stays ~0 => engine outputs nothing (which,
+  //        with a healthy row1 READ, would mean the mode-2 write-nonzero saw good source but wrote 0 --
+  //        contradiction, reopens engine; with a dead row1 READ, confirms read-starved engine).
+  //   row4 (overlay live PC) = CPU liveness.
   logic        cur_portrait;
   logic [15:0] portrait_nz_frame, portrait_nz_peak;
-  logic [31:0] portrait_nz_total, portrait_tot_total;
+  logic [31:0] portrait_nz_total;
+  logic [15:0] srd_nz_frame, srd_tot_frame, srd_nz_peak, srd_tot_peak;   // READ-side (gfx src) counters
+  logic [7:0]  srcb, src_addr_cap;  logic srcb_pend;                     // STV single-byte latch
   logic        vblk_qf;
   always_ff @(posedge clk) begin
     if (core_rst_sys) begin
-      cur_portrait<=1'b0; portrait_nz_frame<=16'd0; portrait_nz_peak<=16'd0;
-      portrait_nz_total<=32'd0; portrait_tot_total<=32'd0; vblk_qf<=1'b0;
+      cur_portrait<=1'b0; portrait_nz_frame<=16'd0; portrait_nz_peak<=16'd0; portrait_nz_total<=32'd0;
+      srd_nz_frame<=16'd0; srd_tot_frame<=16'd0; srd_nz_peak<=16'd0; srd_tot_peak<=16'd0;
+      srcb<=8'd0; src_addr_cap<=8'd0; srcb_pend<=1'b0; vblk_qf<=1'b0;
       dbg_derailed<=1'b0; dbg_culprit_pc<=32'd0; dbg_culprit_instr<=16'd0; dbg_derail_pc<=32'd0;
     end else begin
       vblk_qf <= vblank_irq;
       if (dbg_blit_trig) cur_portrait <= dbg_blit_cmd[6];   // bit6 = LRSKIP-split = the verified portrait signature
-      if (dbg_fb_we && dbg_fb_ack && cur_portrait) begin     // ACCEPTED fb write from a bit6 (portrait) blit
-        if (portrait_tot_total != 32'hFFFFFFFF) portrait_tot_total <= portrait_tot_total + 32'd1;
-        if (dbg_fb_wdata != 16'd0) begin
-          if (portrait_nz_frame != 16'hFFFF) portrait_nz_frame <= portrait_nz_frame + 16'd1;
-          if (portrait_nz_total != 32'hFFFFFFFF) portrait_nz_total <= portrait_nz_total + 32'd1;
-        end
+      // WRITE side: accepted non-zero fb write from a portrait blit
+      if (dbg_fb_we && dbg_fb_ack && cur_portrait && (dbg_fb_wdata != 16'd0)) begin
+        if (portrait_nz_frame != 16'hFFFF) portrait_nz_frame <= portrait_nz_frame + 16'd1;
+        if (portrait_nz_total != 32'hFFFFFFFF) portrait_nz_total <= portrait_nz_total + 32'd1;
       end
+      // READ side: source bytes the DDR3 gfx path returns DURING a portrait blit (src_ack pulses once/byte)
+      if (cur_portrait && src_ack) begin
+        if (srd_tot_frame != 16'hFFFF) srd_tot_frame <= srd_tot_frame + 16'd1;
+        if ((src_data != 8'd0) && (srd_nz_frame != 16'hFFFF)) srd_nz_frame <= srd_nz_frame + 16'd1;
+      end
+      // STV single-byte latch: arm on a portrait trigger, capture the first source byte (blits serialize)
+      if (dbg_blit_trig && dbg_blit_cmd[6]) srcb_pend <= 1'b1;
+      if (src_ack && srcb_pend) begin srcb <= src_data; src_addr_cap <= src_addr[7:0]; srcb_pend <= 1'b0; end
       if (vblank_irq & ~vblk_qf) begin
         if (portrait_nz_frame > portrait_nz_peak) portrait_nz_peak <= portrait_nz_frame;
-        portrait_nz_frame <= 16'd0;
+        if (srd_nz_frame  > srd_nz_peak ) srd_nz_peak  <= srd_nz_frame;
+        if (srd_tot_frame > srd_tot_peak) srd_tot_peak <= srd_tot_frame;
+        portrait_nz_frame <= 16'd0; srd_nz_frame <= 16'd0; srd_tot_frame <= 16'd0;
       end
-      dbg_derailed      <= 1'b0;                          // status GREEN
-      dbg_culprit_pc    <= portrait_nz_total;             // row1: running NON-ZERO portrait fb writes
-      dbg_culprit_instr <= portrait_nz_peak;               // row2: peak non-zero portrait writes/frame (vs 51,479)
-      dbg_derail_pc     <= portrait_tot_total;             // row3: running TOTAL portrait fb writes
+      dbg_derailed      <= 1'b0;                              // status GREEN
+      dbg_culprit_pc    <= {srd_nz_peak, srd_tot_peak};       // row1: READ nz|tot per frame (the discriminator)
+      dbg_culprit_instr <= {src_addr_cap, srcb};              // row2: sample source addr-low | byte
+      dbg_derail_pc     <= portrait_nz_total;                 // row3: WRITE running non-zero portrait writes
     end
   end
 `elsif DIAG_GFX
