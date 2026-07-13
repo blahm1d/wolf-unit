@@ -139,6 +139,16 @@ module wolf_memsys
   // Observability
   output logic        vram_wr_busy,  // VRAM write path draining (accept-level) -> DPYSTRT flip gate
   output logic        blit_busy
+`ifdef DIAG_FLIP
+  , output logic        dbg_blit_trig   // blit-command capture taps (from wolf_dma)
+  , output logic [31:0] dbg_blit_src
+  , output logic [31:0] dbg_blit_wh
+  , output logic [15:0] dbg_blit_cmd
+  , output logic        dbg_fb_we       // blitter VRAM WRITE tap (destination side)
+  , output logic        dbg_fb_ack      // write-accept handshake (count ACKED writes, not held cycles)
+  , output logic [18:0] dbg_fb_addr
+  , output logic [15:0] dbg_fb_wdata
+`endif
 `ifdef YM_EXT_RD
   // CPU read-only external port (gfx/ROM in SDRAM) — exposed to the top controller.
   , output logic        cpu_gfx_rd
@@ -295,7 +305,15 @@ module wolf_memsys
     .fb_ack(dma_fb_ack),   // SDRAM: wolf_mem.fb_ack (blitter self-paces); BRAM: 1'b1
     .wr_busy(dma_wr_busy), // blit "done" waits for the write path to commit (not just accept)
     .busy(blit_busy), .blit_irq(int1), .dma_palette(dma_palette)   // P0016: -> LINT1
+`ifdef DIAG_FLIP
+    , .dbg_blit_trig(dbg_blit_trig), .dbg_blit_src(dbg_blit_src)
+    , .dbg_blit_wh(dbg_blit_wh), .dbg_blit_cmd(dbg_blit_cmd)
+`endif
   );
+`ifdef DIAG_FLIP
+  assign dbg_fb_we = dma_fb_we; assign dbg_fb_ack = dma_fb_ack;
+  assign dbg_fb_addr = dma_fb_addr; assign dbg_fb_wdata = dma_fb_wdata;
+`endif
 
   // ---- wolf_pic instance + host-bus glue (closes the PIC handshake loop) ----
   // Three bus taps drive the FSM (WOLF_PIC_SPEC.md §1, midwunit_m.cpp):

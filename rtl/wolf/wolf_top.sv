@@ -258,6 +258,16 @@ module wolf_top
   // in wolf_mem/wolf_memsys), so it no longer has to fit BRAM. wolf_mem's ram_sdram sequences the
   // field RMW onto the rsd_* channel below → the SDRAM arbiter @RAMW_BASE. (Measured demand ~4.3 MB/s
   // — trivial vs the ~120 MB/s burst ceiling; ~22% CPU stall is the ship-and-measure tradeoff.)
+`ifdef DIAG_FLIP
+  wire        dbg_blit_trig;   // blit-command capture taps from wolf_dma (via wolf_memsys)
+  wire [31:0] dbg_blit_src, dbg_blit_wh;
+  wire [15:0] dbg_blit_cmd;
+  wire [31:0] dbg_dl_cksum, dbg_g4_cksum;   // gfx read-back taps from wolf_gfx_ddr_top
+  wire [7:0]  dbg_grp_read, dbg_grp_nz;
+  wire        dbg_fb_we, dbg_fb_ack;        // blitter VRAM-write taps from wolf_memsys
+  wire [18:0] dbg_fb_addr;
+  wire [15:0] dbg_fb_wdata;
+`endif
   wolf_memsys #(.ROM_HEX(ROM_HEX), .RAM_WORDS(32'h40000)) u_sys (
     .clk(clk), .rst(core_rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size),
@@ -289,6 +299,11 @@ module wolf_top
     // SDRAM bandwidth EVERY vblank (scanout-starvation class). Matches all 4 wolf TBs.
     .erase_start(1'b0), .erase_row0(9'd0), .erase_lines(10'd0),
     .erase_busy(erase_busy), .blit_busy(blit_busy), .vram_wr_busy(vram_wr_busy),
+`ifdef DIAG_FLIP
+    .dbg_blit_trig(dbg_blit_trig), .dbg_blit_src(dbg_blit_src),
+    .dbg_blit_wh(dbg_blit_wh), .dbg_blit_cmd(dbg_blit_cmd),
+    .dbg_fb_we(dbg_fb_we), .dbg_fb_ack(dbg_fb_ack), .dbg_fb_addr(dbg_fb_addr), .dbg_fb_wdata(dbg_fb_wdata),
+`endif
     // external gfx/ROM read (CPU gfx window) — serves BOTH gfx (empty, deferred) AND prog ROM
     .cpu_gfx_rd(cgfx_rd), .cpu_gfx_raddr(cgfx_addr), .cpu_gfx_rdata(cgfx_data), .cpu_gfx_rack(cgfx_ack),
     .cpu_gfx_is_rom(cgfx_is_rom),
@@ -470,7 +485,12 @@ module wolf_top
     .ddram_addr(gfx_ddram_addr), .ddram_burstcnt(gfx_ddram_bc),
     .ddram_rd(gfx_ddram_rd), .ddram_we(gfx_ddram_we),
     .ddram_din(gfx_ddram_din), .ddram_be(gfx_ddram_be),
-    .ddram_busy(gfx_ddram_busy), .ddram_dout(gfx_ddram_dout), .ddram_dout_ready(gfx_ddram_dready));
+    .ddram_busy(gfx_ddram_busy), .ddram_dout(gfx_ddram_dout), .ddram_dout_ready(gfx_ddram_dready)
+`ifdef DIAG_FLIP
+    , .dbg_dl_cksum(dbg_dl_cksum), .dbg_grp_read(dbg_grp_read)
+    , .dbg_grp_nz(dbg_grp_nz), .dbg_g4_cksum(dbg_g4_cksum)
+`endif
+  );
 
   wolf_ddr3_arb u_ddr3arb (
     .clk(clk),
@@ -592,34 +612,91 @@ module wolf_top
   // it DURING a fight -- ~8C/5A (140/90) => not starved (commit-timing); ~00/00 or busy_now stuck =>
   // the CPU is stalled on the write path (starvation/wedge). Peak (row1) survives the old bug (0>peak
   // is false) so 199|199 is trustworthy = the core CAN do ~200 somewhere (select).
-  logic        blit_busy_q, vblank_q;
-  logic [15:0] trig_frame, cmpl_frame, trig_peak, cmpl_peak;
-  logic [7:0]  trig_last, cmpl_last;
-  logic [31:0] trig_total;
+  // REPURPOSED 2026-07-12 (3): INPUT side fully proven on silicon (command, gfx write byte-perfect,
+  // gfx READ from the portrait region (group 4) returns real data). Yet the cell shows marble = the
+  // portrait pixels were never WRITTEN. This taps the blitter's VRAM WRITE (destination side) — the
+  // one untested link. fb_we = a pixel write; fb_wdata != 0 = a non-transparent (real sprite) pixel.
+  // Per frame, peak-tracked; diff vs MAME's char-select fb-write count.
+  //   row1 dbg_culprit_pc    = {fb_nz_peak[15:0], fb_tot_peak[15:0]} -- peak NON-ZERO | TOTAL fb
+  //        writes/frame. cab_nz << MAME => engine outputs TRANSPARENT despite good gfx (read-data/mode);
+  //        cab_nz ~= MAME => pixels ARE written => a land/buffer/display problem downstream of the write.
+  //   row2 dbg_culprit_instr = fb_addr_max[18:3] -- coarse top VRAM addr of a non-zero write (which
+  //        buffer/rows the sprite pixels land in; buffer B = high addrs).
+  //   row3 dbg_derail_pc     = fb_nz_total -- running non-zero write count (sanity, climbs if writing).
+  //   row4 (overlay live PC) = where the CPU is now
+  // REPURPOSED 2026-07-12 (4), RETARGETED 2026-07-13 (silent audit): the prior fb-write counter
+  // SATURATED at 0xFFFF (bg fill alone is ~100k px/frame). The (4) version isolated "region-5" blits
+  // on the theory that region 5 = portraits -- WRONG per a corrected MAME capture (mame-gospel/trace/
+  // audit_sel2.txt + audit_fight.txt, scene-proven via snap_audit2/snap_fight PNGs): region 5 is the
+  // TEXT-GLYPH class (renders fine, 2,768 writes/frame); real char-select portraits are 48x52 blits
+  // (cmd F042/8042) using CMD BIT6 + nonzero DMA_LRSKIP -- the ONLY char-select blit class with bit6
+  // set (68 blits / 3 frames in the corrected capture, zero false positives against 176 total blits).
+  // 0x2A0E=10,766 from the old region-5-qualified counter was therefore a TEXT measurement wearing a
+  // "portrait" label, coincidentally close to a MAME reference (13,735) that was ALSO mislabeled (an
+  // attract-mode text page, not char-select) -- both numbers real, comparison meaningless. See memory
+  // lessons_scene_identity_goldens. RETARGETED to the verified discriminator: bit6 (dbg_blit_cmd[6]),
+  // latched at trigger. NOTE: fight-phase sprites carry NEITHER bit6 nor LRSKIP (audit_fight.txt,
+  // 0/500 frames) -- this counter reads 0 in fight by construction; it is a CHAR-SELECT-ONLY portrait
+  // instrument. Corrected MAME reference for THIS scene: 22 blits / 51,479 writes/frame (bit6-qualified,
+  // steady char-select). Still lacks destination-address instrumentation (dbg_fb_addr is wired but
+  // unused here) -- splitting by dbg_fb_addr[17] (buffer half) is the recommended NEXT diag, not done
+  // in this build.
+  //   row1 dbg_culprit_pc    = portrait_nz_total -- running NON-ZERO portrait fb writes. climbs to
+  //        millions => portraits ARE written (loss is downstream of this accept point); stays ~0 =>
+  //        the portrait blit engine itself outputs nothing (upstream of fb_we).
+  //   row2 dbg_culprit_instr = portrait_nz_peak -- peak non-zero portrait writes/frame; vs MAME 51,479.
+  //   row3 dbg_derail_pc     = portrait_tot_total -- running TOTAL portrait fb writes (incl transparent).
+  logic        cur_portrait;
+  logic [15:0] portrait_nz_frame, portrait_nz_peak;
+  logic [31:0] portrait_nz_total, portrait_tot_total;
+  logic        vblk_qf;
   always_ff @(posedge clk) begin
     if (core_rst_sys) begin
-      blit_busy_q<=1'b0; vblank_q<=1'b0; trig_frame<=16'd0; cmpl_frame<=16'd0;
-      trig_peak<=16'd0; cmpl_peak<=16'd0; trig_last<=8'd0; cmpl_last<=8'd0; trig_total<=32'd0;
+      cur_portrait<=1'b0; portrait_nz_frame<=16'd0; portrait_nz_peak<=16'd0;
+      portrait_nz_total<=32'd0; portrait_tot_total<=32'd0; vblk_qf<=1'b0;
       dbg_derailed<=1'b0; dbg_culprit_pc<=32'd0; dbg_culprit_instr<=16'd0; dbg_derail_pc<=32'd0;
     end else begin
-      blit_busy_q <= blit_busy; vblank_q <= vblank_irq;
-      if (blit_busy & ~blit_busy_q) begin                // rising edge = blit TRIGGER (issued)
-        if (trig_frame != 16'hFFFF) trig_frame <= trig_frame + 16'd1;
-        if (trig_total != 32'hFFFFFFFF) trig_total <= trig_total + 32'd1;
+      vblk_qf <= vblank_irq;
+      if (dbg_blit_trig) cur_portrait <= dbg_blit_cmd[6];   // bit6 = LRSKIP-split = the verified portrait signature
+      if (dbg_fb_we && dbg_fb_ack && cur_portrait) begin     // ACCEPTED fb write from a bit6 (portrait) blit
+        if (portrait_tot_total != 32'hFFFFFFFF) portrait_tot_total <= portrait_tot_total + 32'd1;
+        if (dbg_fb_wdata != 16'd0) begin
+          if (portrait_nz_frame != 16'hFFFF) portrait_nz_frame <= portrait_nz_frame + 16'd1;
+          if (portrait_nz_total != 32'hFFFFFFFF) portrait_nz_total <= portrait_nz_total + 32'd1;
+        end
       end
-      if (~blit_busy & blit_busy_q) begin                // falling edge = blit COMMIT-complete
-        if (cmpl_frame != 16'hFFFF) cmpl_frame <= cmpl_frame + 16'd1;
+      if (vblank_irq & ~vblk_qf) begin
+        if (portrait_nz_frame > portrait_nz_peak) portrait_nz_peak <= portrait_nz_frame;
+        portrait_nz_frame <= 16'd0;
       end
-      if (vblank_irq & ~vblank_q) begin                  // RISING edge only: latch ONCE per frame
-        trig_last <= trig_frame[7:0]; cmpl_last <= cmpl_frame[7:0];
-        if (trig_frame > trig_peak) trig_peak <= trig_frame;
-        if (cmpl_frame > cmpl_peak) cmpl_peak <= cmpl_frame;
-        trig_frame <= 16'd0; cmpl_frame <= 16'd0;
-      end
-      dbg_derailed      <= 1'b0;                          // status GREEN (unused here)
-      dbg_culprit_pc    <= {trig_peak, cmpl_peak};        // row1: PEAK issued | PEAK completed /frame
-      dbg_culprit_instr <= {trig_last, cmpl_last};        // row2: LIVE issued | completed /frame
-      dbg_derail_pc     <= {blit_busy, 7'd0, trig_total[23:0]};  // row3: busy-now flag + total
+      dbg_derailed      <= 1'b0;                          // status GREEN
+      dbg_culprit_pc    <= portrait_nz_total;             // row1: running NON-ZERO portrait fb writes
+      dbg_culprit_instr <= portrait_nz_peak;               // row2: peak non-zero portrait writes/frame (vs 51,479)
+      dbg_derail_pc     <= portrait_tot_total;             // row3: running TOTAL portrait fb writes
+    end
+  end
+`elsif DIAG_GFX
+  // VRAM READ-BACK (2026-07-12) — is the sprite CONTENT actually in the VRAM scanout reads? Count
+  // non-background VRAM indices (pal_raddr != 0) over the active frame. Compare cab-SELECT vs the
+  // MAME-SELECT reference: cab << MAME => sprite content MISSING from VRAM (the WRITE or the group-4
+  // gfx READ failed on silicon); cab ~= MAME => content is IN VRAM but not shown (palette/scanout).
+  //   row1 dbg_culprit_pc = non-bg VRAM pixels / frame  <- THE READ-BACK
+  //   row2 dbg_culprit_instr = gfx PUSHES >>10  (emu-top DIAG_GFX route; full = 0x5000 = 20MB)
+  //   row3 dbg_derail_pc     = {idx, gfx COMMITTED >>10, ...} (route) -> pushes==committed = 0 drops
+  logic        vblank_qg;
+  logic [31:0] vram_nz_frame, vram_nz_last;
+  always_ff @(posedge clk) begin
+    if (core_rst_sys) begin
+      vblank_qg<=1'b0; vram_nz_frame<=32'd0; vram_nz_last<=32'd0;
+      dbg_derailed<=1'b0; dbg_culprit_pc<=32'd0; dbg_culprit_instr<=16'd0; dbg_derail_pc<=32'd0;
+    end else begin
+      vblank_qg <= vblank_irq;
+      if (ce_pix && de && (pal_raddr != 15'd0)) vram_nz_frame <= vram_nz_frame + 32'd1;
+      if (vblank_irq & ~vblank_qg) begin vram_nz_last <= vram_nz_frame; vram_nz_frame <= 32'd0; end
+      dbg_derailed      <= 1'b0;
+      dbg_culprit_pc    <= vram_nz_last;   // row1: non-bg VRAM pixels/frame (the READ-BACK)
+      dbg_culprit_instr <= 16'd0;          // row2 overridden by emu-top DIAG_GFX route (gfx pushes)
+      dbg_derail_pc     <= 32'd0;          // row3 overridden by emu-top DIAG_GFX route (gfx committed)
     end
   end
 `else

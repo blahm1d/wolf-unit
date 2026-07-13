@@ -1,5 +1,86 @@
 # Arcade-UMK3_MiSTer — STATUS (entry point)
 
+## ◆ CURRENT STATE — 2026-07-13 SILENT AUDIT (the video bug: fills render, sprites/portraits absent)
+THE GAME RUNS (boot/attract/menus/backgrounds). Open bug: character-select portraits + fight
+characters are ABSENT (empty cells show the correct marble bg). A full adversarial audit
+(6+3 parallel agents, MAME re-captured with proven scene-identity + PNG proof, cross-checked against
+real Wolf-unit ASM — NBA Hangtime + Open Ice) **REFUTED the 07-12 "written-but-lost-downstream"
+conclusion.** That conclusion rested on a mislabeled measurement — see the retraction below before
+trusting anything dated 07-12 in this file's git history or in memory `project_umk3_core.md`.
+
+**★★★★★ RETRACTED (07-12): "region 5 = portrait, 0x2A0E=10,766 ≈ MAME's 13,735 ⇒ written but lost
+downstream."** Both halves were measuring the wrong screen/class:
+- **Region 5 is TEXT, not portraits.** A corrected MAME capture (`mame-gospel/trace/audit_sel2.lua`
+  + `audit_fight.lua`, nav fixed to actually reach char-select/fight, scene-proven by
+  `trace/snap_audit2/umk3/0004.png` = the real SELECT YOUR FIGHTER grid) shows real portraits are
+  48×52 blits (`cmd=F042`/`8042`) sourced from **regions 2–3**, using **cmd bit6 + nonzero
+  DMA_LRSKIP** — the ONLY char-select blit class with bit6 set (68/176 blits in the capture, zero
+  false positives). Region 5 is the small text-glyph class (2,768 writes/frame) and **renders fine**.
+- **The 13,735 "MAME reference" was captured on an attract-mode TEXT PAGE**, not char-select — the
+  original nav scripts (`fbwrite_golden.lua`, `blitcount.lua`, `sel_regions.lua`, `blitcmd_golden.lua`)
+  pressed START ~3.3s after boot, before coins registered, and never left attract.
+- So the cab's old region-5-qualified counter (0x2A0E=10,766) was a **text-glyph write count**
+  (correct in itself — see below) compared against a **wrong-scene commanded-area figure** — the
+  "78%, essentially matching" claim carried no information about portraits at all.
+- Additionally the build that produced 0x2A0E was never pinned: `r5write.rbf` counted `fb_we` HELD
+  CYCLES (~3.3× inflated per this file's own 07-12 caveat) while the ack-gated counter shipped in a
+  *different*, later build that also silently bundled the (then-uncommitted) DEFECT-A S_TRIG fix —
+  so even at face value the number couldn't separate "always worked" from "the fix made it work."
+- Full forensic trail + corrected reference numbers: memory `lessons_scene_identity_goldens.md`,
+  `project_umk3_core.md`.
+
+**Independently exonerated by RTL audit (unaffected by the above):** the DDR3 write-commit path
+(`stv_vram_ddr_top.sv`) — every write composes to full-beat `be=FF` (the P1.5 silicon BE-drop class
+is architecturally designed out on both write lanes), no drop path exists after `fb_ack` except a
+core reset, FIFO pushes are `!wf_full`-gated. Scanout is independently exonerated — the write and
+scan address transforms are bit-identical, no cache/coherence hole survives a frame, and **the
+pristine marble texture in the empty cells mathematically rules out a palette fault** (a palette bug
+remaps colors pointwise; it cannot re-synthesize marble's spatial texture from portrait-valued VRAM).
+**Conclusion: do NOT chase the write-commit or scanout paths further on this evidence.**
+
+**DEFECT A: real, fixed, but does NOT explain the symptom.** `sdram.sdc:118`'s multicycle-2 on
+`regf[*]→state` licensed a genuinely 1-cycle `regf[COMMAND]→S_SETUP` capture (COMMAND written AT
+the trigger; S_SETUP consumes the `skipdma_w`/`draw_none_w` cone the very next cycle) to ~20.8ns.
+**Fixed + committed this session**: `wolf_dma.sv` now routes BOTH the `S_IDLE→S_TRIG→S_SETUP` path
+(07-12) AND the previously-missed `S_DONE→S_TRIG→S_SETUP` retrigger path (07-13) through the wait
+state, so the multicycle-2 license is honest everywhere. Full 160/160 `wolf_dma` matrix + the
+portrait DDR3 bit-exact gate (2340/2340) re-confirmed green after the fix. **But the audit found
+DEFECT-A does not fit the symptom**: consecutive identical portrait triggers don't toggle the
+relaxed cone's inputs, and text (`cmd=C002`, identical mode-2 dispatch, same cone shape) renders
+fine on the cab. Ship it as a correctness fix regardless (it's real and free) — don't expect it to
+clear the portrait bug alone.
+
+**Bit6/LRSKIP decode: exonerated by mutation-testing.** Re-verified line-exact vs
+`midtunit_v.cpp:787-796` (byte order, polarity, endskip clamp, startskip walk) using the real
+32MB gfx ROM, INCLUDING the current working tree with the S_TRIG fix — still 2340/2340 bit-exact.
+Mutation-tested: inverting bit6 polarity zeroes the WHOLE blit (the exact "text/fills render,
+portraits vanish" shape) — proving the gate discriminates — but the shipped RTL doesn't have that
+mutation. **This specific fault is not present.**
+
+**Sharpest surviving lead (from a fresh MAME fight-phase census, `audit_fight.lua`, scene-proven via
+`trace/snap_fight/umk3/0009.png` = live FIGHT! round):** in-fight character sprites carry **neither**
+bit6 nor LRSKIP (0/500 frames) — command-class-identical to background props that DO render. So no
+DMA-register-field predicate separates "absent" from "renders" across both screens. The one surviving
+correlate: both absent classes (portraits ~11.3–11.4 MiB gfx-ROM byte offset; fight characters
+~12.3–12.9 MiB) source from a **lower gfx-ROM address window** than everything that renders
+(≥14.06 MiB, or fills/CPU-direct writes). Untested — a plausible next lead, not a proof.
+
+**Corrected reference numbers for future instrumentation** (replace all 07-12 figures):
+- Char-select portrait-class (bit6-qualified): **22 blits / 51,479 writes/frame** steady (not
+  "8 portraits / 18,720" — that was the first 8 lines of a 68-blit dump).
+- Region-5 text (char-select): 18 blits / 2,768 writes/frame — this is what the old counter measured.
+- Fight, bit6-qualified: **0 writes/frame** (bit6 cannot discriminate anything in fight).
+- Fight totals: ~188 blits / ~133.7k writes/frame live action.
+
+**RECOMMENDED NEXT (not yet built):** retarget the on-cab diag to bit6 (`dbg_blit_cmd[6]`, the
+verified portrait discriminator — done this session, see `wolf_top.sv`'s `cur_portrait` block) AND
+add destination-address instrumentation (split accepted writes by `dbg_fb_addr[17]` buffer half +
+min/max address — the counter has NEVER captured a destination address on any build to date). That
+one flash would discriminate a source-fetch/address-window fault from a destination/commit fault,
+which nothing flashed so far has isolated. Do NOT treat "write-commit path" as the next fix-as-test
+target — it's the one thing this audit affirmatively cleared.
+Fuller detail: memory `project_umk3_core.md` (top entries) + the full-tree audit entry there.
+
 ## ◆ SOURCE DOCTRINE — READ BEFORE ANY WOLF/T-UNIT WORK
 UMK3 is Midway **Wolf-unit / T-unit**. MAME (`docs/mame-ref/`, `mame-gospel/midway/midtunit*`) is
 BEHAVIORAL gospel (the WHAT), but **NBA Hangtime's real source** (`../nba-hangtime/SRC/*.ASM`,

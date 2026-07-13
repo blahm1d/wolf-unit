@@ -118,6 +118,17 @@ module wolf_dma
                                      // cleared on any COMMAND write (:715)
   output logic [15:0] dma_palette    // DMA_PALETTE reg -> wolf_mem vram_w
                                      // byte-lane fold (midtunit_v.cpp:265/283)
+`ifdef DIAG_FLIP
+  ,
+  // BLIT-COMMAND CAPTURE (2026-07-12): raw taps at the blit trigger so wolf_top can track the
+  // running-max source blit and diff it vs the MAME golden command trace. src={SAGH,SAGL}; if the
+  // game issues the correct high-gfx source for character/portrait blits these reach deep, if a
+  // reg-pair drop or state bug truncates them they stay low.
+  output logic        dbg_blit_trig,   // blit triggered this cycle
+  output logic [31:0] dbg_blit_src,    // {r_offhi, r_offlo} = source address of the triggering blit
+  output logic [31:0] dbg_blit_wh,     // {r_width, r_height} of the triggering blit
+  output logic [15:0] dbg_blit_cmd     // the triggering DMA_COMMAND value
+`endif
 );
 
   // ---- pixel op codes (midtunit_v.h:57-59 op_type_t) ---------------------
@@ -163,6 +174,13 @@ module wolf_dma
   // so the new command IS reg_wdata).
   wire        trig_w    = reg_we && (regnum_w == DMA_COMMAND) && wdata_trig;
 
+`ifdef DIAG_FLIP
+  assign dbg_blit_trig = trig_w;
+  assign dbg_blit_src  = {r_offhi, r_offlo};   // {SAGH, SAGL} at the trigger
+  assign dbg_blit_wh   = {r_width, r_height};
+  assign dbg_blit_cmd  = reg_wdata;            // the triggering DMA_COMMAND (bit15 set)
+`endif
+
   assign busy        = busy_r;
   assign dma_palette = r_pal;
 
@@ -175,7 +193,7 @@ module wolf_dma
 
   // ---- FSM ---------------------------------------------------------------
   typedef enum logic [4:0] {
-    S_IDLE, S_SETUP, S_ROWCHK,
+    S_IDLE, S_TRIG, S_SETUP, S_ROWCHK,   // S_TRIG (2026-07-12): 1-cycle wait so regf[COMMAND] is
     S_SKB0, S_SKB1, S_SKDIV, S_SKMUL, S_SKAPP, // row-head skip byte (Skip=1)
     S_ROWPREP,                        // y-clip + endskip clamp
     S_RPDIV, S_RPMUL, S_RPAPP,        // startskip: seq-divide, *xstep, apply
@@ -411,7 +429,16 @@ module wolf_dma
   always_comb begin
     state_n = state;
     case (state)
-      S_IDLE:    if (trig_w) state_n = S_SETUP;
+      S_IDLE:    if (trig_w) state_n = S_TRIG;
+      // S_TRIG: DEFECT-A FIX (2026-07-12) — regf[COMMAND] is written AT the trigger; S_SETUP consumes
+      // the skipdma_w/draw_none_w cone (32-bit mux+add+compare) combinationally from cmd_reg. Going
+      // straight S_IDLE->S_SETUP made regf[COMMAND]->state a REAL 1-cycle path that sdram.sdc:118
+      // relaxes to multicycle-2 (true only for the 14 data regs, programmed early). The fitter was
+      // licensed to ~20.8ns on a path that captures in one 10.4ns cycle -> silicon mis-capture ->
+      // skipdma_w wrongly asserts on complex (sprite) cones -> S_SETUP->S_DONE = blit skipped, zero
+      // writes (cab: portraits absent while fills draw). This wait state makes cmd_reg stable a full
+      // cycle before S_SETUP, so the path is genuinely 2 cycles = the multicycle-2 license is honest.
+      S_TRIG:    state_n = S_SETUP;
       // skipdma (:759-762) and mode 0 (draw_none, .ipp:50/66) draw nothing
       // but still complete (:834-835 schedules dma_done either way).
       S_SETUP:   if (skipdma_w || draw_none_w) state_n = S_DONE;
@@ -453,8 +480,8 @@ module wolf_dma
       S_SAMUL1:  state_n = S_SAAPP;                // reg w3adv_r
       S_SAAPP:   state_n = S_SACHK;
       S_DONE:    if (wr_busy)      state_n = S_DONE;    // hold: writes still draining to VRAM
-                 else if (trig_w) state_n = S_SETUP;
-                 else             state_n = S_IDLE;
+                 else if (trig_w) state_n = S_TRIG;     // DEFECT-A: same 1-cycle regf[COMMAND]->state
+                 else             state_n = S_IDLE;      // hazard as S_IDLE; route through S_TRIG too
       default:   state_n = S_IDLE;
     endcase
 

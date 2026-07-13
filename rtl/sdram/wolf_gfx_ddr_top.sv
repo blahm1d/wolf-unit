@@ -106,6 +106,18 @@ module wolf_gfx_ddr_top #(
     input  logic         ddram_busy,
     input  logic [63:0]  ddram_dout,
     input  logic         ddram_dout_ready
+`ifdef DIAG_FLIP
+    ,
+    // GFX READ-BACK / content audit (2026-07-12): separate the WRITE side (did the download store
+    // the right BYTES, not just the right count) from the READ side (does the blitter get real data
+    // back from each region on silicon). dl_cksum = sum of every gfx byte written (diff vs the MAME
+    // umk3_gfx.hex byte-sum). grp_read/grp_nz = per-4MB-region {was read, returned non-zero} masks
+    // (bit5 = the 0x1400000 group-4 sprite chips). g4_cksum = sum of group-4 bytes the blitter reads.
+    output logic [31:0]  dbg_dl_cksum,
+    output logic [7:0]   dbg_grp_read,
+    output logic [7:0]   dbg_grp_nz,
+    output logic [31:0]  dbg_g4_cksum
+`endif
 );
 
     logic        tst_rd_req, tst_wr_req;
@@ -145,6 +157,9 @@ module wolf_gfx_ddr_top #(
         if (sdram_por) begin
             wc_valid <= 1'b0; wc_beat <= 22'd0; wc_mask <= 8'd0; wc_data <= 64'd0;
             dl_ack <= 1'b0; widle_cnt <= 8'd0; dbg_wbeats <= 26'd0;
+`ifdef DIAG_FLIP
+            dbg_dl_cksum <= 32'd0;
+`endif
         end else begin
             dl_ack <= 1'b0;
             if (wc_valid && widle_cnt != 8'hFF) widle_cnt <= widle_cnt + 8'd1;
@@ -162,6 +177,9 @@ module wolf_gfx_ddr_top #(
                 dl_ack     <= 1'b1;
                 widle_cnt  <= 8'd0;
                 dbg_wbeats <= dbg_wbeats + 26'd1;   // bytes accepted (== pushes when clean)
+`ifdef DIAG_FLIP
+                dbg_dl_cksum <= dbg_dl_cksum + {24'd0, dl_data};   // running byte-sum of the WRITE
+`endif
             end
         end
     end
@@ -222,6 +240,9 @@ module wolf_gfx_ddr_top #(
             src_ack <= 1'b0;  cg_ack <= 1'b0;
             src_data <= 8'h00; cg_data <= 8'h00;
             dbg_srd <= 16'd0; dbg_cgrd <= 16'd0;
+`ifdef DIAG_FLIP
+            dbg_grp_read <= 8'd0; dbg_grp_nz <= 8'd0; dbg_g4_cksum <= 32'd0;
+`endif
         end else begin
             src_ack  <= 1'b0;
             cg_ack   <= 1'b0;
@@ -240,6 +261,11 @@ module wolf_gfx_ddr_top #(
                     src_data <= src_byte_q;
                     src_ack  <= 1'b1;
                     dbg_srd  <= dbg_srd + 16'd1;
+`ifdef DIAG_FLIP
+                    dbg_grp_read[src_qaddr[24:22]] <= 1'b1;                          // region read
+                    if (src_byte_q != 8'd0) dbg_grp_nz[src_qaddr[24:22]] <= 1'b1;    // returned data
+                    if (src_qaddr[24:22] == 3'd5) dbg_g4_cksum <= dbg_g4_cksum + {24'd0, src_byte_q};
+`endif
                 end else if (!src_hit) src_pend <= 1'b1;
                 // hit but stage-1 stale (fresh address this cycle): wait one cycle for
                 // the registered byte to catch up, serve on the next pass
@@ -257,6 +283,11 @@ module wolf_gfx_ddr_top #(
                 src_data <= src_byte_q;
                 src_ack  <= 1'b1; src_pend <= 1'b0;
                 dbg_srd  <= dbg_srd + 16'd1;
+`ifdef DIAG_FLIP
+                dbg_grp_read[src_qaddr[24:22]] <= 1'b1;                          // region read (post-fill)
+                if (src_byte_q != 8'd0) dbg_grp_nz[src_qaddr[24:22]] <= 1'b1;
+                if (src_qaddr[24:22] == 3'd5) dbg_g4_cksum <= dbg_g4_cksum + {24'd0, src_byte_q};
+`endif
             end
             if (cg_pend && cg_done) begin
                 cg_data  <= cg_byte_q;

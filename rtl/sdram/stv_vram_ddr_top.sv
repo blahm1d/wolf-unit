@@ -291,10 +291,10 @@ module stv_vram_ddr_top #(
     wire wf_full  = (wf_wptr[WF_AW-1:0] == wf_rptr[WF_AW-1:0]) && (wf_wptr[WF_AW] != wf_rptr[WF_AW]);
     wire c_busy = (cst != C_IDLE) || (wc_mask != 4'd0) || !wf_empty;
     // wr_busy = write path ACCEPTED all beats (cst idle + combiner + FIFO empty). NOTE: on the real
-    // DDRAM (HPS f2h_sdram) bus this is bridge-ACCEPT, not DRAM-LAND (no write-response exists). The
-    // POSTED-WRITE SETTLE that holds blit-"done" across the physical drain lives in wolf_dma's S_DONE
-    // (where busy_r is), NOT here -- keeping its counter out of this module avoids congesting the
-    // routing-bound wf_rptr->run_len_r run-detector critical path. See wolf_dma PW_SETTLE.
+    // DDRAM (HPS f2h_sdram) bus this is bridge-ACCEPT, not DRAM-LAND (no write-response exists).
+    // wolf_dma's S_DONE holds on this accept-level wr_busy before completing a blit -- there is NO
+    // separate posted-write-settle counter anywhere in the tree (a prior PW_SETTLE experiment,
+    // 3cbae0b, was fully reverted by e1eff3b; this comment previously referenced it stale).
     assign wr_busy = c_busy;
     function automatic [63:0] lane_merge(input [63:0] base, input [63:0] neu, input [3:0] m);
         lane_merge = {m[3] ? neu[63:48] : base[63:48], m[2] ? neu[47:32] : base[47:32],
