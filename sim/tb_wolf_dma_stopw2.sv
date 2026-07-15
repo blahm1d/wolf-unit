@@ -134,16 +134,29 @@ module tb_wolf_dma_stopw2;
     if (!busy) begin $display("FAIL(2): blit not busy at kill point"); errors++; end
     wr(4'h1, 16'h0000);
     wr(4'h1, 16'h0000);                          // NDSP1 DISPLAY:1083-1085 pattern
+`ifdef WOLF_KILL_TRUNCATE
+    // OLD truncate (mutation): busy falls fast, fb frozen below REF, no irq.
     begin : drain
       int k;
       for (k = 0; k < 300 && busy; k++) @(posedge clk);
-      if (busy) begin $display("FAIL(2): still busy %0d cycles after W*2 kill (zombie)", k); errors++; end
+      if (busy) begin $display("FAIL(2t): still busy %0d cycles after W*2 kill (zombie)", k); errors++; end
     end
     fbw_at_kill = fbw;
     repeat (400) @(posedge clk);
-    if (fbw != fbw_at_kill) begin $display("FAIL(2): fb writes continued after abort (%0d -> %0d)", fbw_at_kill, fbw); errors++; end
-    if (fbw >= REF)         begin $display("FAIL(2): abort landed only after the full draw (%0d/%0d)", fbw, REF); errors++; end
-    if (irqs != 0)          begin $display("FAIL(2): abort fired blit_irq (%0d)", irqs); errors++; end
+    if (fbw != fbw_at_kill) begin $display("FAIL(2t): fb writes continued after abort (%0d -> %0d)", fbw_at_kill, fbw); errors++; end
+    if (fbw >= REF)         begin $display("FAIL(2t): abort landed only after the full draw (%0d/%0d)", fbw, REF); errors++; end
+    if (irqs != 0)          begin $display("FAIL(2t): abort fired blit_irq (%0d)", irqs); errors++; end
+`else
+    // DEFAULT (LET-FINISH): the killed blit RUNS TO COMPLETION — ALL pixels land + the done-IRQ fires
+    // (matching MAME). This is the missing-portraits fix; the mutation (-DWOLF_KILL_TRUNCATE) truncates.
+    begin : finish
+      int k;
+      for (k = 0; k < 60000 && busy; k++) @(posedge clk);      // let the blit complete
+      if (busy) begin $display("FAIL(2f): let-finish blit never completed (still busy)"); errors++; end
+    end
+    if (fbw != REF) begin $display("FAIL(2f): LET-FINISH wrote %0d != REF %0d px (killed blit truncated!)", fbw, REF); errors++; end
+    if (irqs != 1)  begin $display("FAIL(2f): let-finish killed blit fired %0d irqs != 1", irqs); errors++; end
+`endif
 
     // ---- (3) the post-kill queue head draws fully (the cab's dropped 'M') --------------
     fbw = 0; irqs = 0;

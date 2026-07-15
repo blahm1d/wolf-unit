@@ -498,6 +498,11 @@ module wolf_dma
     // sequential divider drain. No S_DONE pass = no blit_irq from an abort (a
     // stopped DMA never completes; the pump fires the next blit explicitly).
 `ifndef WOLF_NO_STOPW2
+`ifdef WOLF_KILL_TRUNCATE
+    // OLD P0025 (truncate, opt-in for A/B): the killed blit aborts to IDLE mid-draw, so ONLY the
+    // rows drawn before the display-pump kill land — the missing-portraits/absent-sprites cab bug
+    // (a large blit caught mid-draw by the per-frame DMACTRL bit15=0 kill; MAME's instant blit was
+    // already complete so its kill is a no-op). Exit at safe boundaries only.
     if (abort_r) begin
       case (state)
         S_IDLE:                                    state_n = S_IDLE;
@@ -508,6 +513,14 @@ module wolf_dma
         default:                                   state_n = S_IDLE;
       endcase
     end
+`endif
+    // DEFAULT (2026-07-13 LET-FINISH, port of STV yunit_dma 835f875): on a kill, do NOT truncate —
+    // let the blit run to completion so ALL width×height pixels land, matching MAME (the blit already
+    // finished instantly before the kill). All blit state is latched at S_SETUP (:62) so the next
+    // blit's register writes during the finish cannot corrupt it; busy_r clears at the abort landing
+    // (:822) and S_DONE fires the single done-IRQ (:783) — MAME's dma_done timer fires regardless of
+    // the kill. This is the missing-portraits fix: truncated portraits (drawn to ~few% then cut) now
+    // draw fully. gate: tb_wolf_dma_stopw2 — killed mid-draw blit writes ALL px (was truncated).
 `endif
   end
 

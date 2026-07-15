@@ -246,6 +246,7 @@ module wolf_top
   assign DDRAM_DIN=64'd0;  assign DDRAM_BE=8'd0;       assign DDRAM_WE=1'b0;
 `endif
   logic        erase_busy, blit_busy;
+  wire  [2:0]  dbg_vram_cst;   // DIAG: C-lane drain FSM state (from stv_vram_ddr_top) — pin the wedge
   logic        vram_wr_busy;   // VRAM write path draining (from memsys) -> DPYSTRT flip gate
   // palette write-tap (wolf: 15-bit palette index, 32768-color)
   logic        palv_we_a, palv_we_b; logic [14:0] palv_aa, palv_ba; logic [15:0] palv_awd, palv_bwd;
@@ -299,6 +300,7 @@ module wolf_top
     // SDRAM bandwidth EVERY vblank (scanout-starvation class). Matches all 4 wolf TBs.
     .erase_start(1'b0), .erase_row0(9'd0), .erase_lines(10'd0),
     .erase_busy(erase_busy), .blit_busy(blit_busy), .vram_wr_busy(vram_wr_busy),
+    .dbg_vram_cst(dbg_vram_cst),
 `ifdef DIAG_FLIP
     .dbg_blit_trig(dbg_blit_trig), .dbg_blit_src(dbg_blit_src),
     .dbg_blit_wh(dbg_blit_wh), .dbg_blit_cmd(dbg_blit_cmd),
@@ -667,44 +669,43 @@ module wolf_top
   //        with a healthy row1 READ, would mean the mode-2 write-nonzero saw good source but wrote 0 --
   //        contradiction, reopens engine; with a dead row1 READ, confirms read-starved engine).
   //   row4 (overlay live PC) = CPU liveness.
-  logic        cur_portrait;
-  logic [15:0] portrait_nz_frame, portrait_nz_peak;
-  logic [31:0] portrait_nz_total;
-  logic [15:0] srd_nz_frame, srd_tot_frame, srd_nz_peak, srd_tot_peak;   // READ-side (gfx src) counters
-  logic [7:0]  srcb, src_addr_cap;  logic srcb_pend;                     // STV single-byte latch
-  logic        vblk_qf;
+  // ===== OBJECT-TABLE PROBE (2026-07-14) — is the char-select DISPLAY LIST built with F042 portraits? =====
+  // MAME (portrait_tablebuild.txt): char-select portraits are RAM display-list objects at 0x0102F000+,
+  // each {cmd=F042/8042, src=05/06xxxxxx, W=0x30 H=0x34}; the draw loop READS each object's cmd+source
+  // from RAM every frame, then the dispatcher fires the blit. Command-census already proved 0 cmd-0x42
+  // blits ISSUE on the cab. This watches what the CPU READS from RAM to split the two remaining causes:
+  // ===== HANG-CONFIRM PROBE (2026-07-14) — is busy actually STUCK (real downstream wedge), or does the
+  // draw just stop (upstream, like STV's fillcap concern)? Before touching the SHARED write path, prove
+  // the wedge. Tracks the MAX consecutive cycles blit_busy (commit-gated DMA busy the CPU polls) and
+  // vram_wr_busy (the DDR3 write drain) stay high, + the command of the blit that hung. A normal blit
+  // holds busy ~thousands of clks; a WEDGE holds it MILLIONS (never clears). Uses only fast registered
+  // taps (blit_busy/vram_wr_busy/dbg_blit_cmd) -> no cpu_rdata route, no cpu_ce gate needed.
+  //   row1 = blit_busy_hold_max. HUGE (>~0x00F00000) => busy WEDGES => downstream busy-hang CONFIRMED
+  //          (CPU spins on it). ~thousands => NOT a hang => draw stops UPSTREAM (pivot to command-gen).
+  //   row2 = 0x0X42 = {stuck C-lane state X | cmd low byte}. X pins the wedge: 1=C_RD (RMW READ never
+  //          returns c_done => read-after-write fence is the fix), 3=C_WR / 4=C_BURST (drain never
+  //          completes). low byte 42 = the character blit (confirms it's the char write wedging).
+  //   row3 = vram_wr_busy_hold_max. HUGE => wedge is the C-lane WRITE DRAIN (stv_vram_ddr_top);
+  //          ~normal while row1 huge => wedge is in the wolf_dma FSM, not the DDR3 write.
+  //   row4 (overlay live PC) = CPU liveness (expect the FF8044E0 busy-poll if hung).
+  logic [31:0] bb_hold, bb_hold_max, wb_hold, wb_hold_max;
+  logic [15:0] bb_cmd_max;
+  logic [2:0]  bb_cst_max;                                    // C-lane FSM state captured at the longest hold
   always_ff @(posedge clk) begin
     if (core_rst_sys) begin
-      cur_portrait<=1'b0; portrait_nz_frame<=16'd0; portrait_nz_peak<=16'd0; portrait_nz_total<=32'd0;
-      srd_nz_frame<=16'd0; srd_tot_frame<=16'd0; srd_nz_peak<=16'd0; srd_tot_peak<=16'd0;
-      srcb<=8'd0; src_addr_cap<=8'd0; srcb_pend<=1'b0; vblk_qf<=1'b0;
+      bb_hold<=32'd0; bb_hold_max<=32'd0; wb_hold<=32'd0; wb_hold_max<=32'd0; bb_cmd_max<=16'd0; bb_cst_max<=3'd0;
       dbg_derailed<=1'b0; dbg_culprit_pc<=32'd0; dbg_culprit_instr<=16'd0; dbg_derail_pc<=32'd0;
     end else begin
-      vblk_qf <= vblank_irq;
-      if (dbg_blit_trig) cur_portrait <= dbg_blit_cmd[6];   // bit6 = LRSKIP-split = the verified portrait signature
-      // WRITE side: accepted non-zero fb write from a portrait blit
-      if (dbg_fb_we && dbg_fb_ack && cur_portrait && (dbg_fb_wdata != 16'd0)) begin
-        if (portrait_nz_frame != 16'hFFFF) portrait_nz_frame <= portrait_nz_frame + 16'd1;
-        if (portrait_nz_total != 32'hFFFFFFFF) portrait_nz_total <= portrait_nz_total + 32'd1;
-      end
-      // READ side: source bytes the DDR3 gfx path returns DURING a portrait blit (src_ack pulses once/byte)
-      if (cur_portrait && src_ack) begin
-        if (srd_tot_frame != 16'hFFFF) srd_tot_frame <= srd_tot_frame + 16'd1;
-        if ((src_data != 8'd0) && (srd_nz_frame != 16'hFFFF)) srd_nz_frame <= srd_nz_frame + 16'd1;
-      end
-      // STV single-byte latch: arm on a portrait trigger, capture the first source byte (blits serialize)
-      if (dbg_blit_trig && dbg_blit_cmd[6]) srcb_pend <= 1'b1;
-      if (src_ack && srcb_pend) begin srcb <= src_data; src_addr_cap <= src_addr[7:0]; srcb_pend <= 1'b0; end
-      if (vblank_irq & ~vblk_qf) begin
-        if (portrait_nz_frame > portrait_nz_peak) portrait_nz_peak <= portrait_nz_frame;
-        if (srd_nz_frame  > srd_nz_peak ) srd_nz_peak  <= srd_nz_frame;
-        if (srd_tot_frame > srd_tot_peak) srd_tot_peak <= srd_tot_frame;
-        portrait_nz_frame <= 16'd0; srd_nz_frame <= 16'd0; srd_tot_frame <= 16'd0;
-      end
-      dbg_derailed      <= 1'b0;                              // status GREEN
-      dbg_culprit_pc    <= {srd_nz_peak, srd_tot_peak};       // row1: READ nz|tot per frame (the discriminator)
-      dbg_culprit_instr <= {src_addr_cap, srcb};              // row2: sample source addr-low | byte
-      dbg_derail_pc     <= portrait_nz_total;                 // row3: WRITE running non-zero portrait writes
+      if (blit_busy) begin if (bb_hold != 32'hFFFFFFFF) bb_hold <= bb_hold + 32'd1; end
+      else bb_hold <= 32'd0;
+      if (bb_hold > bb_hold_max) begin bb_hold_max <= bb_hold; bb_cmd_max <= dbg_blit_cmd; bb_cst_max <= dbg_vram_cst; end
+      if (vram_wr_busy) begin if (wb_hold != 32'hFFFFFFFF) wb_hold <= wb_hold + 32'd1; end
+      else wb_hold <= 32'd0;
+      if (wb_hold > wb_hold_max) wb_hold_max <= wb_hold;
+      dbg_derailed      <= 1'b0;
+      dbg_culprit_pc    <= bb_hold_max;                         // row1: max consecutive clks blit_busy held high (wedge = huge)
+      dbg_culprit_instr <= {5'b0, bb_cst_max, bb_cmd_max[7:0]}; // row2: 0x0X42 = {C-lane state X | cmd byte 42}
+      dbg_derail_pc     <= wb_hold_max;                         // row3: max consecutive clks vram_wr_busy held high
     end
   end
 `elsif DIAG_GFX

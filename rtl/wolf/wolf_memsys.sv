@@ -138,6 +138,7 @@ module wolf_memsys
 
   // Observability
   output logic        vram_wr_busy,  // VRAM write path draining (accept-level) -> DPYSTRT flip gate
+  output logic [2:0]  dbg_vram_cst,  // DIAG: C-lane drain FSM state passthrough (pin the wedge)
   output logic        blit_busy
 `ifdef DIAG_FLIP
   , output logic        dbg_blit_trig   // blit-command capture taps (from wolf_dma)
@@ -267,7 +268,8 @@ module wolf_memsys
     .pic_rdata(pic_rdata_int), .pic_status({3'h0, pic_status_int}),
     .watchdog_kick(watchdog_kick), .gfxbank_o(gfxbank_o),
     .erase_start(erase_start), .erase_row0(erase_row0),
-    .erase_lines(erase_lines), .erase_busy(erase_busy)
+    .erase_lines(erase_lines), .erase_busy(erase_busy),
+    .dbg_vram_cst(dbg_vram_cst)
 `ifdef YM_EXT_RD
     , .gfx_rd(cpu_gfx_rd), .gfx_raddr(cpu_gfx_raddr),
       .gfx_rdata(cpu_gfx_rdata), .gfx_rack(cpu_gfx_rack), .cgfx_is_rom(cpu_gfx_is_rom)

@@ -43,6 +43,7 @@ module stv_vram_ddr_top #(
     input  logic [15:0]  fb_wdata,
     output logic         fb_ack,
     output logic         wr_busy,     // write path still draining (combiner/FIFO/C-lane) — for the blit-done handshake
+    output logic [2:0]   dbg_cst,     // DIAG: C-lane drain FSM state (C_IDLE/C_RD/C_MRG/C_WR/C_BURST) — pin the wedge point
     // autoerase sweep
     input  logic         erase_start,
     input  logic [8:0]   erase_row0,
@@ -296,6 +297,7 @@ module stv_vram_ddr_top #(
     // separate posted-write-settle counter anywhere in the tree (a prior PW_SETTLE experiment,
     // 3cbae0b, was fully reverted by e1eff3b; this comment previously referenced it stale).
     assign wr_busy = c_busy;
+    assign dbg_cst = cst;    // DIAG: expose the C-lane FSM state to pin C_RD (RMW read) vs C_WR (drain)
     function automatic [63:0] lane_merge(input [63:0] base, input [63:0] neu, input [3:0] m);
         lane_merge = {m[3] ? neu[63:48] : base[63:48], m[2] ? neu[47:32] : base[47:32],
                       m[1] ? neu[31:16] : base[31:16], m[0] ? neu[15:0]  : base[15:0]};
@@ -424,17 +426,32 @@ module stv_vram_ddr_top #(
                         c_wr <= 1'b1;  c_start <= 1'b1;  cst <= C_WR;
                         c_fwd <= hd_data;  c_fwd_beat <= hd_beat;  c_fwd_v <= 1'b1;
                     end
-                end else if (c_fwd_v && (c_fwd_beat == hd_beat)) begin     // PARTIAL: own-write fwd
-                    cf_mask <= hd_mask;  cf_data <= hd_data;  cf_beat <= hd_beat;
+                end else begin                                             // PARTIAL beat
+`ifdef PARTIAL_BE_WRITE
+                    // N64-STYLE (2026-07-14): write the partial byte-enables DIRECTLY as a single beat —
+                    // NO RMW read, NO fwd-merge. This DELETES C_RD (the character-wedge state) entirely;
+                    // busy can't hang because there is no read to stall. Correctness relies on the f2h
+                    // bridge honoring per-byte BE on a 1-beat write = a live re-test of P1.5(a) (the N64
+                    // ships doing exactly this). If (a) is real the partial pixels drop (holey chars) BUT
+                    // the CPU does NOT freeze -> a clean visible discriminator, never worse than today.
                     wf_rptr <= wf_rptr + 1'b1;
-                    c_wdata <= lane_merge(c_fwd, hd_data, hd_mask);
-                    c_addr <= {9'd0, hd_beat};  c_be <= 8'hFF;
+                    c_addr <= {9'd0, hd_beat};  c_wdata <= hd_data;
+                    c_be   <= {{2{hd_mask[3]}}, {2{hd_mask[2]}}, {2{hd_mask[1]}}, {2{hd_mask[0]}}};
                     c_wr <= 1'b1;  c_start <= 1'b1;  cst <= C_WR;
-                    c_fwd <= lane_merge(c_fwd, hd_data, hd_mask);  c_fwd_beat <= hd_beat;
-                end else begin                                             // PARTIAL: RMW read first
-                    cf_mask <= hd_mask;  cf_data <= hd_data;  cf_beat <= hd_beat;
-                    wf_rptr <= wf_rptr + 1'b1;
-                    c_addr <= {9'd0, hd_beat};  c_wr <= 1'b0;  c_start <= 1'b1;  cst <= C_RD;
+`else
+                    if (c_fwd_v && (c_fwd_beat == hd_beat)) begin           // own-write fwd
+                        cf_mask <= hd_mask;  cf_data <= hd_data;  cf_beat <= hd_beat;
+                        wf_rptr <= wf_rptr + 1'b1;
+                        c_wdata <= lane_merge(c_fwd, hd_data, hd_mask);
+                        c_addr <= {9'd0, hd_beat};  c_be <= 8'hFF;
+                        c_wr <= 1'b1;  c_start <= 1'b1;  cst <= C_WR;
+                        c_fwd <= lane_merge(c_fwd, hd_data, hd_mask);  c_fwd_beat <= hd_beat;
+                    end else begin                                         // RMW read first
+                        cf_mask <= hd_mask;  cf_data <= hd_data;  cf_beat <= hd_beat;
+                        wf_rptr <= wf_rptr + 1'b1;
+                        c_addr <= {9'd0, hd_beat};  c_wr <= 1'b0;  c_start <= 1'b1;  cst <= C_RD;
+                    end
+`endif
                 end
             end
             case (cst)

@@ -185,10 +185,10 @@ pll pll
 	.locked(locked)
 );
 
-// pixel-clock enable: 96 MHz / 12 = 8 MHz (Smash T.V. pixel clock)
+// pixel-clock enable: 80 MHz / 10 = 8 MHz (was 96/12; PLL dropped to 80 for timing margin, ce_pix unchanged)
 reg [3:0] cediv = 0;
 wire ce_pix = (cediv == 4'd0);
-always @(posedge clk_sys) cediv <= (cediv == 4'd11) ? 4'd0 : cediv + 4'd1;
+always @(posedge clk_sys) cediv <= (cediv == 4'd9) ? 4'd0 : cediv + 4'd1;
 
 ////////////////////////////////////////////////////////////////////////////////
 // HPS IO

@@ -201,6 +201,7 @@ module wolf_mem
   // CPU field RMW + blitter fb writes + autoerase + scanout onto ONE 16-bit SDRAM channel.
   , output logic        fb_ack      // blitter write accepted (self-paces the blitter)
   , output logic        fb_wr_busy  // VRAM write path still draining (blit-done handshake gate)
+  , output logic [2:0]  dbg_vram_cst // DIAG: C-lane drain FSM state passthrough (pin the wedge)
   , input  logic        scan_req    // video scanout read request (held until scan_ack)
   , input  logic [18:0] scan_addr   // VRAM entry to read
   , output logic [15:0] scan_data   // scanout read data (valid at scan_ack)
@@ -831,6 +832,7 @@ module wolf_mem
     .req(vsd_req), .we(we_q), .widx(widx), .boff(boff), .sz(sz_q), .wd(wd_q),
     .videobank(videobank), .dma_palette(dma_palette), .rdata(vsd_rdata), .done(vsd_done),
     .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(fb_ack), .wr_busy(fb_wr_busy),
+    .dbg_cst(dbg_vram_cst),
     .erase_start(erase_start), .erase_row0(erase_row0), .erase_lines(erase_lines),
     .erase_busy(erase_busy),
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
@@ -849,6 +851,7 @@ module wolf_mem
     .sd_addr(vsd_addr), .sd_din(vsd_din), .sd_be(vsd_be), .sd_rd(vsd_rd), .sd_wr(vsd_wr),
     .sd_dout(vsd_dout), .sd_ack(vsd_ack));
   assign fb_wr_busy = 1'b0;   // vram_sdram_top: no write-behind FIFO -> fb_ack already means committed
+  assign dbg_vram_cst = 3'd0; // BRAM path has no C-lane FSM
 `endif
 `endif
 
