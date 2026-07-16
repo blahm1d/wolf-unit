@@ -248,6 +248,17 @@ module wolf_top
   logic        erase_busy, blit_busy;
   wire  [2:0]  dbg_vram_cst;   // DIAG: C-lane drain FSM state (from stv_vram_ddr_top) — pin the wedge
   logic        vram_wr_busy;   // VRAM write path draining (from memsys) -> DPYSTRT flip gate
+  // DCS sound-status LATCH half of io_r case4 (0x0187FFC0 low bits) — wolf_dcs_stub.sv, a small
+  // DYNAMIC model (write sets input-full, modeled auto-ack clears it; see that file's header for
+  // the dcs.cpp gospel citations). Replaces the old frozen 16'h0C00 constant. wolf_pic (bits
+  // [15:12], the OTHER half of the same word) is untouched.
+  logic        snd_data_wr_w, snd_reset_w;
+  logic [15:0] snd_stat_w;
+  wolf_dcs_stub u_dcs_stub (
+    .clk(clk), .rst(core_rst),
+    .snd_reset(snd_reset_w), .snd_data_wr(snd_data_wr_w),
+    .snd_stat(snd_stat_w)
+  );
   // palette write-tap (wolf: 15-bit palette index, 32768-color)
   logic        palv_we_a, palv_we_b; logic [14:0] palv_aa, palv_ba; logic [15:0] palv_awd, palv_bwd;
 
@@ -275,20 +286,21 @@ module wolf_top
     .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
     .inputs(inputs), .int1(int1),
-    // DCS sound: DEFERRED -> write taps open, read taps STUBBED AT THE IDLE-DCS VALUES
-    // (were tied 0 = "latches permanently full" = the WRONG protocol state):
-    //  snd_stat = dcs.control_r() = m_latch_control, idle = LCTRL_OUTPUT_EMPTY 0x400
-    //    | LCTRL_INPUT_EMPTY 0x800 = 0x0C00 (dcs.cpp:174-175,1452 — the REV_DCS1
-    //    early-return is commented out "== 1 check breaks mk3", mk3 gets the full
-    //    latch_control). MEASURED: every early io_r case-4 poll reads low12=0xC00
-    //    (mame-gospel/trace/picpoll.txt POLL#1..; exp2b_iobreak.txt:6 lastval=1C00
-    //    = pic bit12 | 0xC00). 0x0C00 = "input consumed + no output pending", so
-    //    every bounded sound wait falls through instead of wedging.
-    //  snd_rdata = dcs.data_r()&0xFF (midwunit_m.cpp:364-370). With no DCS the data
-    //    latch never fills; stub 0xFF (idle/pulled-up bus, all-inactive) rather than
-    //    0x00 (a real DCS response byte value the boot could mistake for a reply).
-    .snd_data_wr(), .snd_data_o(), .snd_reset(),
-    .snd_rdata(8'hFF), .snd_stat(16'h0C00),
+    // DCS sound: audio DATA/DAC/ADSP-2105 execution is still DEFERRED (separate project,
+    // D:/deck/fpga/umk3/dcs-core) but the host-visible STATUS-LATCH half of io_r case4 is now a
+    // faithful DYNAMIC model (wolf_dcs_stub.sv, instantiated above as u_dcs_stub) instead of a
+    // frozen constant. It was found (this session) that a real poll during the char-select
+    // portrait BUILD (34010 PC FFB5A310/FFB5A2E0, mame-gospel/trace/measure_inputs.txt) observes
+    // snd_stat TRANSITION (0xC00 idle <-> 0x400 input-full) across 3 reads — a frozen 0x0C00 can
+    // never reproduce that. See wolf_dcs_stub.sv's header for the full dcs.cpp gospel citations
+    // (control_r()/data_w()/m_auto_ack) and mame-gospel/trace/picpoll.txt for the earlier
+    // boot-time poll (a DIFFERENT PC, FFBBEC80) that established snd_stat is a don't-care there.
+    //  snd_rdata = dcs.data_r()&0xFF (midwunit_m.cpp:364-370). With no DCS data path modeled the
+    //    data latch never fills; stub 0xFF (idle/pulled-up bus, all-inactive) rather than
+    //    0x00 (a real DCS response byte value the boot could mistake for a reply). UNCHANGED —
+    //    out of scope (status bits only, per wolf_dcs_stub.sv header).
+    .snd_data_wr(snd_data_wr_w), .snd_data_o(), .snd_reset(snd_reset_w),
+    .snd_rdata(8'hFF), .snd_stat(snd_stat_w),
     // Security PIC: wolf_memsys has an INTERNAL wolf_pic; external ports tied off (cf. boot TB).
     .pic_wr(), .pic_wdata(), .pic_reset(),
     .pic_rdata(8'h00), .pic_status(4'h0),
