@@ -190,12 +190,16 @@ module wolf_top
   core_state_t state_w; instr_word_t instr_w;
 
   logic [15:0] dpystrt_w;   // P0024 tap: DPYSTRT -> display double-buffer base row
+  logic [15:0] dpyadr_w;    // live display address; game writes this to apply the flip now
+  logic        tms_vblank_start; // exact internal-raster DPYADR load edge
   tms34010_core u_core (
     .clk(clk), .ce_cpu(cpu_ce), .ce_pix(ce_pix), .rst(core_rst_sys),
     .mem_req(cpu_req), .mem_we(cpu_we), .mem_addr(cpu_addr), .mem_size(cpu_size),
     .mem_wdata(cpu_wdata), .mem_rdata(cpu_rdata), .mem_ack(cpu_ack),
     .state_o(state_w), .pc_o(pc_dbg), .instr_word_o(instr_w),
-    .illegal_opcode_o(illegal_dbg), .dpystrt_o(dpystrt_w), .lint1_in(int1));
+    .illegal_opcode_o(illegal_dbg), .dpystrt_o(dpystrt_w),
+    .dpyadr_o(dpyadr_w),
+    .vblank_start_o(tms_vblank_start), .lint1_in(int1));
 
   // memsys-domain memory interface (clk); fed by the CDC's memsys side
   logic mem_req, mem_we; logic [ADDR_WIDTH-1:0] mem_addr; logic [FIELD_SIZE_WIDTH-1:0] mem_size;
@@ -357,6 +361,7 @@ module wolf_top
     .H_ACT(H_ACT), .H_FP(H_FP), .H_SYNC(H_SYNC), .H_BP(H_BP),
     .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP),
     .COL_TAP(COL_TAP),
+    .USE_TMS_RASTER_SYNC(1),
     .NCOL(H_ACT + COL_TAP)             // prefetch [0,H_ACT+COL_TAP): covers reads at
                                         // (COL_TAP..COL_TAP+H_ACT-1); yunit_scanline's
                                         // loader always starts filling at column 0, so
@@ -364,10 +369,11 @@ module wolf_top
                                         // undershoots and leaves the tail uninitialized.
   ) u_video (
     .clk(clk), .rst(core_rst), .ce_pix(ce_pix),
-    // DPYSTRT double-buffer: row = (DPYSTRT ^ 0xfffc) >> 4 (MAME get_display_params,
-    // tms34010.cpp:1150-1152); the game flips 0xFFFC<->0xEFFC per frame = base row
-    // 0<->256 (wolf_video.sv:30 measured). wolf_video commits it early in vblank after writes settle.
-    .disp_row0(19'((dpystrt_w ^ 16'hfffc) >> 4)),   // (was hardcoded row0)
+    .raster_vblank_start(tms_vblank_start),
+    // DPYADR double-buffer: row = (DPYADR ^ 0xfffc) >> 4 (MAME get_display_params,
+    // tms34010.cpp:1150-1152). Hardware loads it from DPYSTRT at VSBLNK and the game
+    // may override it during blanking; 0xFFFC<->0xEFFC maps to base row 0<->256.
+    .disp_row0(19'((dpyadr_w ^ 16'hfffc) >> 4)),
     .wr_busy(vram_wr_busy),   // gate the double-buffer flip until VRAM writes drain (commit-timing)
     .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),

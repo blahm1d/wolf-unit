@@ -66,7 +66,8 @@ module tb_wolf_video_ddr_pageflip;
   always_ff @(posedge clk) if (ce) s_pdata <= palf(s_paddr);
   wolf_video_top #(
     .H_ACT(HA), .H_FP(HF), .H_SYNC(HS), .H_BP(HB),
-    .V_ACT(VA), .V_FP(VF), .V_SYNC(VS), .V_BP(VB), .NCOL(HA+56), .FLIP_SETTLE_CYCLES(8)
+    .V_ACT(VA), .V_FP(VF), .V_SYNC(VS), .V_BP(VB), .NCOL(HA+56),
+    .FLIP_SETTLE_CYCLES(8), .FLIP_PREFETCH_LINES(1)
   ) u_dut (
     .clk(clk), .rst(rst), .ce_pix(ce), .disp_row0(target_row), .wr_busy(wr_busy),
     .pal_raddr(s_paddr), .pal_rdata(s_pdata),
@@ -94,7 +95,8 @@ module tb_wolf_video_ddr_pageflip;
   end
   wolf_video #(
     .H_ACT(HA), .H_FP(HF), .H_SYNC(HS), .H_BP(HB),
-    .V_ACT(VA), .V_FP(VF), .V_SYNC(VS), .V_BP(VB), .FLIP_SETTLE_CYCLES(8)
+    .V_ACT(VA), .V_FP(VF), .V_SYNC(VS), .V_BP(VB),
+    .FLIP_SETTLE_CYCLES(8), .FLIP_PREFETCH_LINES(1)
   ) u_ref (
     .clk(clk), .rst(rst), .ce_pix(ce), .disp_row0(target_row), .wr_busy(wr_busy),
     .active_row0(r_active), .vram_raddr(r_addr), .vram_rdata(r_data),

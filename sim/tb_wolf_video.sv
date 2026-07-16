@@ -56,9 +56,11 @@ module tb_wolf_video;
   end
 
   wolf_video #(.H_ACT(H_ACT), .H_FP(H_FP), .H_SYNC(H_SYNC), .H_BP(H_BP),
-               .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP)) dut (
-    .clk(clk), .rst(rst), .ce_pix(ce),
+               .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP),
+               .FLIP_PREFETCH_LINES(1)) dut (
+    .clk(clk), .rst(rst), .ce_pix(ce), .raster_vblank_start(1'b0),
     .disp_row0(disp_row0),
+    .wr_busy(1'b0), .active_row0(),
     .vram_raddr(vram_raddr), .vram_rdata(vram_rdata),
     .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
     .vid_r(vr), .vid_g(vg), .vid_b(vb),

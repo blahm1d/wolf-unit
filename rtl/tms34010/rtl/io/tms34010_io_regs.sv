@@ -69,6 +69,8 @@ module tms34010_io_regs
   output logic [15:0]           intenb_o, // INTENB: maskable-interrupt enables
   output logic [15:0]           intpend_o,// INTPEND: maskable-interrupt pending bits
   output logic [15:0]           dpystrt_o,// P0024: DPYSTRT (display start) — double-buffer page tap
+  output logic [15:0]           dpyadr_o, // live DPYADR page; software may override it in vblank
+  output logic                  vblank_start_o, // edge where hardware loads DPYADR from DPYSTRT
   output logic [15:0]           hstctlh_o,// HSTCTLH: host control (NMI/NMIM in bits 8/9)
   input  wire logic                  nmi_clear,// 1-cycle: clear HSTCTLH.NMI (device took NMI)
   input  wire logic                  wvp_set,  // 1-cycle: set INTPEND.WV (window violation)
@@ -127,7 +129,8 @@ module tms34010_io_regs
     .hblank      (vid_hb_unused),
     .vblank      (vid_vb_unused),
     .blank       (vid_bl_unused),
-    .dpyint_pulse(dpyint_pulse)
+    .dpyint_pulse(dpyint_pulse),
+    .vblank_start(vblank_start_o)
   );
 
   // Async read: the selected register, or 0 when the address is not in
@@ -181,6 +184,7 @@ module tms34010_io_regs
   assign convsp_o  = io_reg[IO_IDX_CONVSP];
   assign control_o = io_reg[IO_IDX_CONTROL];
   assign dpystrt_o = io_reg[IO_IDX_DPYSTRT];  // P0024
+  assign dpyadr_o  = io_reg[IO_IDX_DPYADR];
   assign pmask_o   = io_reg[IO_IDX_PMASK];
   assign intenb_o  = io_reg[IO_IDX_INTENB];
   // P0016: X1P mirrors the LINT1 pin level into the pending view.
@@ -221,6 +225,11 @@ module tms34010_io_regs
       // game sets up video. Harmless while IE=0, but keep it clean.
       if (dpyint_pulse && io_reg[IO_IDX_VTOTAL] != 16'h0) begin
         io_reg[IO_IDX_INTPEND][INT_DI_BIT] <= 1'b1;
+      end
+      // Entering VSBLNK loads DPYADR from DPYSTRT. A same-cycle explicit
+      // DPYADR write wins so software can override the automatic load.
+      if (vblank_start_o && !(req && we && is_io && (idx == IO_IDX_DPYADR))) begin
+        io_reg[IO_IDX_DPYADR] <= io_reg[IO_IDX_DPYSTRT];
       end
     end
   end

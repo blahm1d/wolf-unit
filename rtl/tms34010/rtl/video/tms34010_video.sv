@@ -70,11 +70,15 @@ module tms34010_video
   output logic        hblank,     // 1 = horizontal blanking
   output logic        vblank,     // 1 = vertical blanking
   output logic        blank,      // 1 = blanked (either axis)
-  output logic        dpyint_pulse// one-clock strobe at the DPYINT scan line start
+  output logic        dpyint_pulse,// one-clock strobe at the DPYINT scan line start
+  output logic        vblank_start // one-clock strobe on the edge entering VSBLNK
 );
 
   logic hwrap;
   assign hwrap = (hcount == htotal);
+
+  logic [15:0] vcount_next;
+  assign vcount_next = (vcount == vtotal) ? 16'd0 : (vcount + 16'd1);
 
   // Dot-clock enable. Unconnected `ce` (legacy TBs) -> HIGH (full rate); a driven
   // `ce` passes straight through. Synthesis sees `== 1'b0` (z/x cannot exist).
@@ -112,6 +116,11 @@ module tms34010_video
   // holds HCOUNT==0 at VCOUNT==DPYINT, i.e. once per frame. (At full rate ce_eff
   // is constant 1 and HCOUNT==0 lasts one clk, reproducing the original strobe.)
   assign dpyint_pulse = ce_eff && (hcount == 16'd0) && (vcount == dpyint);
+
+  // The 34010 loads DPYADR from DPYSTRT at the start of VSBLNK. Export the
+  // exact counter edge so external scanout shares that frame boundary.
+  assign vblank_start = ce_eff && hwrap && (htotal != 16'd0) && (vtotal != 16'd0)
+                      && (vcount_next == vsblnk);
 
 endmodule : tms34010_video
 

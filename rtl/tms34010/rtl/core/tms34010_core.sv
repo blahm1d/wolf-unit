@@ -75,6 +75,8 @@ module tms34010_core
   output wire instr_word_t                         instr_word_o,
   output logic                                illegal_opcode_o,
   output logic [15:0]                         dpystrt_o,   // P0024: DPYSTRT tap (display double-buffer)
+  output logic [15:0]                         dpyadr_o,    // live DPYADR page, including software override
+  output logic                                vblank_start_o, // exact DPYADR<-DPYSTRT frame boundary
 
   // P0016: external interrupt pin LINT1 (level; e.g. Y-unit DMA-done). Mirrored
   // into INTPEND.X1P by the io_regs block. X/Z-safe there, so legacy TBs that
@@ -2382,6 +2384,8 @@ module tms34010_core
     .intenb_o (io_intenb),
     .intpend_o(io_intpend),
     .dpystrt_o(dpystrt_o),   // P0024: straight out (no core-internal use)
+    .dpyadr_o(dpyadr_o),
+    .vblank_start_o(vblank_start_o),
     .hstctlh_o(io_hstctlh),
     .nmi_clear(nmi_clear),
     .wvp_set  (wvp_set),

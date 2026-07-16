@@ -22,6 +22,8 @@ list_source_inputs() {
     "$ROOT/sim/run_wolf_video_ddr_pageflip.sh" \
     "$ROOT/sim/tb_wolf_video_pageflip_seam.sv" \
     "$ROOT/sim/tb_wolf_video_flip_guard.sv" \
+    "$ROOT/sim/tb_tms_dpyadr_load.sv" \
+    "$ROOT/sim/tb_wolf_video_tms_lock.sv" \
     "$ROOT/sim/tb_wolf_video_ddr_pageflip.sv" \
     "$ROOT/sim/run_wolf_vram_hirow.sh" "$ROOT/sim/tb_wolf_vram_hirow.sv" \
     "$ROOT/sim/run_wolf_gfxdl_e2e.sh" "$ROOT/sim/run_wolf_gfxdl_full.sh" \

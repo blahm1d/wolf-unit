@@ -8,9 +8,9 @@
 //
 // Deltas vs Y-unit (yunit_video_top):
 //   - wolf_video (not yunit_video): 15-bit pal_raddr (NO pen_map6 fold), 400x254 timing.
-//   - disp_row0 is a live INPUT (the 34010 DPYSTRT double-buffer base, 0 or 256),
-//     committed by wolf_video in the first blank line after writes settle, then passed
-//     to yunit_scanline so page scanout and line prefetch change together.
+//   - disp_row0 is the live 34010 DPYADR double-buffer base (0 or 256). The TMS
+//     VSBLNK pulse phase-locks wolf_video; bounded blank-time publication then passes
+//     the same committed page to yunit_scanline so scanout and prefetch change together.
 //   - scan_addr stays [17:0] for the first flash (SDRAM VRAM path); the display reads
 //     rows 0..509 which fit 18 bits. (Widens to [18:0] only in the DDR3 VRAM phase.)
 //
@@ -25,12 +25,15 @@ module wolf_video_top
   parameter int V_ACT=254, V_FP=15, V_SYNC=3, V_BP=17,
   parameter logic [11:0] COL_TAP=56,   // DPYTAP<<1 (wolf_video.sv); NCOL must cover [COL_TAP,COL_TAP+H_ACT)
   parameter int NCOL=400,       // entries to prefetch per row (>= visible cols H_ACT)
-  parameter int FLIP_SETTLE_CYCLES=128
+  parameter int FLIP_SETTLE_CYCLES=128,
+  parameter int FLIP_PREFETCH_LINES=4,
+  parameter bit USE_TMS_RASTER_SYNC=0
 )(
   input  logic        clk,
   input  logic        rst,
   input  logic        ce_pix,
-  input  logic [FB_ADDR_W-1:0] disp_row0,   // 34010 DPYSTRT-derived display base row (0 for first flash)
+  input  logic        raster_vblank_start, // TMS34010 VSBLNK edge; phase-locks hardware scanout
+  input  logic [FB_ADDR_W-1:0] disp_row0,   // 34010 DPYADR-derived display base row
   input  logic        wr_busy,              // VRAM write path draining -> gate the double-buffer flip
   // palette read (15-bit index -> xRGB1555, to the emu's palette BRAM; 1-clk registered)
   output logic [14:0] pal_raddr,
@@ -52,9 +55,11 @@ module wolf_video_top
   wolf_video #(
     .H_ACT(H_ACT), .H_FP(H_FP), .H_SYNC(H_SYNC), .H_BP(H_BP),
     .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP),
-    .COL_TAP(COL_TAP), .FLIP_SETTLE_CYCLES(FLIP_SETTLE_CYCLES)
+    .COL_TAP(COL_TAP), .FLIP_SETTLE_CYCLES(FLIP_SETTLE_CYCLES),
+    .FLIP_PREFETCH_LINES(FLIP_PREFETCH_LINES), .USE_TMS_RASTER_SYNC(USE_TMS_RASTER_SYNC)
   ) u_video (
-    .clk(clk), .rst(rst), .ce_pix(ce_pix), .disp_row0(disp_row0), .wr_busy(wr_busy),
+    .clk(clk), .rst(rst), .ce_pix(ce_pix), .raster_vblank_start(raster_vblank_start),
+    .disp_row0(disp_row0), .wr_busy(wr_busy),
     .active_row0(active_row0), .vram_raddr(vram_raddr), .vram_rdata(vram_rdata),
     .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
     .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),

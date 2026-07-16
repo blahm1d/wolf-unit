@@ -132,8 +132,12 @@ grep -Fq 'RESULT: PASS -- DDR3 VRAM subsystem bit-exact' "$VRAM_LOG" || \
 [ -s "$VIDEO_DDR_LOG" ] || fail "Wolf DDR page-flip gate log is missing or empty"
 grep -Fq 'RESULT: PASS -- page-256 scanout seam matched' "$VIDEO_DDR_LOG" || \
   fail "page-256 line-prefetch seam gate did not pass cleanly"
-grep -Fq 'RESULT: PASS -- late page commit deferred to first blank line' "$VIDEO_DDR_LOG" || \
-  fail "vblank-only page commit gate did not pass cleanly"
+grep -Fq 'RESULT: PASS -- mid-blank page commit preserved prefetch margin' "$VIDEO_DDR_LOG" || \
+  fail "bounded vblank page commit gate did not pass cleanly"
+grep -Fq 'RESULT: PASS -- TMS DPYADR load and software override matched' "$VIDEO_DDR_LOG" || \
+  fail "TMS DPYADR publication gate did not pass cleanly"
+grep -Fq 'RESULT: PASS -- scanout phase-locked to TMS DPYADR boundary' "$VIDEO_DDR_LOG" || \
+  fail "TMS raster phase-lock gate did not pass cleanly"
 grep -Fq 'RESULT: PASS -- full DDR page-flip chain matched' "$VIDEO_DDR_LOG" || \
   fail "full Wolf DDR page-flip chain did not pass cleanly"
 [ -s "$HIROW_LOG" ] || fail "DDR3 VRAM high-row gate log is missing or empty"

@@ -65,17 +65,20 @@ module wolf_video
                                  // buried in a localparam) so callers can size their VRAM
                                  // prefetch window to cover [COL_TAP, COL_TAP+H_ACT) instead
                                  // of silently under-fetching (see wolf_top.sv NCOL).
-  parameter int FLIP_SETTLE_CYCLES = 128
+  parameter int FLIP_SETTLE_CYCLES = 128,
+  parameter int FLIP_PREFETCH_LINES = 4,
+  parameter bit USE_TMS_RASTER_SYNC = 0
 )(
   input  logic        clk,
   input  logic        rst,
   input  logic        ce_pix,       // pixel-clock enable
+  input  logic        raster_vblank_start, // exact TMS34010 edge entering VSBLNK
 
-  // Per-frame display base row (the 34010 DPYSTRT-derived rowaddr base). The
-  // integration point computes base = (DPYSTRT ^ 0xfffc) >> 4 (get_display_params,
+  // Per-frame display base row derived from the live 34010 DPYADR. The
+  // integration point computes base = (DPYADR ^ 0xfffc) >> 4 (get_display_params,
   // tms34010.cpp:1150-1152; DPYCTL bit10=0 so the XOR is active). Measured to be
   // only 0 (buffer A) or 256 (buffer B) — the double-buffer swap. Latched at the
-  // start of each vertical blank so it is stable for the whole frame.
+  // game's in-vblank DPYADR override selects the page for the coming active frame.
   input  logic [FB_ADDR_W-1:0] disp_row0,
   input  logic                 wr_busy,   // VRAM write path draining -> gate the flip (commit-timing)
 
@@ -103,47 +106,78 @@ module wolf_video
   logic        s0_de, s0_hs, s0_vs, s0_hb, s0_vb;
   logic [11:0] s0_x, s0_y;
 
-  // per-frame latched display base (double-buffer). GATED FLIP (2026-07-12, commit-timing fix):
-  // capture DPYSTRT at vblank entry but DON'T apply it until the VRAM write path has drained
-  // (wr_busy low) AND a settle window covering the HPS posted-write LAND (accept != land -- the
-  // DDRAM bus has no write-response). Serviced across vblank (~2ms of idle ce_pix), so the OLD
-  // (valid) frame keeps showing until the new back-buffer's writes have LANDED -> kills the
-  // top-of-screen tear where scanout reads the flipped buffer before its writes committed (the
-  // desert-stage top-corrupt/bottom-clean gradient + empty select portraits). Once per frame, in
-  // the video domain -> zero per-blit CPU cost (no pump starvation).
+  // Per-frame display base. In hardware the TMS34010 pulse phase-locks this raster to the
+  // same VSBLNK edge that loads DPYADR from DPYSTRT. Without that lock, the game can publish
+  // the next page against one raster while this block samples it against another and display
+  // the page while its large blit rectangles are still being painted.
   localparam [7:0] FLIP_SETTLE = FLIP_SETTLE_CYCLES[7:0]; // ~16us at default; < one hardware line
+  localparam int FLIP_COMMIT_LIMIT = V_TOTAL - FLIP_PREFETCH_LINES;
   logic [FB_ADDR_W-1:0] base_row, disp_row0_pend;
   logic        flip_armed;
+  logic        flip_wait_drain;
+  logic        tms_blank_window;
   logic [7:0]  flip_settle;
+  wire wr_busy_i = (wr_busy === 1'b1);
+  wire raster_sync_i = USE_TMS_RASTER_SYNC && (raster_vblank_start === 1'b1);
+  wire local_frame_start = !USE_TMS_RASTER_SYNC && (hc == H_TOTAL-1) && (vc == V_ACT-1);
+  wire frame_start = raster_sync_i || local_frame_start;
   assign active_row0 = base_row;
 
   always_ff @(posedge clk) begin
     if (rst) begin
       hc <= '0; vc <= '0; vblank_irq <= 1'b0; base_row <= '0;
-      disp_row0_pend <= '0; flip_armed <= 1'b0; flip_settle <= FLIP_SETTLE;
+      disp_row0_pend <= '0; flip_armed <= 1'b0; flip_wait_drain <= 1'b0;
+      flip_settle <= FLIP_SETTLE; tms_blank_window <= 1'b0;
     end else if (ce_pix) begin
       vblank_irq <= 1'b0;
-      if (hc == H_TOTAL-1) begin
+      if (raster_sync_i) begin
+        // TMS HCOUNT=0 is the start of sync. This module rotates the raster to
+        // ACTIVE-first coordinates, so the equivalent point is H_ACT+H_FP.
+        // VCOUNT has just entered VSBLNK; the vertical coordinate advances to
+        // V_ACT when the horizontal back porch reaches the next active start.
+        hc <= H_ACT + H_FP;
+        vc <= V_ACT - 1;
+        tms_blank_window <= 1'b1;
+      end else if (hc == H_TOTAL-1) begin
         hc <= '0;
-        if (vc == V_TOTAL-1) vc <= '0;
-        else begin
-          vc <= vc + 12'd1;
-          if (vc == V_ACT-1) begin
-            vblank_irq     <= 1'b1;         // entering vblank
-            disp_row0_pend <= disp_row0;    // capture the flip target -- do NOT apply yet
-            flip_armed     <= 1'b1;         // arm the gated flip
-            flip_settle    <= FLIP_SETTLE;
-          end
+        if (vc == V_TOTAL-1) begin
+          vc <= '0;
+          tms_blank_window <= 1'b0;
         end
+        else vc <= vc + 12'd1;
       end else hc <= hc + 12'd1;
-      // gated flip service: commit base_row only once writes have drained + settled
-      if (flip_armed) begin
-        if (wr_busy)                flip_settle <= FLIP_SETTLE;          // still draining -> reload
-        else if (flip_settle != 8'd0) flip_settle <= flip_settle - 8'd1;// count the accept->land settle
-        else if (s0_vb && (vc == V_ACT)) begin
-          // Commit only during the first blank line. A target that settles later waits one
-          // frame, preserving the remaining 34 lines for both scanline buffers to prefetch.
-          base_row <= disp_row0_pend; flip_armed <= 1'b0;
+
+      if (frame_start) begin
+        vblank_irq      <= 1'b1;
+        disp_row0_pend  <= disp_row0;
+        flip_armed      <= 1'b1;
+        flip_wait_drain <= wr_busy_i;
+        flip_settle     <= FLIP_SETTLE;
+      end else if (USE_TMS_RASTER_SYNC && tms_blank_window &&
+                   (disp_row0 != disp_row0_pend)) begin
+        // Wolf software writes DPYADR during the display interrupt to override
+        // the automatic DPYSTRT load for this frame. Follow that page change
+        // inside blanking, then require it to remain stable for the posting delay.
+        disp_row0_pend  <= disp_row0;
+        flip_armed      <= 1'b1;
+        flip_wait_drain <= wr_busy_i;
+        flip_settle     <= FLIP_SETTLE;
+      end else if (flip_armed) begin
+        // Wait for writes already outstanding at the page boundary. Once that
+        // drain edge arrives, the settle is one-shot: later writes belong to
+        // the newly hidden page and must not postpone this flip a whole frame.
+        if (flip_wait_drain) begin
+          if (!wr_busy_i) begin
+            flip_wait_drain <= 1'b0;
+            flip_settle <= FLIP_SETTLE;
+          end
+        end else if (flip_settle != 8'd0) begin
+          flip_settle <= flip_settle - 8'd1;
+        end else if (s0_vb && (vc < FLIP_COMMIT_LIMIT)) begin
+          // Reserve the final blank lines for both scan buffers to prefetch,
+          // while allowing a harmless first-line miss to recover this frame.
+          base_row <= disp_row0_pend;
+          flip_armed <= 1'b0;
         end
       end
     end

@@ -325,11 +325,11 @@ module stv_vram_ddr_top #(
     wire wf_empty = (wf_wptr == wf_rptr);
     wire wf_full  = (wf_wptr[WF_AW-1:0] == wf_rptr[WF_AW-1:0]) && (wf_wptr[WF_AW] != wf_rptr[WF_AW]);
     assign c_busy = (cst != C_IDLE) || (wc_mask != 4'd0) || !wf_empty;
-    // wr_busy covers both framebuffer C writes and A-side CPU/autoerase writes until the bridge has
-    // accepted them. NOTE: on the real
+    // wr_busy covers framebuffer C writes plus the full A-side CPU/autoerase write RMW,
+    // including its read and merge phases, until the bridge has accepted the write. NOTE: on the real
     // DDRAM (HPS f2h_sdram) bus this is bridge-ACCEPT, not DRAM-LAND (no write-response exists).
     // wolf_video adds the measured posted-write settle before publishing a new display page.
-    assign wr_busy = c_busy || sd_wr;
+    assign wr_busy = c_busy || sd_wr || (a_block && a_op_wr);
     assign dbg_cst = cst;    // DIAG: expose the C-lane FSM state to pin C_RD (RMW read) vs C_WR (drain)
     function automatic [63:0] lane_merge(input [63:0] base, input [63:0] neu, input [3:0] m);
         lane_merge = {m[3] ? neu[63:48] : base[63:48], m[2] ? neu[47:32] : base[47:32],
