@@ -17,8 +17,12 @@ list_source_inputs() {
     "$ROOT/Arcade-SmashTV.sv" \
     "$ROOT/releases/Ultimate Mortal Kombat 3.mra" \
     "$ROOT/sim/ddr3_avalon_model.sv" "$ROOT/sim/make_wolf_gfx_linear_hex.py" \
+    "$ROOT/sim/run_ddr3.sh" "$ROOT/sim/tb_vram_ddr_loopback.sv" \
+    "$ROOT/sim/tb_vram_ddr_xdiff.sv" \
+    "$ROOT/sim/run_wolf_vram_hirow.sh" "$ROOT/sim/tb_wolf_vram_hirow.sv" \
     "$ROOT/sim/run_wolf_gfxdl_e2e.sh" "$ROOT/sim/run_wolf_gfxdl_full.sh" \
     "$ROOT/sim/tb_wolf_gfxdl_e2e.sv" "$ROOT/sim/tb_wolf_gfxdl_full.sv" \
+    "$ROOT/sim/run_wolf_ddr3_contention.sh" "$ROOT/sim/tb_wolf_ddr3_contention.sv" \
     "$ROOT/sim/run_wolf_dcs_stub.sh" "$ROOT/sim/tb_wolf_dcs_stub.sv" \
     "$ROOT/sim/run_questa_wolf_boot_extrom_rate.sh" \
     "$ROOT/sim/tb_wolf_boot_extrom_rate.sv" "$ROOT/sim/sdram_model.sv" \

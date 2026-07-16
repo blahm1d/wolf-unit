@@ -53,7 +53,7 @@ module tb_vram_ddr_xdiff;
         .rd(s_sd_rd), .wr(s_sd_wr), .dout(s_sd_dout), .ack(s_sd_ack) );
 
     // ---- DDR3: stv_vram_ddr_top <-> ddr3_avalon_model ----
-    wire [31:0] d_rdata; wire d_done, d_fb_ack, d_erase_busy;
+    wire [31:0] d_rdata; wire d_done, d_fb_ack, d_wr_busy, d_erase_busy;
     wire [15:0] d_scan_data; wire d_scan_ack;
     reg  d_scan_req = 0; reg [17:0] d_scan_addr = 0;
     wire [28:0] d_addr; wire [7:0] d_burst; wire d_rd, d_we; wire [63:0] d_din; wire [7:0] d_be;
@@ -62,7 +62,7 @@ module tb_vram_ddr_xdiff;
         .clk(clk), .rst(rst), .sdram_por(sdram_por),
         .req(req), .we(we), .widx(widx), .boff(boff), .sz(sz), .wd(wd),
         .videobank(videobank), .dma_palette(dma_palette), .rdata(d_rdata), .done(d_done),
-        .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(d_fb_ack),
+        .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(d_fb_ack), .wr_busy(d_wr_busy),
         .erase_start(erase_start), .erase_row0(erase_row0), .erase_lines(erase_lines), .erase_busy(d_erase_busy),
         .scan_req(d_scan_req), .scan_addr(d_scan_addr), .scan_data(d_scan_data), .scan_ack(d_scan_ack),
         .ddram_addr(d_addr), .ddram_burstcnt(d_burst), .ddram_rd(d_rd), .ddram_we(d_we),
@@ -108,8 +108,18 @@ module tb_vram_ddr_xdiff;
         begin
             @(negedge clk); fb_addr=a; fb_wdata=d; fb_we=1;
             @(negedge clk); fb_we=0;
-            wait (s_fb_ack); wait (d_fb_ack);   // both self-paced (may be same/different cycles)
+            fork
+                wait (s_fb_ack);
+                wait (d_fb_ack);
+            join                                      // acks may pulse in either order
             repeat (4) @(negedge clk);
+        end
+    endtask
+
+    task fb_drain;
+        begin
+            do @(negedge clk); while (d_wr_busy);
+            repeat (2) @(negedge clk);
         end
     endtask
 
@@ -174,12 +184,14 @@ module tb_vram_ddr_xdiff;
             eb = d_err;
             cfg_ignore_be = 1'b1; cfg_maxburst = 8'd0; cfg_gapevery = 8'd0;
             fb_write(18'h1800, 16'h7777);                    // neighbor: beat 0x600 lane 0
+            fb_drain();                                      // fb_ack is combiner-accept, not DDR commit
             @(negedge clk); d_scan_addr = 18'd0; d_scan_req = 1;  // scanout MISS on row 0 -> 32-beat sub-burst
             repeat (6) @(negedge clk);                       // burst in flight, agent tst_busy=1
             rst = 1; @(negedge clk); @(negedge clk); rst = 0; // core rst pulse (sdram_por stays 0)
             @(negedge clk); d_scan_req = 0;
             repeat (2) @(negedge clk);
             fb_write(18'h1801, 16'h8888);                    // RMW write lane 1 -> must preserve lane 0
+            fb_drain();
             chk_entry_val(18'h1800, 16'h7777);               // neighbor survived reset + RMW
             chk_entry_val(18'h1801, 16'h8888);               // the write actually landed
             if (d_err !== eb) begin tb_err=tb_err+1; $display("[xdiff] FAIL: oracle violation across reset-mid-burst (%0d->%0d)", eb, d_err); end
@@ -282,6 +294,7 @@ module tb_vram_ddr_xdiff;
         fb_write(18'h1002, 16'h3333); fb_write(18'h1003, 16'h4444);
         // partial beat: write lanes 0 and 2, then lane 1 -> must not disturb 0/2
         fb_write(18'h1010, 16'hAAAA); fb_write(18'h1012, 16'hCCCC); fb_write(18'h1011, 16'hBBBB);
+        fb_drain();
         for (i=0;i<4;i=i+1) chk_entry(18'h1000 + i[17:0]);
         chk_entry(18'h1010); chk_entry(18'h1011); chk_entry(18'h1012);
         scan_row(9'd8, 20);   // end-to-end through the real scanout read path too
@@ -297,7 +310,8 @@ module tb_vram_ddr_xdiff;
         cfg_write_lat = 8'd200; cfg_maxburst = 8'd0; cfg_gapevery = 8'd0;   // latency > the write spacing
         fb_write(18'h1400, 16'hA1A1); fb_write(18'h1401, 16'hB2B2);   // 4 entries of one beat,
         fb_write(18'h1402, 16'hC3C3); fb_write(18'h1403, 16'hD4D4);   // written back-to-back (posted)
-        repeat (240) @(negedge clk);                                   // let the last posted write commit
+        fb_drain();                                                     // wait until the bridge accepts the combined beat
+        repeat (240) @(negedge clk);                                   // let the posted write commit
         chk_entry_val(18'h1400, 16'hA1A1); chk_entry_val(18'h1401, 16'hB2B2);
         chk_entry_val(18'h1402, 16'hC3C3); chk_entry_val(18'h1403, 16'hD4D4);
         $display("[xdiff] posted-write forwarding (cfg_write_lat=200): checked (errors so far=%0d)", tb_err);

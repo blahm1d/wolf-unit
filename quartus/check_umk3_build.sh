@@ -19,6 +19,10 @@ FULL_LOG="$ROOT/sim/build/tb_wolf_gfxdl_full.log"
 DCS_LOG="$ROOT/sim/build/tb_wolf_dcs_stub.log"
 RATE_LOG="$ROOT/sim/build/tb_wolf_boot_extrom_rate.vsim.log"
 ADAPTER_LOG="$ROOT/sim/build/tb_yunit_sdram_adapter_startup.log"
+VRAM_LOG="$ROOT/sim/build/tb_vram_ddr.log"
+HIROW_LOG="$ROOT/sim/build/tb_wolf_vram_hirow.log"
+CONTENTION_LOG="$ROOT/sim/build/ddr3_contention/contention.log"
+CONTROL_LOG="$ROOT/sim/build/ddr3_contention/control.log"
 
 fail() {
   printf 'FAIL: %s\n' "$1" >&2
@@ -97,6 +101,8 @@ fi
 [ -f "$CORE" ] || fail "generated core is missing"
 grep -Eq '^[[:space:]]*wolf_gfx_ddr_top[[:space:]]+u_gfxddr[[:space:]]*\(' "$CORE" || \
   fail "generated core has no active wolf_gfx_ddr_top u_gfxddr instance"
+grep -Eq '^[[:space:]]*stv_vram_ddr_top[[:space:]]*#\(' "$CORE" || \
+  fail "generated core has no active parameterized stv_vram_ddr_top instance"
 grep -Eq '^[[:space:]]*module[[:space:]]+wolf_gfxdl_guard' "$CORE" || \
   fail "generated core does not contain the download-drain guard"
 if grep -Eq "^[[:space:]]*assign[[:space:]]+gfx_dl_ack[[:space:]]*=[[:space:]]*1[[:space:]]*'[bB][[:space:]]*0[[:space:]]*;" "$CORE"; then
@@ -117,14 +123,32 @@ grep -Fq 'PASS: tb_wolf_boot_extrom_rate' "$RATE_LOG" || \
 [ -s "$ADAPTER_LOG" ] || fail "SDRAM startup-adapter gate log is missing or empty"
 grep -Fq 'PASS: tb_yunit_sdram_adapter_startup' "$ADAPTER_LOG" || \
   fail "SDRAM startup-adapter gate did not pass cleanly"
+[ -s "$VRAM_LOG" ] || fail "DDR3 VRAM loopback/cross-diff gate log is missing or empty"
+grep -Fq 'RESULT: PASS -- P0 DDR3 loopback verified' "$VRAM_LOG" || \
+  fail "DDR3 VRAM P0 loopback gate did not pass cleanly"
+grep -Fq 'RESULT: PASS -- DDR3 VRAM subsystem bit-exact' "$VRAM_LOG" || \
+  fail "DDR3 VRAM P1 cross-diff gate did not pass cleanly"
+[ -s "$HIROW_LOG" ] || fail "DDR3 VRAM high-row gate log is missing or empty"
+grep -Fq 'PASS: tb_wolf_vram_hirow' "$HIROW_LOG" || \
+  fail "DDR3 VRAM high-row gate did not pass cleanly"
 [ -s "$FULL_LOG" ] || fail "full 20 MB gfx download log is missing or empty"
 grep -Eq '^(# )?PASS: tb_wolf_gfxdl_full .*model_err=0\)' "$FULL_LOG" || \
   fail "full 20 MB paced gfx download gate did not pass cleanly"
+[ -s "$CONTENTION_LOG" ] || fail "DDR3 contention gate log is missing or empty"
+grep -Fq 'RESULT: PASS' "$CONTENTION_LOG" || \
+  fail "DDR3 contention gate did not pass cleanly"
+[ -s "$CONTROL_LOG" ] || fail "DDR3 control gate log is missing or empty"
+grep -Fq 'RESULT: PASS' "$CONTROL_LOG" || \
+  fail "DDR3 control gate did not pass cleanly"
 [ "$E2E_PASS" -nt "$RELEASE_MARKER" ] || fail "focused gfx gate predates this release run"
 [ "$DCS_LOG" -nt "$RELEASE_MARKER" ] || fail "DCS mailbox gate predates this release run"
 [ "$RATE_LOG" -nt "$RELEASE_MARKER" ] || fail "CPU-rate gate predates this release run"
 [ "$ADAPTER_LOG" -nt "$RELEASE_MARKER" ] || fail "SDRAM startup gate predates this release run"
+[ "$VRAM_LOG" -nt "$RELEASE_MARKER" ] || fail "DDR3 VRAM gate predates this release run"
+[ "$HIROW_LOG" -nt "$RELEASE_MARKER" ] || fail "DDR3 VRAM high-row gate predates this release run"
 [ "$FULL_LOG" -nt "$RELEASE_MARKER" ] || fail "full gfx gate predates this release run"
+[ "$CONTENTION_LOG" -nt "$RELEASE_MARKER" ] || fail "DDR3 contention gate predates this release run"
+[ "$CONTROL_LOG" -nt "$RELEASE_MARKER" ] || fail "DDR3 control gate predates this release run"
 bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH" || \
   fail "a release-gate input changed after the focused/full simulations"
 
@@ -133,7 +157,11 @@ bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH" || \
 [ "$RUN_MARKER" -nt "$DCS_LOG" ] || fail "hardware build did not follow the DCS mailbox gate"
 [ "$RUN_MARKER" -nt "$RATE_LOG" ] || fail "hardware build did not follow the CPU-rate gate"
 [ "$RUN_MARKER" -nt "$ADAPTER_LOG" ] || fail "hardware build did not follow the SDRAM startup gate"
+[ "$RUN_MARKER" -nt "$VRAM_LOG" ] || fail "hardware build did not follow the DDR3 VRAM gate"
+[ "$RUN_MARKER" -nt "$HIROW_LOG" ] || fail "hardware build did not follow the DDR3 VRAM high-row gate"
 [ "$RUN_MARKER" -nt "$FULL_LOG" ] || fail "hardware build did not follow the full gfx gate"
+[ "$RUN_MARKER" -nt "$CONTENTION_LOG" ] || fail "hardware build did not follow the DDR3 contention gate"
+[ "$RUN_MARKER" -nt "$CONTROL_LOG" ] || fail "hardware build did not follow the DDR3 control gate"
 [ "$CORE" -nt "$RUN_MARKER" ] || fail "generated RTL predates this hardware build"
 [ "$MAP_LOG" -nt "$CORE" ] || fail "map log predates generated RTL"
 [ "$INPUT_HASH" -nt "$MAP_LOG" ] || fail "input hash was not captured after map"
@@ -156,6 +184,8 @@ done
 
 grep -Fq -- '--verilog_macro=USE_DDR3_GFX=1' "$MAP_LOG" || \
   fail "Quartus map log does not record USE_DDR3_GFX=1"
+grep -Fq -- '--verilog_macro=USE_DDR3_VRAM=1' "$MAP_LOG" || \
+  fail "Quartus map log does not record USE_DDR3_VRAM=1"
 grep -Fq 'Analysis & Synthesis was successful. 0 errors' "$MAP_LOG" || fail "Quartus map did not pass"
 grep -Fq 'Fitter was successful. 0 errors' "$FIT_LOG" || fail "Quartus fit did not pass"
 grep -Fq 'Timing Analyzer was successful. 0 errors' "$STA_LOG" || fail "TimeQuest did not pass"

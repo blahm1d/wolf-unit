@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # build_hw.sh — full HW build (sv2v -> quartus map/fit/sta/asm -> releases/<name>.rbf).
-#   ./build_hw.sh [VERILOG_MACRO] [OUTNAME]
+#   ./build_hw.sh [VERILOG_MACROS] [OUTNAME]
 # e.g.  ./build_hw.sh DIAG_SDRAM=1 Arcade-SmashTV_diag     (SDRAM loopback diagnostic)
+#       ./build_hw.sh USE_DDR3_GFX=1,USE_DDR3_VRAM=1 Arcade-UMK3
 #       ./build_hw.sh "" Arcade-SmashTV_stocksdram          (normal core)
 set -eo pipefail   # pipefail: a failed quartus_* stage now stops the build (the tee|grep|tail
                    # pipe used to mask the map exit code -> a failed map wrongly ran fit/asm).
@@ -22,19 +23,31 @@ mkdir -p "$ROOT/build_syn"
 : > "$RUN_MARKER"
 
 export SV2V="${SV2V:-/c/tools/sv2v/sv2v-Windows/sv2v.exe}"
+MACROS=()
+SV2V_DEFS=()
 if [ -n "$MACRO" ]; then
-  # Most Wolf-unit RTL is converted before Quartus sees it, so feature defines
-  # must reach sv2v as well as quartus_map. Without this, USE_DDR3_GFX is
-  # stripped from the generated blob and MRA index 1 stalls at the FIFO HWM.
-  export SV2V_EXTRA="${SV2V_EXTRA:+$SV2V_EXTRA }-D$MACRO"
+  IFS=',' read -r -a MACROS <<< "$MACRO"
+  for feature in "${MACROS[@]}"; do
+    [[ "$feature" =~ ^[A-Za-z_][A-Za-z0-9_]*(=.*)?$ ]] || {
+      printf 'FAIL: invalid Verilog macro %q\n' "$feature" >&2
+      exit 2
+    }
+    SV2V_DEFS+=("-D$feature")
+  done
+
+  # Most Wolf-unit RTL is converted before Quartus sees it, so every feature
+  # define must reach sv2v as well as quartus_map.
+  export SV2V_EXTRA="${SV2V_EXTRA:+$SV2V_EXTRA }${SV2V_DEFS[*]}"
 fi
 echo "=== sv2v ==="
 bash "$ROOT/quartus/build_sv2v.sh"
 
 cd "$ROOT"
 MACROARG=()
-[ -n "$MACRO" ] && MACROARG=(--verilog_macro="$MACRO")
-echo "=== quartus_map ${MACRO:+(macro $MACRO)} ==="
+for feature in "${MACROS[@]}"; do
+  MACROARG+=(--verilog_macro="$feature")
+done
+echo "=== quartus_map ${MACRO:+(macros ${MACROS[*]})} ==="
 "$QBIN/quartus_map" $REV -c $REV "${MACROARG[@]}" 2>&1 | tee build_syn/hw_map.log | grep -iE "error|successful" | tail -3
 bash "$ROOT/quartus/hash_build_inputs.sh" write "$INPUT_HASH"
 echo "=== quartus_fit ==="
