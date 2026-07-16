@@ -1,11 +1,10 @@
-// wolf_dcs_stub.sv -- minimal DYNAMIC model of the DCS INPUT/OUTPUT-LATCH STATUS half of
-// io_r case 4 (host address 0x0187FFC0), replacing the frozen 16'h0C00 constant that used to
-// feed wolf_memsys's snd_stat port directly in wolf_top.sv.
+// wolf_dcs_stub.sv -- minimal host-mailbox model for the deferred UMK3 DCS core.
+// It models the input/output latch status at io_r case 4 (host address 0x0187FFC0)
+// and the one boot-time response needed by the Wolf main program.
 //
-// SCOPE: status-latch BITS only (LCTRL_OUTPUT_EMPTY/LCTRL_INPUT_EMPTY). No sound DATA byte, no
-// DAC, no ADSP-2105 execution -- that is the separate, larger effort at D:/deck/fpga/umk3/dcs-core
-// (out of scope here). wolf_pic.sv (the OTHER half of this same io_r case-4 word, bits[15:12])
-// is untouched -- already a faithful transcription.
+// SCOPE: host latches plus the measured UMK3 version transaction only. There is no DAC or
+// ADSP-2105 execution -- that remains the separate effort at D:/deck/fpga/umk3/dcs-core.
+// wolf_pic.sv (the other half of this same io_r case-4 word, bits[15:12]) is untouched.
 //
 // ---- Gospel (mame-gospel/dcs/dcs.cpp) ----
 // dcs_audio_device::control_r() (dcs.cpp:1442-1453) returns m_latch_control directly for our
@@ -47,10 +46,14 @@
 // dcs_reset(). So: while snd_reset is asserted, force idle; it only starts reacting to writes
 // once released (matching the gospel: reset_w(1) only CLEAR_LINEs the ADSP, no fresh dcs_reset()).
 //
-// OUTPUT_EMPTY (bit10): no DCS->host output traffic (output_latch_w()) is reachable in the window
-// this session measured (the portrait build only WRITES sound commands, never reads one back) ->
-// kept permanently 1 (empty), matching the prior frozen stub for that bit. Per DESIGN-RULES.md #2/#7:
-// don't chase fidelity in an unreached path; fold only what's measured.
+// ---- Measured UMK3 boot/version transaction ----
+// mame-gospel/trace/bootera_real.txt records the real board-facing sequence:
+//   host writes 03,E7; status becomes 0x800 (input empty, output full); host reads 02;
+//   status returns to 0xC00; host continues with 04,3D.
+// NBA Hangtime's same-hardware source independently identifies decimal track 999 (0x03E7) as
+// the revision request (nba-hangtime/SRC/DIAG.ASM:748-775). The response byte 0x02 is therefore
+// the smallest measured proxy that lets UMK3 complete its sound-version diagnostic while the
+// full DCS remains deferred. data_r() auto-ack empties the output latch (dcs.cpp:1626-1639).
 `default_nettype none
 
 module wolf_dcs_stub #(
@@ -62,33 +65,60 @@ module wolf_dcs_stub #(
   input  logic         rst,         // core power-on reset
   input  logic         snd_reset,   // wolf_mem's DCS reset line (active-HIGH = held in reset)
   input  logic         snd_data_wr, // 1-clk strobe: host wrote a sound-command byte (wolf_mem.sv:1216)
+  input  logic [7:0]   snd_data_i,  // byte written by the host
+  input  logic         snd_data_rd, // 1-clk strobe: host consumed snd_rdata
+  output logic [7:0]   snd_rdata,   // dcs.data_r() proxy
   output logic [15:0]  snd_stat     // -> io_r case4 low 12 bits (dcs.control_r(), dcs.cpp:1452)
 );
 
   localparam int CW = (ACK_DELAY <= 1) ? 1 : $clog2(ACK_DELAY + 1);
+  localparam logic [CW-1:0] ACK_LOAD = (ACK_DELAY <= 1) ? {CW{1'b0}} : ACK_DELAY - 1;
 
   logic               input_full;   // 1 = INPUT_EMPTY bit currently CLEAR (latch full/unconsumed)
+  logic               output_full;  // 1 = OUTPUT_EMPTY bit currently CLEAR (reply available)
   logic [CW-1:0]      ack_cnt;
+  logic [7:0]         prev_cmd;
+  logic [7:0]         output_data;
+  logic               reply_pending;
 
   always_ff @(posedge clk) begin
     if (rst || snd_reset) begin
-      // dcs_reset() (dcs.cpp:585-586): SET_INPUT_EMPTY() -> idle.
-      input_full <= 1'b0;
-      ack_cnt    <= '0;
-    end else if (snd_data_wr) begin
-      // dcs_delayed_data_w() (dcs.cpp:1516): SET_INPUT_FULL(). A fresh write always re-arms the
-      // ack countdown, even if a previous one was still pending (matches the real latch: a new
-      // write always clobbers/re-fulls it regardless of prior state).
-      input_full <= 1'b1;
-      ack_cnt    <= ACK_DELAY[CW-1:0];
-    end else if (input_full) begin
-      if (ack_cnt == '0) input_full <= 1'b0;        // modeled auto_ack (dcs.cpp:1559-1560/1548)
-      else               ack_cnt    <= ack_cnt - 1'b1;
+      // dcs_reset() (dcs.cpp:585-586): SET_INPUT_EMPTY()+SET_OUTPUT_EMPTY().
+      input_full    <= 1'b0;
+      output_full   <= 1'b0;
+      ack_cnt       <= '0;
+      prev_cmd      <= 8'h00;
+      output_data   <= 8'hFF;
+      reply_pending <= 1'b0;
+    end else begin
+      // data_r() with auto-ack consumes the DCS-to-host output latch.
+      if (snd_data_rd)
+        output_full <= 1'b0;
+
+      if (snd_data_wr) begin
+        // dcs_delayed_data_w() (dcs.cpp:1516): SET_INPUT_FULL(). A fresh write always
+        // re-arms the countdown and replaces the input byte.
+        input_full    <= 1'b1;
+        ack_cnt       <= ACK_LOAD;
+        reply_pending <= (prev_cmd == 8'h03) && (snd_data_i == 8'hE7);
+        prev_cmd      <= snd_data_i;
+      end else if (input_full) begin
+        if (ack_cnt == '0) begin
+          input_full <= 1'b0;                       // modeled input auto-ack
+          if (reply_pending) begin
+            output_data   <= 8'h02;
+            output_full   <= 1'b1;                  // output_latch_w(): SET_OUTPUT_FULL
+            reply_pending <= 1'b0;
+          end
+        end else begin
+          ack_cnt <= ack_cnt - 1'b1;
+        end
+      end
     end
   end
 
-  // bit11=INPUT_EMPTY (~input_full), bit10=OUTPUT_EMPTY (fixed 1, see header), bits[9:0]/[15:12]=0
-  // (bits[15:12] are wolf_top's pic_status OR-in, not ours to drive).
-  assign snd_stat = {4'h0, ~input_full, 1'b1, 10'h000};
+  // Bits[15:12] are wolf_top's PIC status and are not ours to drive.
+  assign snd_stat  = {4'h0, ~input_full, ~output_full, 10'h000};
+  assign snd_rdata = output_full ? output_data : 8'hFF;
 
 endmodule

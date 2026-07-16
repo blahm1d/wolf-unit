@@ -48,7 +48,7 @@ module tb_wolf_memsys;
 
   // ---- register taps + tap inputs (stubbed sound/PIC) ------------------
   logic        int1;
-  logic        snd_data_wr, snd_reset, pic_wr, pic_reset, watchdog_kick;
+  logic        snd_data_wr, snd_data_rd, snd_reset, pic_wr, pic_reset, watchdog_kick;
   logic  [7:0] snd_data_o, pic_wdata;
   logic  [1:0] gfxbank_o;
   logic        blit_busy, erase_busy;
@@ -94,7 +94,8 @@ module tb_wolf_memsys;
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
     .inputs(64'hDDDD_CCCC_BBBB_AAAA),
     .int1(int1),
-    .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_reset(snd_reset),
+    .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_data_rd(snd_data_rd),
+    .snd_reset(snd_reset),
     .snd_rdata(snd_rdata), .snd_stat(snd_stat),
     .pic_wr(pic_wr), .pic_wdata(pic_wdata), .pic_reset(pic_reset),
     .pic_rdata(pic_rdata), .pic_status(pic_status),
@@ -217,15 +218,16 @@ module tb_wolf_memsys;
   endtask
 
   // ---- latching monitors for 1-clk strobes -----------------------------
-  logic saw_snd_wr, saw_pic_wr, saw_wd, saw_int1;
+  logic saw_snd_wr, saw_snd_rd, saw_pic_wr, saw_wd, saw_int1;
   logic [7:0] cap_snd_byte, cap_pic_byte;
   always @(posedge clk) begin
     if (snd_data_wr)   begin saw_snd_wr <= 1'b1; cap_snd_byte <= snd_data_o; end
+    if (snd_data_rd)   saw_snd_rd <= 1'b1;
     if (pic_wr)        begin saw_pic_wr <= 1'b1; cap_pic_byte <= pic_wdata;  end
     if (watchdog_kick) saw_wd <= 1'b1;
     if (int1)          saw_int1 <= 1'b1;
   end
-  task automatic clr_mon; begin saw_snd_wr=0; saw_pic_wr=0; saw_wd=0; saw_int1=0; end endtask
+  task automatic clr_mon; begin saw_snd_wr=0; saw_snd_rd=0; saw_pic_wr=0; saw_wd=0; saw_int1=0; end endtask
 
   logic [31:0] d;
   initial begin
@@ -312,7 +314,9 @@ module tb_wolf_memsys;
     bus_write(32'h01680000, 6'd16, 32'h000000A5);
     check1("snd_data_wr_strobe", saw_snd_wr, 1'b1);
     check("snd_data_byte", {24'h0, cap_snd_byte}, 32'h000000A5);
+    clr_mon();
     bus_read(32'h01680000, 6'd16, d); check("sound_r", d, 32'h00000099);
+    check1("snd_data_rd_strobe", saw_snd_rd, 1'b1);
 
     // security PIC (INTERNAL wolf_pic loop): the 0x10/0x00 write pair above clocked
     // the first response byte through (midwayic.cpp:214-222: on the falling edge with

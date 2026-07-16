@@ -41,12 +41,15 @@ module tb_wolf_dcs_stub;
 
   logic        snd_reset   = 1'b0;
   logic        snd_data_wr = 1'b0;
+  logic [7:0]  snd_data_i  = 8'h00;
+  logic        snd_data_rd = 1'b0;
+  logic [7:0]  snd_rdata;
   logic [15:0] snd_stat;
 
   wolf_dcs_stub #(.ACK_DELAY(ACK_DELAY)) dut (
     .clk(clk), .rst(rst),
-    .snd_reset(snd_reset), .snd_data_wr(snd_data_wr),
-    .snd_stat(snd_stat)
+    .snd_reset(snd_reset), .snd_data_wr(snd_data_wr), .snd_data_i(snd_data_i),
+    .snd_data_rd(snd_data_rd), .snd_rdata(snd_rdata), .snd_stat(snd_stat)
   );
 
   // MUTATION double: the OLD behavior wolf_top.sv used before this fix -- a frozen constant,
@@ -66,10 +69,17 @@ module tb_wolf_dcs_stub;
     end
   endtask
 
-  task automatic do_write;
+  task automatic do_write(input logic [7:0] data);
     begin
-      @(negedge clk); snd_data_wr = 1'b1;
+      @(negedge clk); snd_data_i = data; snd_data_wr = 1'b1;
       @(negedge clk); snd_data_wr = 1'b0;
+    end
+  endtask
+
+  task automatic do_read;
+    begin
+      @(negedge clk); snd_data_rd = 1'b1;
+      @(negedge clk); snd_data_rd = 1'b0;
     end
   endtask
 
@@ -87,7 +97,7 @@ module tb_wolf_dcs_stub;
     chk16("T1 idle-at-reset", snd_stat, 16'h0C00);
 
     // ======================= T2: write -> INPUT FULL (0x400) =========
-    do_write;
+    do_write(8'hA5);
     // one clock after the write strobe deasserts, the latch must read FULL
     chk16("T2 full-after-write", snd_stat, 16'h0400);
     saw_full_dut |= (snd_stat == 16'h0400);
@@ -100,22 +110,22 @@ module tb_wolf_dcs_stub;
     chk16("T3 auto-ack settles idle", snd_stat, 16'h0C00);
 
     // ======================= T4: snd_reset forces + holds idle =======
-    do_write;
+    do_write(8'h5A);
     chk16("T4a full-after-write (pre-reset)", snd_stat, 16'h0400);
     @(negedge clk); snd_reset = 1'b1;
     @(negedge clk);
     chk16("T4b reset forces idle even mid-full", snd_stat, 16'h0C00);
     // a write strobe WHILE held in reset must not stick -- dcs_reset() always re-idles
-    do_write;
+    do_write(8'hC3);
     chk16("T4c write during reset-hold stays idle", snd_stat, 16'h0C00);
     @(negedge clk); snd_reset = 1'b0;
     @(negedge clk);
     chk16("T4d still idle right after release (no pending write)", snd_stat, 16'h0C00);
 
     // ======================= T5: re-arm on a 2nd write ================
-    do_write;                                  // t=0: full, countdown = ACK_DELAY
+    do_write(8'h12);                           // t=0: full, countdown = ACK_DELAY
     repeat (ACK_DELAY - 1) @(negedge clk);      // let it almost expire (1 tick left)
-    do_write;                                   // re-full: countdown RESET to ACK_DELAY
+    do_write(8'h34);                            // re-full: countdown RESET to ACK_DELAY
     // immediately after the re-write it must still read FULL, and it must NOT have settled
     // idle at what would have been the FIRST write's expiry time
     chk16("T5 re-armed still full", snd_stat, 16'h0400);
@@ -134,19 +144,76 @@ module tb_wolf_dcs_stub;
       $display("FAIL T6 mutation-kill: saw_full_dut=%0d saw_full_mut=%0d (expected dut=1,mut=0)", saw_full_dut, saw_full_mut);
     end
 
+    // ======================= T7: UMK3 boot version mailbox ==============
+    // MAME bootera_real.txt: W 03, W E7, status 0800, R 02, status 0C00.
+    do_write(8'h03);
+    for (i = 0; i < ACK_DELAY + 4 && snd_stat != 16'h0C00; i++) @(negedge clk);
+    chk16("T7a version high byte consumed", snd_stat, 16'h0C00);
+    do_write(8'hE7);
+    chk16("T7b version low byte input-full", snd_stat, 16'h0400);
+    for (i = 0; i < ACK_DELAY + 4 && snd_stat != 16'h0800; i++) @(negedge clk);
+    chk16("T7c response available", snd_stat, 16'h0800);
+    if (snd_rdata !== 8'h02) begin
+      errors++;
+      $display("FAIL T7d response byte: got %02X expected 02", snd_rdata);
+    end else begin
+      $display("ok   T7d response byte: 02");
+    end
+    repeat (ACK_DELAY + 3) @(negedge clk);
+    chk16("T7e output persists until read", snd_stat, 16'h0800);
+    if (snd_rdata !== 8'h02) begin
+      errors++;
+      $display("FAIL T7f persistent response byte: got %02X expected 02", snd_rdata);
+    end
+    do_read;
+    chk16("T7g read auto-acks output", snd_stat, 16'h0C00);
+    if (snd_rdata !== 8'hFF) begin
+      errors++;
+      $display("FAIL T7h empty data bus: got %02X expected FF", snd_rdata);
+    end else begin
+      $display("ok   T7h empty data bus: FF");
+    end
+
+    // ======================= T8: wrong sequence rejected ===============
+    do_write(8'h03);
+    for (i = 0; i < ACK_DELAY + 4 && snd_stat != 16'h0C00; i++) @(negedge clk);
+    do_write(8'h12);
+    for (i = 0; i < ACK_DELAY + 4 && snd_stat != 16'h0C00; i++) @(negedge clk);
+    do_write(8'hE7);
+    for (i = 0; i < ACK_DELAY + 4 && snd_stat != 16'h0C00; i++) @(negedge clk);
+    chk16("T8 wrong 03,12,E7 has no output", snd_stat, 16'h0C00);
+    if (snd_rdata !== 8'hFF) begin
+      errors++;
+      $display("FAIL T8 wrong sequence returned %02X expected FF", snd_rdata);
+    end
+
+    // ======================= T9: reset clears partial command ===========
+    do_write(8'h03);
+    @(negedge clk); snd_reset = 1'b1;
+    repeat (2) @(negedge clk);
+    snd_reset = 1'b0;
+    @(negedge clk);
+    do_write(8'hE7);
+    for (i = 0; i < ACK_DELAY + 4 && snd_stat != 16'h0C00; i++) @(negedge clk);
+    chk16("T9 reset clears partial 03", snd_stat, 16'h0C00);
+    if (snd_rdata !== 8'hFF) begin
+      errors++;
+      $display("FAIL T9 post-reset E7 returned %02X expected FF", snd_rdata);
+    end
+
     // ======================= verdict ==================================
-    if (errors == 0)
-      $display("PASS wolf_dcs_stub: idle-at-reset; write->FULL(0x400); modeled auto-ack->idle(0xC00); reset holds idle; re-arm on 2nd write; mutation-discriminating vs the old frozen constant.");
-    else
-      $display("FAIL wolf_dcs_stub: %0d error(s).", errors);
-    $finish;
+    if (errors == 0) begin
+      $display("PASS wolf_dcs_stub: input auto-ack plus measured UMK3 03,E7 -> status 0800/read 02/output auto-ack transaction.");
+      $finish;
+    end else begin
+      $fatal(1, "wolf_dcs_stub: %0d error(s)", errors);
+    end
   end
 
   // watchdog
   initial begin
     #200000;
-    $display("FAIL wolf_dcs_stub: TB TIMEOUT");
-    $finish;
+    $fatal(1, "wolf_dcs_stub: TB TIMEOUT");
   end
 
 endmodule

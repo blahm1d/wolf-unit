@@ -100,4 +100,74 @@ module yunit_mem_cdc #(
     end
   end
 endmodule
+
+// Wolf's CPU and memsys now share one physical clock. This adapter preserves
+// the same request/ack contract without crossing toggles through synchronizers.
+module yunit_mem_sameclock #(
+  parameter AW = 32, parameter DW = 32, parameter SW = 6
+)(
+  input  logic          clk_cpu,
+  input  logic          ce_cpu,
+  input  logic          rst_cpu,
+  input  logic          c_req,
+  input  logic          c_we,
+  input  logic [AW-1:0] c_addr,
+  input  logic [SW-1:0] c_size,
+  input  logic [DW-1:0] c_wdata,
+  output logic          c_ack,
+  output logic [DW-1:0] c_rdata,
+  input  logic          clk_sys,
+  input  logic          rst_sys,
+  output logic          m_req,
+  output logic          m_we,
+  output logic [AW-1:0] m_addr,
+  output logic [SW-1:0] m_size,
+  output logic [DW-1:0] m_wdata,
+  input  logic [DW-1:0] m_rdata,
+  input  logic          m_ack
+);
+  typedef enum logic [1:0] { SC_IDLE, SC_WAIT, SC_RESP, SC_COOL } scstate_t;
+  scstate_t scst;
+
+  // clk_cpu and clk_sys must be tied to the same clock. clk_cpu remains in the
+  // interface so swapping adapters does not change top-level wiring.
+  always_ff @(posedge clk_sys) begin
+    if (rst_sys || rst_cpu) begin
+      scst    <= SC_IDLE;
+      c_ack   <= 1'b0;
+      c_rdata <= '0;
+      m_req   <= 1'b0;
+      m_we    <= 1'b0;
+      m_addr  <= '0;
+      m_size  <= '0;
+      m_wdata <= '0;
+    end else begin
+      case (scst)
+        SC_IDLE: begin
+          c_ack <= 1'b0;
+          if ((ce_cpu !== 1'b0) && c_req) begin
+            m_we    <= c_we;
+            m_addr  <= c_addr;
+            m_size  <= c_size;
+            m_wdata <= c_wdata;
+            m_req   <= 1'b1;
+            scst    <= SC_WAIT;
+          end
+        end
+        SC_WAIT: if (m_ack) begin
+          c_rdata <= m_rdata;
+          c_ack   <= 1'b1;
+          m_req   <= 1'b0;
+          scst    <= SC_RESP;
+        end
+        SC_RESP: if (ce_cpu !== 1'b0) begin
+          c_ack <= 1'b0;
+          scst  <= SC_COOL;
+        end
+        SC_COOL: if (ce_cpu !== 1'b0) scst <= SC_IDLE;
+        default: scst <= SC_IDLE;
+      endcase
+    end
+  end
+endmodule
 `default_nettype wire

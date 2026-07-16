@@ -42,20 +42,24 @@ set_clock_groups -asynchronous \
 # ---- CPU clock-enable multicycle (P0019) ------------------------------------------------
 # Every CPU-domain flop is gated by cpu_ce (pulses 1-in-4 clk_sys), so a value launched from a
 # CPU flop is captured by another CPU flop only on the next cpu_ce edge = 4 clk_sys later.
-# The cpu_ce domain spans THREE instances, all enumerated below (validated live against the
-# fitted netlist with quartus/ce_check.tcl -> 5287 registers, worst CPU slack -12.5 -> pass):
+# The cpu_ce domain spans the core plus diagnostic capture registers. The same-clock memory
+# adapter has mixed-rate state: its launch registers capture core requests on cpu_ce, but its
+# response registers update on any clk_sys edge. Therefore adapter launch registers are valid
+# multicycle DESTINATIONS from the core, never multicycle sources back into the core.
 #   1. the whole core + submodules  = *tms34010_core:u_core|*   (pc/regfile/divider/status_reg
 #      are children of u_core, so this one pattern covers them)
-#   2. the yunit_mem_cdc CPU-side FSM (NOT the sys-side, which runs full-rate every clk)
-#   3. the derail/reset-vector capture block in yunit_top (rd_cnt/ack_q/.../dbg_*), which I moved
+#   2. the derail/reset-vector capture block in wolf_top (rd_cnt/ack_q/.../dbg_*), which is
 #      onto cpu_ce -- its long combinational inputs come straight off the core, so it must relax too.
 # NOTE: use ONE-LINE get_registers (space-separated patterns). A backslash-continuation INSIDE
 # the {} braces is a Tcl trap -- it mangles the pattern list so nothing matches (that was the
 # first-build -12.5ns miss). Entity:instance names are the post-sv2v Quartus form; a wrong
 # pattern matches nothing and fails LOUDLY as a setup violation.
-set cpu_regs [get_registers {*tms34010_core:u_core|* *u_memcdc|cst* *u_memcdc|req_tgl* *u_memcdc|c_ack* *u_memcdc|c_rdata* *u_memcdc|ackt_sync* *u_memcdc|p_we* *u_memcdc|p_addr* *u_memcdc|p_size* *u_memcdc|p_wdata* *wolf_top:wolf_top|rd_cnt* *wolf_top:wolf_top|ack_q* *wolf_top:wolf_top|d_started* *wolf_top:wolf_top|d_prevpc* *wolf_top:wolf_top|dbg_derailed* *wolf_top:wolf_top|dbg_culprit_pc* *wolf_top:wolf_top|dbg_culprit_instr* *wolf_top:wolf_top|dbg_derail_pc*}]
+set cpu_regs [get_registers {*tms34010_core:u_core|* *wolf_top:wolf_top|rd_cnt* *wolf_top:wolf_top|ack_q* *wolf_top:wolf_top|d_started* *wolf_top:wolf_top|d_prevpc* *wolf_top:wolf_top|dbg_derailed* *wolf_top:wolf_top|dbg_culprit_pc* *wolf_top:wolf_top|dbg_culprit_instr* *wolf_top:wolf_top|dbg_derail_pc*}]
+set adapter_launch_regs [get_registers {*u_memcdc|scst* *u_memcdc|m_req* *u_memcdc|m_we* *u_memcdc|m_addr* *u_memcdc|m_size* *u_memcdc|m_wdata*}]
 set_multicycle_path -setup 4 -from $cpu_regs -to $cpu_regs
 set_multicycle_path -hold  3 -from $cpu_regs -to $cpu_regs
+set_multicycle_path -setup 4 -from $cpu_regs -to $adapter_launch_regs
+set_multicycle_path -hold  3 -from $cpu_regs -to $adapter_launch_regs
 # int1 (DMA-done LINT1 = u_dma|blit_irq): a HELD interrupt level from the full-rate memsys domain
 # into the CPU (I wired it straight in, replacing the old clk_cpu synchronizer). It is stable >> 4
 # clk_sys between service events, so relax the crossing INTO the cpu_ce domain.

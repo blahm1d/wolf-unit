@@ -6,13 +6,15 @@
 // u54/u63 to SDRAM; only gfx index-1 goes to DDR3). wolf_top must demux the two so ROM reads
 // hit SDRAM (u_arb) and gfx reads hit DDR3 (u_gfxddr). It CANNOT demux on address — gfx bank-0
 // [0,0x800000) overlaps program ROM [SDRAM_ROMB,...). So wolf_mem exports cgfx_is_rom
-// (= region==R_ROM, latched at fetch launch, held for the whole 6-byte fetch) as the demux key.
+// (= region==R_ROM, latched at fetch launch, held for the whole field fetch) as the demux key.
 // The cab symptom of getting this wrong: every ROM read (incl. the reset vector @0xFFFFFFE0)
 // was served from never-loaded DDR3 -> read 0 -> CPU ran from ~0 into VRAM (row1=0, live PC in
 // R_VRAM, status GREEN because it never entered ROM to arm the derail detector).
 //
 // GATE: drive real R_ROM and R_GFX reads and assert cgfx_is_rom is 1 for ROM, 0 for gfx, on
-// EVERY one of the 6 window fetches, and that it UPDATES per read (interleaved, not stuck).
+// EVERY required byte fetch, and that it UPDATES per read (interleaved, not stuck).
+// Aligned 16-bit reads must issue exactly 2 transfers; a 32-bit field at bit offset
+// 15 must issue all 6. Both cases also verify the returned field data.
 //
 // Would this gate FAIL if the demux key were wrong? YES — see run_wolf_mem_cgfx_isrom.sh
 // (MUTATE=1) which forces cgfx_is_rom<=1'b0 (the exact "everything looks like gfx -> all reads
@@ -48,7 +50,7 @@ module tb_wolf_mem_cgfx_isrom;
 
   // ROM_PROG_OFF(0) -> any small in-range ROM word triggers ext_fetch (rom_rel in [0,ROMW)).
   wolf_mem #(.ROM_WORDS(256), .ROM_PROG_OFF(28'h0), .RAM_WORDS(256), .VRAM_WORDS(256),
-             .PAL_WORDS(256), .CMOS_WORDS(256), .GFX_PIXELS(256),
+             .PAL_WORDS(256), .CMOS_WORDS(256), .GFX_PIXELS(32'h180000),
              .ROM_HEX("nonexistent.hex"), .GFX_HEX("nonexistent.hex")) dut (
     .clk(clk), .rst(rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
@@ -101,26 +103,53 @@ module tb_wolf_mem_cgfx_isrom;
 
   int errors = 0;
 
-  // drive one CPU read, then assert cgfx_is_rom == expect on all 6 window fetches
-  task automatic read_check(input logic exp_rom, input [31:0] addr, input string nm);
-    logic [31:0] got;
+  function automatic logic [31:0] expected_field(input [31:0] addr, input [5:0] size,
+                                                  input int nbyte, input [25:0] exp_base);
+    logic [47:0] win;
+    logic [47:0] mask;
     begin
+      win = 48'd0;
+      for (int i = 0; i < nbyte; i++) win[i*8 +: 8] = gfxbyte(exp_base + i);
+      mask = (48'd1 << size) - 48'd1;
+      expected_field = 32'((win >> addr[3:0]) & mask);
+    end
+  endfunction
+
+  task automatic read_check(input logic exp_rom, input [31:0] addr, input [5:0] size,
+                            input int exp_fetches, input [25:0] exp_base, input string nm);
+    logic [31:0] got, exp_data;
+    int err0;
+    begin
+      err0 = errors;
       n_fetch = 0;
-      xfer(1'b0, addr, 6'd16, 32'h0, got);
-      if (n_fetch !== 6) begin
-        $display("FAIL %-10s addr=%08x: n_fetch=%0d expected 6 (ext_fetch didn't fire?)", nm, addr, n_fetch);
+      xfer(1'b0, addr, size, 32'h0, got);
+      if (n_fetch !== exp_fetches) begin
+        $display("FAIL %-10s addr=%08x size=%0d: n_fetch=%0d expected %0d",
+                 nm, addr, size, n_fetch, exp_fetches);
         errors++;
       end else begin
-        for (int i = 0; i < 6; i++) begin
+        for (int i = 0; i < exp_fetches; i++) begin
+          if (addr_log[i] !== exp_base + i) begin
+            $display("FAIL %-10s fetch[%0d] raddr=%07x expected=%07x",
+                     nm, i, addr_log[i], exp_base+i);
+            errors++;
+          end
           if (isrom_log[i] !== exp_rom) begin
             $display("FAIL %-10s addr=%08x: fetch[%0d] cgfx_is_rom=%0b expected %0b (raddr=%07x)",
                      nm, addr, i, isrom_log[i], exp_rom, addr_log[i]);
             errors++;
           end
         end
+        exp_data = expected_field(addr, size, exp_fetches, exp_base);
+        if (got !== exp_data) begin
+          $display("FAIL %-10s addr=%08x size=%0d: data=%08x expected=%08x",
+                   nm, addr, size, got, exp_data);
+          errors++;
+        end
       end
-      if (errors == 0)
-        $display("ok:  %-10s addr=%08x cgfx_is_rom=%0b (6 fetches, raddr0=%07x)", nm, addr, exp_rom, addr_log[0]);
+      if (errors == err0)
+        $display("ok:  %-10s addr=%08x size=%0d cgfx_is_rom=%0b (%0d fetches, data=%08x)",
+                 nm, addr, size, exp_rom, exp_fetches, got);
     end
   endtask
 
@@ -133,18 +162,19 @@ module tb_wolf_mem_cgfx_isrom;
     @(posedge clk);
 
     // interleave gfx/rom/gfx/rom to prove the latch UPDATES per read (not stuck at reset 0)
-    read_check(1'b0, GFX0 + 32'(28'h20 << 4), "gfx_a");   // gfx  -> is_rom must be 0
-    read_check(1'b1, ROM0 + 32'(28'h20 << 4), "rom_a");   // rom  -> is_rom must be 1
-    read_check(1'b0, GFX0 + 32'(28'h05 << 4), "gfx_b");   // gfx  -> 0 again (updated back)
-    read_check(1'b1, ROM0 + 32'(28'h7f << 4), "rom_b");   // rom  -> 1 again
-    read_check(1'b1, ROM0,                    "rom_rst"); // rom at word 0 (reset vector class)
+    read_check(1'b0, GFX0 + 32'(28'h20 << 4),       6'd16, 2, 26'h000040, "gfx_a");
+    read_check(1'b1, ROM0 + 32'(28'h20 << 4),       6'd16, 2, 26'h180040, "rom_a");
+    read_check(1'b0, GFX0 + 32'(28'h05 << 4) + 15,  6'd32, 6, 26'h00000a, "gfx_worst");
+    read_check(1'b1, ROM0 + 32'(28'h7f << 4),       6'd16, 2, 26'h1800fe, "rom_b");
+    read_check(1'b1, ROM0,                          6'd16, 2, 26'h180000, "rom_rst");
 
-    if (errors == 0) $display("PASS: tb_wolf_mem_cgfx_isrom (all checks)");
-    else             $display("RESULT: %0d error(s)", errors);
-    $finish;
+    if (errors == 0) begin
+      $display("PASS: tb_wolf_mem_cgfx_isrom (all checks)");
+      $finish;
+    end else $fatal(1, "tb_wolf_mem_cgfx_isrom: %0d error(s)", errors);
   end
 
-  initial begin #500000; $display("FAIL: global timeout"); $finish; end
+  initial begin #500000; $fatal(1, "tb_wolf_mem_cgfx_isrom: global timeout"); end
 
 endmodule
 

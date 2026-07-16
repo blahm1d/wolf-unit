@@ -166,14 +166,14 @@ module wolf_top
   // -> the CPU read back garbage for its reset vector on the cab while the live PC
   // (clk-sampled) marched. FIX: run the CPU on `clk` gated by a 1-in-4 clock-enable
   // (cpu_ce) so it advances at the identical ~24 MHz rate but on a SINGLE clock.
-  // The CDC's cpu-side FSM is gated by the SAME cpu_ce (its clk_cpu port is driven
-  // by clk), so the 2-phase toggle handshake is behaviorally identical to the proven
-  // /4-clock sim, but now single-clock: STA times everything and no metastability is
-  // possible. The long CPU combinational path (~30 MHz max) gets 4 clk periods via a
+  // The memory adapter now uses its SAME_CLOCK path: requests launch on cpu_ce,
+  // memsys completion is observed at full clk rate, and the response is held until
+  // the next cpu_ce. No synchronizer delay remains because no domain crossing exists.
+  // The long CPU combinational path (~30 MHz max) gets 4 clk periods via a
   // 4:1 multicycle in rtl/sdram.sdc (cpu_ce -> memsys and back).
   logic [1:0] ce_div;
   always_ff @(posedge clk) if (rst) ce_div <= 2'd0; else ce_div <= ce_div + 2'd1;
-  wire cpu_ce = (ce_div == 2'd0);          // 1 clk-wide pulse every 4th clk = ~24 MHz
+  wire cpu_ce = (ce_div == 2'd0);          // actual 80 MHz PLL / 4 = 20 MHz
 
   // Reset synchronizer into clk, shared by the core AND the CDC (both single-clock now).
   // core_rst is a raw combinational term; reclocking its deassertion into clk gives clean
@@ -201,7 +201,7 @@ module wolf_top
   logic mem_req, mem_we; logic [ADDR_WIDTH-1:0] mem_addr; logic [FIELD_SIZE_WIDTH-1:0] mem_size;
   logic [DATA_WIDTH-1:0] mem_wdata, mem_rdata; logic mem_ack;
 
-  yunit_mem_cdc #(.AW(ADDR_WIDTH), .DW(DATA_WIDTH), .SW(FIELD_SIZE_WIDTH)) u_memcdc (
+  yunit_mem_sameclock #(.AW(ADDR_WIDTH), .DW(DATA_WIDTH), .SW(FIELD_SIZE_WIDTH)) u_memcdc (
     .clk_cpu(clk), .ce_cpu(cpu_ce), .rst_cpu(core_rst_sys),
     .c_req(cpu_req), .c_we(cpu_we), .c_addr(cpu_addr), .c_size(cpu_size), .c_wdata(cpu_wdata),
     .c_ack(cpu_ack), .c_rdata(cpu_rdata),
@@ -256,12 +256,13 @@ module wolf_top
   // DYNAMIC model (write sets input-full, modeled auto-ack clears it; see that file's header for
   // the dcs.cpp gospel citations). Replaces the old frozen 16'h0C00 constant. wolf_pic (bits
   // [15:12], the OTHER half of the same word) is untouched.
-  logic        snd_data_wr_w, snd_reset_w;
+  logic        snd_data_wr_w, snd_data_rd_w, snd_reset_w;
+  logic [7:0]  snd_data_wdata_w, snd_rdata_w;
   logic [15:0] snd_stat_w;
   wolf_dcs_stub u_dcs_stub (
     .clk(clk), .rst(core_rst),
-    .snd_reset(snd_reset_w), .snd_data_wr(snd_data_wr_w),
-    .snd_stat(snd_stat_w)
+    .snd_reset(snd_reset_w), .snd_data_wr(snd_data_wr_w), .snd_data_i(snd_data_wdata_w),
+    .snd_data_rd(snd_data_rd_w), .snd_rdata(snd_rdata_w), .snd_stat(snd_stat_w)
   );
   // palette write-tap (wolf: 15-bit palette index, 32768-color)
   logic        palv_we_a, palv_we_b; logic [14:0] palv_aa, palv_ba; logic [15:0] palv_awd, palv_bwd;
@@ -303,8 +304,9 @@ module wolf_top
     //    data latch never fills; stub 0xFF (idle/pulled-up bus, all-inactive) rather than
     //    0x00 (a real DCS response byte value the boot could mistake for a reply). UNCHANGED —
     //    out of scope (status bits only, per wolf_dcs_stub.sv header).
-    .snd_data_wr(snd_data_wr_w), .snd_data_o(), .snd_reset(snd_reset_w),
-    .snd_rdata(8'hFF), .snd_stat(snd_stat_w),
+    .snd_data_wr(snd_data_wr_w), .snd_data_o(snd_data_wdata_w),
+    .snd_data_rd(snd_data_rd_w), .snd_reset(snd_reset_w),
+    .snd_rdata(snd_rdata_w), .snd_stat(snd_stat_w),
     // Security PIC: wolf_memsys has an INTERNAL wolf_pic; external ports tied off (cf. boot TB).
     .pic_wr(), .pic_wdata(), .pic_reset(),
     .pic_rdata(8'h00), .pic_status(4'h0),

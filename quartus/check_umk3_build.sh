@@ -16,6 +16,9 @@ INPUT_HASH="$ROOT/build_syn/hw_inputs.sha256"
 GATE_HASH="$ROOT/build_syn/umk3_gate_inputs.sha256"
 E2E_PASS="$ROOT/sim/build/gfxdl_e2e/gate.pass"
 FULL_LOG="$ROOT/sim/build/tb_wolf_gfxdl_full.log"
+DCS_LOG="$ROOT/sim/build/tb_wolf_dcs_stub.log"
+RATE_LOG="$ROOT/sim/build/tb_wolf_boot_extrom_rate.vsim.log"
+ADAPTER_LOG="$ROOT/sim/build/tb_yunit_sdram_adapter_startup.log"
 
 fail() {
   printf 'FAIL: %s\n' "$1" >&2
@@ -106,16 +109,30 @@ cmp -s "$RBF" "$RAW_RBF" || fail "release RBF does not match Quartus assembler o
 
 [ -f "$RELEASE_MARKER" ] || fail "canonical UMK3 release marker is missing"
 [ -f "$E2E_PASS" ] || fail "focused gfx download gate did not pass in this release run"
+[ -s "$DCS_LOG" ] || fail "DCS mailbox gate log is missing or empty"
+grep -Fq 'PASS wolf_dcs_stub:' "$DCS_LOG" || fail "DCS mailbox gate did not pass cleanly"
+[ -s "$RATE_LOG" ] || fail "external-ROM CPU-rate gate log is missing or empty"
+grep -Fq 'PASS: tb_wolf_boot_extrom_rate' "$RATE_LOG" || \
+  fail "external-ROM CPU-rate/MAME-PC gate did not pass cleanly"
+[ -s "$ADAPTER_LOG" ] || fail "SDRAM startup-adapter gate log is missing or empty"
+grep -Fq 'PASS: tb_yunit_sdram_adapter_startup' "$ADAPTER_LOG" || \
+  fail "SDRAM startup-adapter gate did not pass cleanly"
 [ -s "$FULL_LOG" ] || fail "full 20 MB gfx download log is missing or empty"
 grep -Eq '^(# )?PASS: tb_wolf_gfxdl_full .*model_err=0\)' "$FULL_LOG" || \
   fail "full 20 MB paced gfx download gate did not pass cleanly"
 [ "$E2E_PASS" -nt "$RELEASE_MARKER" ] || fail "focused gfx gate predates this release run"
+[ "$DCS_LOG" -nt "$RELEASE_MARKER" ] || fail "DCS mailbox gate predates this release run"
+[ "$RATE_LOG" -nt "$RELEASE_MARKER" ] || fail "CPU-rate gate predates this release run"
+[ "$ADAPTER_LOG" -nt "$RELEASE_MARKER" ] || fail "SDRAM startup gate predates this release run"
 [ "$FULL_LOG" -nt "$RELEASE_MARKER" ] || fail "full gfx gate predates this release run"
 bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH" || \
   fail "a release-gate input changed after the focused/full simulations"
 
 [ -f "$RUN_MARKER" ] || fail "hardware build start marker is missing"
 [ "$RUN_MARKER" -nt "$E2E_PASS" ] || fail "hardware build did not follow the focused gfx gate"
+[ "$RUN_MARKER" -nt "$DCS_LOG" ] || fail "hardware build did not follow the DCS mailbox gate"
+[ "$RUN_MARKER" -nt "$RATE_LOG" ] || fail "hardware build did not follow the CPU-rate gate"
+[ "$RUN_MARKER" -nt "$ADAPTER_LOG" ] || fail "hardware build did not follow the SDRAM startup gate"
 [ "$RUN_MARKER" -nt "$FULL_LOG" ] || fail "hardware build did not follow the full gfx gate"
 [ "$CORE" -nt "$RUN_MARKER" ] || fail "generated RTL predates this hardware build"
 [ "$MAP_LOG" -nt "$CORE" ] || fail "map log predates generated RTL"

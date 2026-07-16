@@ -113,6 +113,7 @@ module wolf_memsys
   // ---- Sound: DCS byte latch (0x01680000 sound_r/w) ----------------------------
   output logic        snd_data_wr,       // 1-clk strobe: data_w(snd_data_o)
   output logic [7:0]  snd_data_o,        // sound command byte (D[7:0])
+  output logic        snd_data_rd,       // 1-clk strobe: host read dcs.data_r()
   output logic        snd_reset,         // DCS reset (io_w case1: reset_w(~D[4]))
   input  logic [7:0]  snd_rdata,         // dcs.data_r()    -> R_SOUND read
   input  logic [15:0] snd_stat,          // dcs.control_r() -> io_r case4 low bits
@@ -261,7 +262,8 @@ module wolf_memsys
     .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
     .dma_palette(dma_palette),
     .inputs(inputs),
-    .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_reset(snd_reset),
+    .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_data_rd(snd_data_rd),
+    .snd_reset(snd_reset),
     .snd_rdata(snd_rdata), .snd_stat(snd_stat),
     .pic_wr(pic_wr), .pic_wdata(pic_wdata), .pic_reset(pic_reset),
     // R_SECURITY read + io_r case4 bit12 sourced from the INTERNAL wolf_pic loop.

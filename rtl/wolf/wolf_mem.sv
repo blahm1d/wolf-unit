@@ -136,6 +136,7 @@ module wolf_mem
   // taps; wolf_memsys ties the inputs to sane constants during CMOS-gated bring-up.
   output logic                  snd_data_wr,   // 1-clk strobe: data_w(snd_data_o)
   output logic [7:0]            snd_data_o,    // sound command byte (D[7:0])
+  output logic                  snd_data_rd,   // 1-clk strobe: host read dcs.data_r()
   output logic                  snd_reset,     // DCS reset  (io_w case1: reset_w(~D[4]))
   input  logic [7:0]            snd_rdata,     // dcs.data_r()    -> R_SOUND read
   input  logic [15:0]           snd_stat,      // dcs.control_r() -> io_r case4 low bits
@@ -398,25 +399,44 @@ module wolf_mem
   //  M_IDLE/M_ACK    : always. M_GFX : external gfx/rom fetch (YM_EXT_RD).
   //  M_HR1/M_HR2/M_HW2 : clocked-BRAM window read / 3rd-word / 3rd-word-write
   //                      for the CPU field engine (USE_HW_RAM / USE_HW_VRAM).
-  localparam logic [3:0] M_IDLE=4'd0, M_ACK=4'd1, M_GFX=4'd2,
-                         M_HR1=4'd3, M_HR2=4'd4, M_HFIN=4'd5, M_HW2=4'd6,
+  localparam logic [4:0] M_IDLE=5'd0, M_ACK=5'd1, M_GFX=5'd2,
+                         M_HR1=5'd3, M_HR2=5'd4, M_HFIN=5'd5, M_HW2=5'd6,
                          // VRAM clocked BRAM engine (USE_HW_VRAM)
-                         M_VRD=4'd7, M_VWR0=4'd8, M_VWR1=4'd9, M_VWW0=4'd10, M_VWW1=4'd11,
+                         M_VRD=5'd7, M_VWR0=5'd8, M_VWR1=5'd9, M_VWW0=5'd10, M_VWW1=5'd11,
                          // VRAM SDRAM engine (USE_SDRAM_VRAM): pulse req -> wait done
-                         M_VSD=4'd12,
+                         M_VSD=5'd12,
                          // RAM SDRAM engine (USE_SDRAM_RAM): pulse req -> wait done (mirrors M_VSD)
-                         M_RSD=4'd15,
+                         M_RSD=5'd15,
                          // field-engine merge/extract pipeline stage (timing closure @96 MHz)
-                         M_HFIN2=4'd13,
+                         M_HFIN2=5'd13,
                          // non-BRAM (INPUT/PROT/CTRL) read extract pipeline stage
-                         M_RDLY=4'd14;
-  logic [3:0] state;
+                         M_RDLY=5'd14,
+                         // registered external-byte window -> field extract
+                         M_GFIN=5'd16;
+  logic [4:0] state;
 `ifdef YM_EXT_RD
-  logic [25:0] gfx_base;      // byte addr of the 3-word (6-byte) window
-  logic [2:0]  gfx_cnt;       // 0..5 fetch counter
-  logic [7:0]  gfx_buf [0:4]; // bytes 0..4 (byte 5 = gfx_rdata on the last cycle)
+  logic [25:0] gfx_base;      // byte addr of the first word in the field window
+  logic [2:0]  gfx_cnt;       // current byte in the 1..6-byte field window
+  logic [2:0]  gfx_last;      // final byte needed by {boff,size}
+  logic [47:0] gfx_win;       // little-endian fetched bytes; unused high bytes stay zero
+  logic [47:0] gfx_win_with_byte;
   // SDRAM byte layout: gfx region @ 0, program ROM region @ SDRAM_ROMB.
   localparam logic [25:0] SDRAM_ROMB = 26'(GFX_PIXELS);   // = gfx byte size (0x180000)
+
+  // Insert the just-returned byte before testing for completion. Keeping this
+  // explicit avoids a variable part-select on the external-ROM timing path.
+  always_comb begin
+    gfx_win_with_byte = gfx_win;
+    case (gfx_cnt)
+      3'd0: gfx_win_with_byte[ 7: 0] = gfx_rdata;
+      3'd1: gfx_win_with_byte[15: 8] = gfx_rdata;
+      3'd2: gfx_win_with_byte[23:16] = gfx_rdata;
+      3'd3: gfx_win_with_byte[31:24] = gfx_rdata;
+      3'd4: gfx_win_with_byte[39:32] = gfx_rdata;
+      3'd5: gfx_win_with_byte[47:40] = gfx_rdata;
+      default: ;
+    endcase
+  end
 `endif
 
   logic [31:0] a_q;
@@ -928,6 +948,7 @@ module wolf_mem
       // Sound (DCS) / security (PIC) / watchdog / control taps
       snd_data_wr   <= 1'b0;
       snd_data_o    <= 8'h00;
+      snd_data_rd   <= 1'b0;
       snd_reset     <= 1'b1;   // DCS held in reset until an io_w case1 with bit4=1
       pic_wr        <= 1'b0;
       pic_wdata     <= 8'h00;
@@ -954,6 +975,7 @@ module wolf_mem
     end else begin
       // 1-clk register-tap strobes default de-asserted (pulse only in a write cycle).
       snd_data_wr   <= 1'b0;
+      snd_data_rd   <= 1'b0;
       pic_wr        <= 1'b0;
       watchdog_kick <= 1'b0;
 
@@ -1057,16 +1079,17 @@ module wolf_mem
         end
         M_ACK: begin
 `ifdef YM_EXT_RD
-          // External read-only fetch (R_GFX and/or R_ROM): fetch the 6 window bytes
-          // (words widx..widx+2 -> consecutive little-endian bytes) over
-          // gfx_rd/gfx_rack, then complete. ext_fetch/ext_base select the region
-          // and byte base (gfx @0, program ROM @SDRAM_ROMB). Writes + all other
-          // regions (and out-of-range ROM) take the normal path below.
+          // External read-only fetch (R_GFX and/or R_ROM): fetch only the bytes
+          // covered by {boff,size}. An aligned 16-bit opcode needs 2 bytes; the
+          // worst-case unaligned 32-bit field still needs the full 6-byte window.
+          // ext_fetch/ext_base select gfx @0 or program ROM @SDRAM_ROMB.
           if (ext_fetch) begin
             mem_ack  <= 1'b0;                          // hold ack until fetched
             gfx_base <= ext_base;                      // byte addr of word0 low byte
             cgfx_is_rom <= (region == R_ROM);          // demux key: ROM->SDRAM, GFX->DDR3
             gfx_cnt  <= 3'd0;
+            gfx_last <= lastb[5:3];                    // floor((boff+size-1)/8), range 0..5
+            gfx_win  <= 48'd0;
             gfx_rd   <= 1'b1;
             state    <= M_GFX;
           end else begin
@@ -1236,6 +1259,9 @@ module wolf_mem
             mem_ack   <= 1'b1;         // writes/register-sets complete this cycle
             state     <= M_IDLE;
           end else begin
+            // dcs.data_r() auto-acks the output latch. win_s snapshots the
+            // response before this strobe takes effect in pipelined builds.
+            if (region == R_SOUND) snd_data_rd <= 1'b1;
 `ifdef USE_HW_RAM
             win_s_q <= win_s;          // pipeline the extract (synth timing closure @96 MHz)
             mem_ack <= 1'b0;
@@ -1253,24 +1279,27 @@ module wolf_mem
         end
 `ifdef YM_EXT_RD
         M_GFX: begin
-          // Fetch 6 consecutive bytes; assemble the 48-bit window (word N =
-          // {hi=byte[2N+1], lo=byte[2N]}), then extract the field. gfx_raddr is
-          // driven combinationally (= gfx_base+gfx_cnt); req/ack with a 1-cycle gap
-          // (deassert gfx_rd on ack) so ANY SDRAM read latency works, not just 0.
+          // Fetch 1..6 consecutive bytes and assemble a zero-filled 48-bit
+          // little-endian window, then extract the requested field. gfx_raddr is
+          // gfx_base+gfx_cnt; the one-cycle request gap supports any read latency.
           if (gfx_rack) begin
             gfx_rd <= 1'b0;                            // consumed -> gap before next req
-            if (gfx_cnt == 3'd5) begin
-              mem_ack   <= 1'b1;
-              mem_rdata <= 32'((({gfx_rdata, gfx_buf[4], gfx_buf[3],
-                                  gfx_buf[2], gfx_buf[1], gfx_buf[0]} >> boff) & rmask));
-              state     <= M_IDLE;
+            gfx_win <= gfx_win_with_byte;
+            if (gfx_cnt == gfx_last) begin
+              // Extract on the following cycle from the registered window. This
+              // breaks the external address/cache/data path before the barrel shift.
+              state <= M_GFIN;
             end else begin
-              gfx_buf[gfx_cnt] <= gfx_rdata;
-              gfx_cnt          <= gfx_cnt + 3'd1;
+              gfx_cnt <= gfx_cnt + 3'd1;
             end
           end else if (!gfx_rd) begin
             gfx_rd <= 1'b1;                            // (re)issue request for gfx_cnt
           end
+        end
+        M_GFIN: begin
+          mem_ack   <= 1'b1;
+          mem_rdata <= 32'((gfx_win >> boff) & rmask);
+          state     <= M_IDLE;
         end
 `endif  // YM_EXT_RD
 `ifdef USE_HW_RAM

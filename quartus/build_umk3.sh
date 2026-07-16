@@ -10,7 +10,10 @@ RELEASE_MARKER="$ROOT/build_syn/umk3_release.start"
 GATE_HASH="$ROOT/build_syn/umk3_gate_inputs.sha256"
 mkdir -p "$ROOT/build_syn"
 rm -f "$RELEASE_MARKER" "$ROOT/sim/build/gfxdl_e2e/gate.pass" \
-      "$ROOT/sim/build/tb_wolf_gfxdl_full.log" "$GATE_HASH"
+      "$ROOT/sim/build/tb_wolf_gfxdl_full.log" \
+      "$ROOT/sim/build/tb_wolf_dcs_stub.log" \
+      "$ROOT/sim/build/tb_yunit_sdram_adapter_startup.log" \
+      "$ROOT/sim/build/tb_wolf_boot_extrom_rate.vsim.log" "$GATE_HASH"
 : > "$RELEASE_MARKER"
 bash "$ROOT/quartus/hash_build_inputs.sh" write-source "$GATE_HASH"
 
@@ -20,6 +23,12 @@ if [ "$#" -ne 0 ]; then
 fi
 
 bash "$ROOT/quartus/check_umk3_build.sh" --manifest-only
+bash "$ROOT/sim/run_wolf_dcs_stub.sh"
+bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
+bash "$ROOT/sim/run_yunit_sdram_adapter_startup.sh"
+bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
+bash "$ROOT/sim/run_questa_wolf_boot_extrom_rate.sh"
+bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
 bash "$ROOT/sim/run_wolf_gfxdl_e2e.sh"
 bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
 bash "$ROOT/sim/run_wolf_gfxdl_full.sh"

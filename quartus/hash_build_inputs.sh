@@ -18,7 +18,14 @@ list_source_inputs() {
     "$ROOT/releases/Ultimate Mortal Kombat 3.mra" \
     "$ROOT/sim/ddr3_avalon_model.sv" "$ROOT/sim/make_wolf_gfx_linear_hex.py" \
     "$ROOT/sim/run_wolf_gfxdl_e2e.sh" "$ROOT/sim/run_wolf_gfxdl_full.sh" \
-    "$ROOT/sim/tb_wolf_gfxdl_e2e.sv" "$ROOT/sim/tb_wolf_gfxdl_full.sv"
+    "$ROOT/sim/tb_wolf_gfxdl_e2e.sv" "$ROOT/sim/tb_wolf_gfxdl_full.sv" \
+    "$ROOT/sim/run_wolf_dcs_stub.sh" "$ROOT/sim/tb_wolf_dcs_stub.sv" \
+    "$ROOT/sim/run_questa_wolf_boot_extrom_rate.sh" \
+    "$ROOT/sim/tb_wolf_boot_extrom_rate.sv" "$ROOT/sim/sdram_model.sv" \
+    "$ROOT/sim/make_maindata_hex.py" "$ROOT/sim/build/umk3_maindata.hex" \
+    "$ROOT/../mame-gospel/trace/umk3_main_pc.ref" \
+    "$ROOT/sim/run_yunit_sdram_adapter_startup.sh" \
+    "$ROOT/sim/tb_yunit_sdram_adapter_startup.sv"
 }
 
 list_inputs() {
