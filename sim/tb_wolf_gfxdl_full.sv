@@ -223,7 +223,7 @@ module tb_wolf_gfxdl_full;
     for (int c = 0; c < 20; c++)
       if (chip_err[c] != 0) $display("  chip[%0d] (MRA part %0d): %0d mismatched bytes", c, c, chip_err[c]);
     if (errors == 0 && mdl_err == 0)
-      $display("PASS: tb_wolf_gfxdl_full — all %0d bytes byte-exact in DDR3 (pushes=%0d, model_err=%0d)",
+      $display("PASS: tb_wolf_gfxdl_full -- all %0d bytes byte-exact in DDR3 (pushes=%0d, model_err=%0d)",
                NBYTES, n_push, mdl_err);
     else
       $display("RESULT: FAIL — %0d mismatched bytes of %0d (model_err=%0d)", errors, NBYTES, mdl_err);

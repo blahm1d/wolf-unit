@@ -46,7 +46,7 @@ module yunit_video_top
   assign vblank = vblank_i;
 
   yunit_scanline #(.FB_ADDR_W(FB_ADDR_W), .NCOL(NCOL), .FIRST_ROW(DISP_ROW0)) u_scan (
-    .clk(clk), .rst(rst), .ce_pix(ce_pix), .vblank(vblank_i),
+    .clk(clk), .rst(rst), .ce_pix(ce_pix), .vblank(vblank_i), .frame_row0((FB_ADDR_W-9)'(DISP_ROW0)),
     .vram_raddr(vram_raddr), .vram_rdata(vram_rdata),
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack));
 endmodule

@@ -14,6 +14,7 @@ rm -f "$RELEASE_MARKER" "$ROOT/sim/build/gfxdl_e2e/gate.pass" \
       "$ROOT/sim/build/tb_wolf_dcs_stub.log" \
       "$ROOT/sim/build/tb_yunit_sdram_adapter_startup.log" \
       "$ROOT/sim/build/tb_vram_ddr.log" \
+      "$ROOT/sim/build/tb_wolf_video_ddr_pageflip.log" \
       "$ROOT/sim/build/tb_wolf_vram_hirow.log" \
       "$ROOT/sim/build/ddr3_contention/contention.log" \
       "$ROOT/sim/build/ddr3_contention/control.log" \
@@ -34,6 +35,8 @@ bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
 bash "$ROOT/sim/run_questa_wolf_boot_extrom_rate.sh"
 bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
 bash "$ROOT/sim/run_ddr3.sh" 2>&1 | tee "$ROOT/sim/build/tb_vram_ddr.log"
+bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
+bash "$ROOT/sim/run_wolf_video_ddr_pageflip.sh"
 bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
 bash "$ROOT/sim/run_wolf_vram_hirow.sh"
 bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"

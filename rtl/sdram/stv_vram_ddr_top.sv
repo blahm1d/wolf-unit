@@ -3,17 +3,18 @@
 // the scanout no longer starves the CPU.
 //
 // INCREMENT 2 (this file): the scanout is now served by a ROW-BURST CACHE (the bandwidth win).
-// yunit_scanline (the proven W3 double-buffer) is UNCHANGED and still issues one scan_req per
+// yunit_scanline still issues one scan_req per
 // column; on the first miss of a row the cache bursts the WHOLE row (128 beats = 512 entries)
 // from DDR3 in ONE transaction, then serves every column of that row from a 128x64b BRAM at a
 // ~2-clk hit. So a line costs ~1 burst instead of 512 single reads.
 //
-// Two requesters share the single DDR3 agent (single-outstanding), muxed by a grant-held L2
+// Three requesters share the single DDR3 agent (single-outstanding), muxed by a grant-held L2
 // arbiter (scanout burst = priority; it is real-time but rare — once per row):
 //   A = the proven vram_sdram_top (CPU field RMW + blitter fb + autoerase) with its scanout
 //       port tied off; its single 16-bit sd_* word port is translated to single-beat DDR3
 //       accesses via the 4:1 packing (entry>>2 = beat, entry[1:0] = lane, 2-byte lane BE).
 //   B = the scanout row cache: burst-fills a row, serves scan_req from cache.
+//   C = the blitter write combiner/FIFO: full-beat burst drains plus guarded partial RMW.
 //
 // 4:1 packing: entry = (row<<9)|col ; beat = entry>>2 ; lane = entry[1:0]. A 512-entry row =
 // 128 contiguous beats at beat_base = row<<7. Reset: accessor engines + A/B/L2 on core rst;
@@ -21,7 +22,8 @@
 `default_nettype none
 module stv_vram_ddr_top #(
     parameter int VRAMW = 32'h40000,
-    parameter [28:0] VRAM_DDR_BASE = 29'h6400000
+    parameter [28:0] VRAM_DDR_BASE = 29'h6400000,
+    parameter int POSTED_WRITE_GUARD = 255
 )(
     input  logic         clk,
     input  logic         rst,
@@ -109,9 +111,19 @@ module stv_vram_ddr_top #(
                             :                  {rmw_din, rmw_beat[47:0]};
     logic [63:0] fwd_beat;             // local copy of the last beat this side wrote
     logic [25:0] fwd_addr;  logic fwd_valid;
-    wire         fwd_hit = fwd_valid && (fwd_addr == {9'd0, sd_addr[18:2]});
-    localparam [2:0] A_IDLE=3'd0, A_WAIT=3'd1, A_ACK=3'd2, A_RMW_RD=3'd3, A_RMW_MRG=3'd4;
+    // C keeps the equivalent copy for framebuffer writes. Both paths consult both
+    // copies so a posted A->C or C->A update to adjacent lanes cannot restore old DDR.
+    logic [63:0] c_fwd;  logic [16:0] c_fwd_beat;  logic c_fwd_v;
+    wire         a_own_fwd_hit = fwd_valid && (fwd_addr == a_addr);
+    wire         c_to_a_fwd_hit = c_fwd_v && (c_fwd_beat == a_addr[16:0]);
+    wire         fwd_hit = a_own_fwd_hit || c_to_a_fwd_hit;
+    wire [63:0]  a_fwd_data = a_own_fwd_hit ? fwd_beat : c_fwd;
+    localparam [2:0] A_IDLE=3'd0, A_DRAIN=3'd1, A_WAIT=3'd2, A_ACK=3'd3,
+                     A_RMW_RD=3'd4, A_RMW_MRG=3'd5;
     logic [2:0] ats;
+    logic       a_op_wr;
+    logic       c_busy;
+    wire        a_block = (ats != A_IDLE); // park new C writes until this accessor op completes
     // ATOMIC RMW: the CPU RMW is read-then-write across TWO L2 grants; A drops a_start between
     // them (L2 bubbles to IDLE). Without a lock, C (higher L2 priority than A) can WRITE the very
     // beat A just read into its rmw_beat -> A's write-back then clobbers C with the stale base.
@@ -123,7 +135,7 @@ module stv_vram_ddr_top #(
         if (rst) begin
             ats<=A_IDLE; a_start<=1'b0; a_wr<=1'b0; a_addr<=26'd0; a_wdata<=64'd0; a_be<=8'd0;
             a_lane<=2'd0; rmw_din<=16'd0; rmw_beat<=64'd0; sd_ack<=1'b0; sd_dout<=16'd0;
-            fwd_beat<=64'd0; fwd_addr<=26'd0; fwd_valid<=1'b0; a_rmw_lock<=1'b0;
+            fwd_beat<=64'd0; fwd_addr<=26'd0; fwd_valid<=1'b0; a_rmw_lock<=1'b0; a_op_wr<=1'b0;
         end else begin
             sd_ack <= 1'b0;
             // W-THRU2: a C (fb-combine) write can supersede the beat A remembers;
@@ -131,23 +143,27 @@ module stv_vram_ddr_top #(
             if (c_start && c_wr) fwd_valid <= 1'b0;
             case (ats)
                 A_IDLE: begin
-                    if (sd_rd) begin
+                    if (sd_rd || sd_wr) begin
+                        // Capture the accessor request, then drain/park C before deciding whether
+                        // to forward or read DDR. Deciding here races a C write that is still queued.
                         a_lane<=sd_addr[1:0]; a_addr<={9'd0,sd_addr[18:2]};
-                        if (fwd_hit) begin              // READ-FORWARD: last-written beat, no DDR read
-                            case (sd_addr[1:0])
-                                2'd0: sd_dout<=fwd_beat[15:0]; 2'd1: sd_dout<=fwd_beat[31:16];
-                                2'd2: sd_dout<=fwd_beat[47:32]; default: sd_dout<=fwd_beat[63:48];
+                        rmw_din<=sd_din; a_op_wr<=sd_wr; ats<=A_DRAIN;
+                    end
+                end
+                A_DRAIN: begin
+                    if (!c_busy) begin
+                        if (!a_op_wr && fwd_hit) begin  // READ-FORWARD: newest accepted write
+                            case (a_lane)
+                                2'd0: sd_dout<=a_fwd_data[15:0]; 2'd1: sd_dout<=a_fwd_data[31:16];
+                                2'd2: sd_dout<=a_fwd_data[47:32]; default: sd_dout<=a_fwd_data[63:48];
                             endcase
                             sd_ack<=1'b1; ats<=A_ACK;
-                        end else begin
+                        end else if (!a_op_wr) begin
                             a_wr<=1'b0; a_start<=1'b1; ats<=A_WAIT;
-                        end
-                    end else if (sd_wr) begin
-                        a_lane<=sd_addr[1:0]; a_addr<={9'd0,sd_addr[18:2]}; rmw_din<=sd_din;
-                        if (fwd_hit) begin              // WRITE-FORWARD: merge into the local copy
-                            rmw_beat<=fwd_beat; a_rmw_lock<=1'b1; ats<=A_RMW_MRG;  // lock C out of this beat too
+                        end else if (fwd_hit) begin     // WRITE-FORWARD: merge newest accepted write
+                            rmw_beat<=a_fwd_data; a_rmw_lock<=1'b1; ats<=A_RMW_MRG; // lock C out of this beat too
                         end else begin
-                            a_wr<=1'b0; a_start<=1'b1; ats<=A_RMW_RD;   // miss: read the beat from DDR first
+                            a_wr<=1'b0; a_start<=1'b1; a_rmw_lock<=1'b1; ats<=A_RMW_RD;
                         end
                     end
                 end
@@ -177,6 +193,14 @@ module stv_vram_ddr_top #(
     // ================= B: scanout row-burst cache ============================================
     (* ramstyle="no_rw_check" *) logic [63:0] rc [0:127];   // one row = 128 beats x 4 entries
     logic [9:0]  rc_row;  logic rc_valid;
+    logic [9:0]  b_fill_row;              // row latched for all sub-bursts of one fill
+    logic        b_fill_dirty;            // a writer touched this row while it was filling
+    logic        cache_wr_evt;
+    logic [9:0]  cache_wr_row0, cache_wr_row1;
+    wire         rc_write_hit = cache_wr_evt &&
+                                ((rc_row == cache_wr_row0) || (rc_row == cache_wr_row1));
+    wire         fill_write_hit = cache_wr_evt &&
+                                  ((b_fill_row == cache_wr_row0) || (b_fill_row == cache_wr_row1));
     wire  [9:0]  req_row = scan_addr[18:9];   // continuous (NOT `logic = ...`, which is init-only)
     wire  [8:0]  req_col = scan_addr[8:0];
     logic [63:0] rc_q;  wire [6:0] rc_raddr = req_col[8:2];  logic [1:0] rc_rlane;
@@ -197,20 +221,23 @@ module stv_vram_ddr_top #(
     logic [2:0] bts;
     always_ff @(posedge clk) begin
         if (rst) begin
-            bts<=B_IDLE; b_start<=1'b0; b_addr<=26'd0; b_burstlen<=8'd0; rc_valid<=1'b0; rc_row<=10'd0;
+            bts<=B_IDLE; b_start<=1'b0; b_addr<=26'd0; b_burstlen<=8'd0;
+            rc_valid<=1'b0; rc_row<=10'd0; b_fill_row<=10'd0; b_fill_dirty<=1'b0;
             fillbeat<=8'd0; rc_rlane<=2'd0; scan_ack<=1'b0; scan_data<=16'd0;
         end else begin
             scan_ack <= 1'b0;
             case (bts)
                 B_IDLE: if (scan_req) begin
-                    if (rc_valid && (rc_row==req_row)) begin        // HIT (rc_raddr combinational -> rc_q aligned by B_HIT)
+                    if (rc_valid && !rc_write_hit && (rc_row==req_row)) begin // HIT (rc_raddr comb -> rc_q aligned by B_HIT)
                         rc_rlane<=req_col[1:0]; bts<=B_HIT;
                     end else begin                                   // MISS -> fill the row in <=BMAX sub-bursts
-                        fillbeat<=8'd0; bts<=B_REQ;
+                        fillbeat<=8'd0; b_fill_row<=req_row; b_fill_dirty<=1'b0; bts<=B_REQ;
                     end
                 end
                 B_REQ: begin                                        // set up the next sub-burst from fillbeat
-                    b_addr     <= {9'd0, req_row, 7'd0} + {18'd0, fillbeat};   // beat_base + beats already filled
+                    // scan_addr can retarget at vblank while an old request is draining.
+                    // Keep every sub-burst and the final cache tag on the original row.
+                    b_addr     <= {9'd0, b_fill_row, 7'd0} + {18'd0, fillbeat}; // beat_base + beats already filled
                     b_burstlen <= ((8'd128 - fillbeat) > BMAX) ? BMAX : (8'd128 - fillbeat);
                     b_start    <= 1'b1; bts <= B_FILL;
                 end
@@ -221,7 +248,11 @@ module stv_vram_ddr_top #(
                     end
                     if (b_done) begin                               // sub-burst complete
                         b_start <= 1'b0;
-                        if (fillbeat >= 8'd128) begin rc_valid<=1'b1; rc_row<=req_row; bts<=B_IDLE; end
+                        if (fillbeat >= 8'd128) begin
+                            if (b_fill_dirty || fill_write_hit) rc_valid<=1'b0;
+                            else begin rc_valid<=1'b1; rc_row<=b_fill_row; end
+                            bts<=B_IDLE;
+                        end
                         else bts <= B_REQ;                          // more of the row to fetch
                     end
                 end
@@ -238,6 +269,10 @@ module stv_vram_ddr_top #(
                                                       // the next column reads this column's beat (col shift).
                 default: bts<=B_IDLE;
             endcase
+            // Never serve a warm row, or publish a just-filled row, across a write to it.
+            // The next held scan request refills after the writer/page-settle path completes.
+            if (rc_write_hit) rc_valid <= 1'b0;
+            if ((bts == B_REQ || bts == B_FILL) && fill_write_hit) b_fill_dirty <= 1'b1;
         end
     end
 
@@ -261,18 +296,17 @@ module stv_vram_ddr_top #(
     wire         fb_same = (wc_mask != 4'd0) && (fb_beat == wc_beat);
     wire         fb_new  = fb_we & ~fb_we_d;          // dma holds fb_we until fb_ack
     wire         fb_req  = fb_new | fb_pend;          // live request (edge or parked)
-    // a pending CPU sd op (a_start) FORCES a drain and parks new fb accepts for its
+    // a pending CPU accessor op (a_block) FORCES a drain and parks new fb accepts for its
     // duration — without this the sustained fb stream never leaves the combiner empty
     // and the CPU lane starves (contention-gate DEADLOCK, caught 2026-07-10).
     wire         wc_flush_req = (wc_mask != 4'd0) &&
-                                ((fb_req && !fb_same) || (wc_idle >= FB_WFLUSH_IDLE) || a_start);
+                                ((fb_req && !fb_same) || (wc_idle >= FB_WFLUSH_IDLE) || a_block);
     logic        c_start, c_wr;                        // C-lane request to L2
     logic [25:0] c_addr;
     logic [63:0] c_wdata;
     logic [7:0]  c_be;
     logic        c_done, c_rd_valid;                   // driven by L2
     logic [63:0] c_rdata;                              // driven by L2
-    logic [63:0] c_fwd;  logic [16:0] c_fwd_beat;  logic c_fwd_v;   // 1-deep own-write forward
     logic [3:0]  cf_mask;  logic [63:0] cf_data;  logic [16:0] cf_beat;  // latched flush job
     localparam [2:0] C_IDLE=3'd0, C_RD=3'd1, C_MRG=3'd2, C_WR=3'd3, C_BURST=3'd4;
     logic [2:0] cst;
@@ -290,13 +324,12 @@ module stv_vram_ddr_top #(
     logic [WF_AW:0] wf_wptr, wf_rptr;                  // +1 bit for full/empty disambiguation
     wire wf_empty = (wf_wptr == wf_rptr);
     wire wf_full  = (wf_wptr[WF_AW-1:0] == wf_rptr[WF_AW-1:0]) && (wf_wptr[WF_AW] != wf_rptr[WF_AW]);
-    wire c_busy = (cst != C_IDLE) || (wc_mask != 4'd0) || !wf_empty;
-    // wr_busy = write path ACCEPTED all beats (cst idle + combiner + FIFO empty). NOTE: on the real
+    assign c_busy = (cst != C_IDLE) || (wc_mask != 4'd0) || !wf_empty;
+    // wr_busy covers both framebuffer C writes and A-side CPU/autoerase writes until the bridge has
+    // accepted them. NOTE: on the real
     // DDRAM (HPS f2h_sdram) bus this is bridge-ACCEPT, not DRAM-LAND (no write-response exists).
-    // wolf_dma's S_DONE holds on this accept-level wr_busy before completing a blit -- there is NO
-    // separate posted-write-settle counter anywhere in the tree (a prior PW_SETTLE experiment,
-    // 3cbae0b, was fully reverted by e1eff3b; this comment previously referenced it stale).
-    assign wr_busy = c_busy;
+    // wolf_video adds the measured posted-write settle before publishing a new display page.
+    assign wr_busy = c_busy || sd_wr;
     assign dbg_cst = cst;    // DIAG: expose the C-lane FSM state to pin C_RD (RMW read) vs C_WR (drain)
     function automatic [63:0] lane_merge(input [63:0] base, input [63:0] neu, input [3:0] m);
         lane_merge = {m[3] ? neu[63:48] : base[63:48], m[2] ? neu[47:32] : base[47:32],
@@ -318,6 +351,15 @@ module stv_vram_ddr_top #(
     wire  [WF_AW:0] wf_occ = wf_wptr - wf_rptr;         // FIFO occupancy
     wire  [63:0] c_burst_data = wf_data[c_bp];          // streamed head (ascending or descending order)
     wire         c_burst_next;                          // agent accepted a burst beat
+    wire         a_cache_wr_evt = a_start && a_wr;
+    wire         c_cache_wr_evt = c_start && c_wr;
+    wire [16:0]  c_cache_first = c_is_burst ? c_burst_addr[16:0] : c_addr[16:0];
+    wire [16:0]  c_cache_last = c_is_burst
+                                  ? (c_burst_addr[16:0] + {{9{1'b0}}, c_blen} - 17'd1)
+                                  : c_addr[16:0];
+    assign cache_wr_evt  = a_cache_wr_evt || c_cache_wr_evt;
+    assign cache_wr_row0 = a_cache_wr_evt ? a_addr[16:7] : c_cache_first[16:7];
+    assign cache_wr_row1 = a_cache_wr_evt ? a_addr[16:7] : c_cache_last[16:7];
     // BIDIRECTIONAL consecutive FULL-beat run from the head. UMK3 flips sprites (dst sx DESCENDS,
     // wolf_dma:614/658/686) so a mirrored row pushes DESCENDING beats -> must be detected + bursted
     // (streamed reversed) too, else half of MK's sprites never burst. Ascending Avalon burst always
@@ -361,9 +403,12 @@ module stv_vram_ddr_top #(
     logic [63:0] hd_data;  logic [16:0] hd_beat;  logic [3:0] hd_mask;
     logic [7:0]  run_len_r;  logic pair_asc_r, pair_desc_r;
     logic [WF_AW:0] wf_rptr_q;  logic wf_ne_q;
+    wire c_own_fwd_hit = c_fwd_v && (c_fwd_beat == hd_beat);
+    wire a_to_c_fwd_hit = fwd_valid && (fwd_addr[16:0] == hd_beat);
+    wire [63:0] c_fwd_data = c_own_fwd_hit ? c_fwd : fwd_beat;
     wire hd_full    = (hd_mask == 4'hF);
     wire hd_valid   = !wf_empty && (wf_rptr == wf_rptr_q) && wf_ne_q;
-    wire drain_go_r = hd_full ? ((run_len_r < wf_occ) || wf_nearfull || (wf_idle >= FB_WFLUSH_IDLE) || a_start) : 1'b1;
+    wire drain_go_r = hd_full ? ((run_len_r < wf_occ) || wf_nearfull || (wf_idle >= FB_WFLUSH_IDLE) || a_block) : 1'b1;
     always_ff @(posedge clk) begin
         if (rst) begin
             wc_beat<=17'd0; wc_mask<=4'd0; wc_data<=64'd0; wc_idle<=8'd0;
@@ -378,6 +423,8 @@ module stv_vram_ddr_top #(
         end else begin
             fb_ack  <= 1'b0;
             fb_we_d <= fb_we;
+            // An A-side full-beat write supersedes C's remembered beat.
+            if (a_start && a_wr) c_fwd_v <= 1'b0;
             // pipeline registers: continuously track the FIFO head + its run detection (1-cycle lag)
             hd_data <= wf_data[wf_rp];  hd_beat <= wf_beat[wf_rp];  hd_mask <= wf_mask[wf_rp];
             run_len_r <= run_len;  pair_asc_r <= pair_asc;  pair_desc_r <= pair_desc;
@@ -386,12 +433,12 @@ module stv_vram_ddr_top #(
             if (wf_idle != 8'hFF) wf_idle <= wf_idle + 8'd1;   // reset on any FIFO push below
             if (fb_new) fb_pend <= 1'b1;                 // default: park a fresh request (accept clears it)
             // ---- combiner: accept pixel and/or PUSH the completed beat to the write FIFO ----
-            if (fb_req && !a_start && same_or_empty) begin        // same-beat merge / start-into-empty
+            if (fb_req && !a_block && same_or_empty) begin        // same-beat merge / start-into-empty
                 fb_pend <= 1'b0; fb_ack <= 1'b1; wc_idle <= 8'd0;
                 wc_beat <= fb_beat;
                 wc_mask[fb_addr[1:0]] <= 1'b1;
                 wc_data[fb_addr[1:0]*16 +: 16] <= fb_wdata;
-            end else if (fb_req && !a_start && (wc_mask != 4'd0) && !fb_same && !wf_full) begin
+            end else if (fb_req && !a_block && (wc_mask != 4'd0) && !fb_same && !wf_full) begin
                 // different beat + FIFO room: PUSH the old beat, START a fresh combiner with this pixel
                 wf_mask[wf_wp] <= wc_mask;  wf_beat[wf_wp] <= wc_beat;  wf_data[wf_wp] <= wc_data;
                 wf_wptr <= wf_wptr + 1'b1;  wf_idle <= 8'd0;
@@ -399,7 +446,7 @@ module stv_vram_ddr_top #(
                 wc_beat <= fb_beat;
                 wc_mask <= (4'd1 << fb_addr[1:0]);
                 wc_data[fb_addr[1:0]*16 +: 16] <= fb_wdata;
-            end else if ((wc_mask != 4'd0) && !wf_full && ((wc_idle >= FB_WFLUSH_IDLE) || a_start)) begin
+            end else if ((wc_mask != 4'd0) && !wf_full && ((wc_idle >= FB_WFLUSH_IDLE) || a_block)) begin
                 // idle-timeout / CPU-op drain: PUSH the lingering beat, no pixel accepted this cycle
                 wf_mask[wf_wp] <= wc_mask;  wf_beat[wf_wp] <= wc_beat;  wf_data[wf_wp] <= wc_data;
                 wf_wptr <= wf_wptr + 1'b1;  wf_idle <= 8'd0;
@@ -439,13 +486,14 @@ module stv_vram_ddr_top #(
                     c_be   <= {{2{hd_mask[3]}}, {2{hd_mask[2]}}, {2{hd_mask[1]}}, {2{hd_mask[0]}}};
                     c_wr <= 1'b1;  c_start <= 1'b1;  cst <= C_WR;
 `else
-                    if (c_fwd_v && (c_fwd_beat == hd_beat)) begin           // own-write fwd
+                    if (c_own_fwd_hit || a_to_c_fwd_hit) begin             // shared A/C write fwd
                         cf_mask <= hd_mask;  cf_data <= hd_data;  cf_beat <= hd_beat;
                         wf_rptr <= wf_rptr + 1'b1;
-                        c_wdata <= lane_merge(c_fwd, hd_data, hd_mask);
+                        c_wdata <= lane_merge(c_fwd_data, hd_data, hd_mask);
                         c_addr <= {9'd0, hd_beat};  c_be <= 8'hFF;
                         c_wr <= 1'b1;  c_start <= 1'b1;  cst <= C_WR;
-                        c_fwd <= lane_merge(c_fwd, hd_data, hd_mask);  c_fwd_beat <= hd_beat;
+                        c_fwd <= lane_merge(c_fwd_data, hd_data, hd_mask);  c_fwd_beat <= hd_beat;
+                        c_fwd_v <= 1'b1;
                     end else begin                                         // RMW read first
                         cf_mask <= hd_mask;  cf_data <= hd_data;  cf_beat <= hd_beat;
                         wf_rptr <= wf_rptr + 1'b1;
@@ -470,6 +518,11 @@ module stv_vram_ddr_top #(
                     if (c_done) begin
                         c_start <= 1'b0; c_wr <= 1'b0; c_is_burst <= 1'b0;
                         wf_rptr <= wf_rptr + {1'b0, c_blen[WF_AW-1:0]};   // pop the whole run at once
+                        // Remember the tail for immediate forwarding. A non-tail revisit is held
+                        // by posted_guard until the measured bridge posting window expires.
+                        c_fwd <= c_burst_data;
+                        c_fwd_beat <= c_burst_addr[16:0] + {{9{1'b0}},c_blen} - 17'd1;
+                        c_fwd_v <= 1'b1;
                         cst <= C_IDLE;
                     end
                 end
@@ -490,18 +543,30 @@ module stv_vram_ddr_top #(
     logic [1:0] l_gnt;   // 0=A, 1=B, 2=C (fb write-combine + burst drain)
     localparam [1:0] L_IDLE=2'd0, L_ACCEPT=2'd1, L_RUN=2'd2, L_DONE=2'd3;
     logic [1:0] ls;
+    logic       l_write, l_burst_write;
+    logic [7:0] posted_guard;
+    logic [16:0] posted_base, posted_last;
+    wire  [16:0] completed_burst_base = c_burst_addr[16:0];
+    wire  [16:0] completed_burst_last = c_burst_addr[16:0] + {{9{1'b0}}, c_blen} - 17'd1;
+    wire a_posted_hazard = (posted_guard != 8'd0) &&
+                           (a_addr[16:0] >= posted_base) && (a_addr[16:0] <= posted_last);
+    wire c_posted_hazard = (posted_guard != 8'd0) &&
+                           (c_addr[16:0] >= posted_base) && (c_addr[16:0] <= posted_last);
     assign tst_wdata    = (l_gnt==2'd2 && c_is_burst) ? c_burst_data : tst_wdata_lat;
     assign c_burst_next = (l_gnt==2'd2 && c_is_burst && ls==L_RUN) && tst_wnext;
     always_ff @(posedge clk) begin
         if (rst) begin
-            ls<=L_IDLE; l_gnt<=2'd0; tst_rd_req<=1'b0; tst_wr_req<=1'b0;
+            ls<=L_IDLE; l_gnt<=2'd0; l_write<=1'b0; l_burst_write<=1'b0;
+            posted_guard<=8'd0; posted_base<=17'd0; posted_last<=17'd0;
+            tst_rd_req<=1'b0; tst_wr_req<=1'b0;
             tst_addr<=26'd0; tst_wdata_lat<=64'd0; tst_be<=8'd0; tst_burstcnt<=8'd1;
             a_done<=1'b0; b_done<=1'b0;
         end else begin
             tst_rd_req<=1'b0; tst_wr_req<=1'b0; a_done<=1'b0; b_done<=1'b0; c_done<=1'b0;
+            if (posted_guard != 8'd0) posted_guard <= posted_guard - 8'd1;
             case (ls)
                 // Gate acceptance on the agent actually being IDLE. The agent runs on sdram_por while
-                // A/B/L2 run on core rst (P0022 split): a core_rst pulse mid-burst snaps L2 to L_IDLE
+                // A/B/C/L2 run on core rst (P0022 split): a core_rst pulse mid-burst snaps L2 to L_IDLE
                 // while the agent keeps draining its pre-reset transaction. Without this guard L2 would
                 // pulse a req the busy agent ignores, then mistake the OLD transaction's tst_busy for
                 // its own acceptance and fabricate a completion for an access that never issued
@@ -510,34 +575,49 @@ module stv_vram_ddr_top #(
                 // b_rd_valid are gated on ls==L_RUN) before any fresh command is issued.
                 L_IDLE: if (!tst_busy) begin
                     if (b_start) begin                       // scanout sub-burst = priority (deadline)
-                        l_gnt<=2'd1; tst_addr<=b_addr; tst_burstcnt<=b_burstlen; tst_rd_req<=1'b1; ls<=L_ACCEPT;
+                        l_gnt<=2'd1; l_write<=1'b0; l_burst_write<=1'b0;
+                        tst_addr<=b_addr; tst_burstcnt<=b_burstlen; tst_rd_req<=1'b1; ls<=L_ACCEPT;
                     end else if (a_rmw_lock) begin            // ATOMIC RMW: only A may issue; C locked out
-                        if (a_start) begin                    // (until A's merged write-back is accepted)
+                        if (a_start && (a_wr || !a_posted_hazard)) begin // wait only if this RMW overlaps a posted burst
                             l_gnt<=2'd0; tst_addr<=a_addr; tst_burstcnt<=8'd1;
-                            if (a_wr) begin tst_wdata_lat<=a_wdata; tst_be<=a_be; tst_wr_req<=1'b1; end
-                            else            tst_rd_req<=1'b1;
+                            if (a_wr) begin l_write<=1'b1; l_burst_write<=1'b0; tst_wdata_lat<=a_wdata; tst_be<=a_be; tst_wr_req<=1'b1; end
+                            else begin l_write<=1'b0; l_burst_write<=1'b0; tst_rd_req<=1'b1; end
                             ls<=L_ACCEPT;
                         end
-                    end else if (c_start) begin              // C-lane flush: burst run OR single-beat/RMW
+                    end else if (c_start && (c_wr || !c_posted_hazard)) begin // C-lane flush or guarded RMW read
                         l_gnt<=2'd2;
                         if (c_is_burst) begin                // multi-beat burst: addr+len once, stream data
+                            l_write<=1'b1; l_burst_write<=1'b1;
                             tst_addr<=c_burst_addr; tst_burstcnt<=c_blen; tst_be<=8'hFF; tst_wr_req<=1'b1;
                         end else begin
                             tst_addr<=c_addr; tst_burstcnt<=8'd1;
-                            if (c_wr) begin tst_wdata_lat<=c_wdata; tst_be<=c_be; tst_wr_req<=1'b1; end
-                            else            tst_rd_req<=1'b1;
+                            if (c_wr) begin l_write<=1'b1; l_burst_write<=1'b0; tst_wdata_lat<=c_wdata; tst_be<=c_be; tst_wr_req<=1'b1; end
+                            else begin l_write<=1'b0; l_burst_write<=1'b0; tst_rd_req<=1'b1; end
                         end
                         ls<=L_ACCEPT;
-                    end else if (a_start && !c_busy) begin   // CPU sd op: only on a DRAINED combiner
+                    end else if (a_start && !c_busy && (a_wr || !a_posted_hazard)) begin
                         l_gnt<=2'd0; tst_addr<=a_addr; tst_burstcnt<=8'd1;
-                        if (a_wr) begin tst_wdata_lat<=a_wdata; tst_be<=a_be; tst_wr_req<=1'b1; end
-                        else            tst_rd_req<=1'b1;
+                        if (a_wr) begin l_write<=1'b1; l_burst_write<=1'b0; tst_wdata_lat<=a_wdata; tst_be<=a_be; tst_wr_req<=1'b1; end
+                        else begin l_write<=1'b0; l_burst_write<=1'b0; tst_rd_req<=1'b1; end
                         ls<=L_ACCEPT;
                     end
                 end
                 L_ACCEPT: if (tst_busy) ls<=L_RUN;            // agent accepted the transaction
                 L_RUN: if (!tst_busy) begin                  // transaction complete
                         if (l_gnt==2'd1) b_done<=1'b1; else if (l_gnt==2'd2) c_done<=1'b1; else a_done<=1'b1;
+                        if (l_write && l_burst_write) begin
+                            posted_guard <= POSTED_WRITE_GUARD[7:0];
+                            // Keep every burst that can still be posted. Widening one interval is
+                            // conservative, but it cannot forget an older disjoint burst when a
+                            // newer burst completes inside the same acceptance-to-land window.
+                            if (posted_guard != 8'd0) begin
+                                posted_base <= (completed_burst_base < posted_base) ? completed_burst_base : posted_base;
+                                posted_last <= (completed_burst_last > posted_last) ? completed_burst_last : posted_last;
+                            end else begin
+                                posted_base <= completed_burst_base;
+                                posted_last <= completed_burst_last;
+                            end
+                        end
                         ls<=L_DONE;
                     end
                 L_DONE: ls<=L_IDLE;                           // bubble: requester clears its start level before re-arbitrate

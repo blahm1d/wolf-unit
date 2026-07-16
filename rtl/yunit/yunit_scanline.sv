@@ -16,6 +16,7 @@ module yunit_scanline #(
   input  logic         rst,
   input  logic         ce_pix,                 // pixel-clock enable (gates the readout only)
   input  logic         vblank,                 // frame boundary: reprime for the top row
+  input  logic [FB_ADDR_W-10:0] frame_row0,     // committed first row for the frame (DPYSTRT page)
   input  logic [FB_ADDR_W-1:0] vram_raddr,     // (row<<9)|col  (from yunit_video)
   output logic [15:0]  vram_rdata,             // registered, 1 ce_pix latency (matches BRAM model)
   output logic         scan_req,
@@ -55,32 +56,36 @@ module yunit_scanline #(
   always_ff @(posedge clk) begin
     if (rst) begin
       loading<=1'b0; scan_req<=1'b0; disp_sel<=1'b0; disp_row<='0;
-      buf_valid[0]<=1'b0; buf_valid[1]<=1'b0;
+      buf_valid[0]<=1'b0; buf_valid[1]<=1'b0; vbl_q<=1'b0;
     end else begin
       vbl_q <= vblank;
-      // vblank START (rising): prime rows FIRST_ROW / FIRST_ROW+1 during the blank so they
+      // vblank START (rising): prime rows frame_row0 / frame_row0+1 during the blank so they
       // are valid BEFORE the active region — which is at the top (vc=0), with no vertical
       // back porch, so row 0 displays immediately at frame top. Priming at vblank FALL would
       // race the load against the first pixels of row 0.
-      if (!vbl_q && vblank) begin
-        disp_sel<=1'b0; disp_row<=ROWW'(FIRST_ROW); buf_valid[0]<=1'b0; buf_valid[1]<=1'b0;
+      if ((!vbl_q && vblank) || (vblank && (frame_row0 != disp_row))) begin
+        // frame_row0 can commit after vblank begins while posted VRAM writes settle.
+        // Reprime again inside blanking when that happens; never chase a page in active video.
+        disp_sel<=1'b0; disp_row<=frame_row0; buf_valid[0]<=1'b0; buf_valid[1]<=1'b0;
         loading<=1'b0; scan_req<=1'b0;   // drop req so the first new request re-edges (model edge-accepts)
-      end else if (!vblank && (req_row != disp_row)) begin
-        // row advanced -> the prefetched next-row buffer becomes the display
-        disp_sel<=~disp_sel; disp_row<=req_row;
-      end
-
-      // start a load when idle and a buffer is stale (display first, then next-row prefetch)
-      if (!loading) begin
-        if (disp_stale)      begin tgt_sel<=disp_sel;  tgt_row<=disp_row; li<=9'd0; loading<=1'b1; end
-        else if (load_stale) begin tgt_sel<=~disp_sel; tgt_row<=next_row; li<=9'd0; loading<=1'b1; end
       end else begin
-        if (scan_req && scan_ack) begin
-          if (tgt_sel) lb1[li] <= scan_data; else lb0[li] <= scan_data;
-          scan_req <= 1'b0;
-          if (li == NCOL-1) begin loading<=1'b0; buf_row[tgt_sel]<=tgt_row; buf_valid[tgt_sel]<=1'b1; end
-          else li <= li + 9'd1;
-        end else if (!scan_req) scan_req <= 1'b1;
+        if (!vblank && (req_row != disp_row)) begin
+          // row advanced -> the prefetched next-row buffer becomes the display
+          disp_sel<=~disp_sel; disp_row<=req_row;
+        end
+
+        // start a load when idle and a buffer is stale (display first, then next-row prefetch)
+        if (!loading) begin
+          if (disp_stale)      begin tgt_sel<=disp_sel;  tgt_row<=disp_row; li<=9'd0; loading<=1'b1; end
+          else if (load_stale) begin tgt_sel<=~disp_sel; tgt_row<=next_row; li<=9'd0; loading<=1'b1; end
+        end else begin
+          if (scan_req && scan_ack) begin
+            if (tgt_sel) lb1[li] <= scan_data; else lb0[li] <= scan_data;
+            scan_req <= 1'b0;
+            if (li == NCOL-1) begin loading<=1'b0; buf_row[tgt_sel]<=tgt_row; buf_valid[tgt_sel]<=1'b1; end
+            else li <= li + 9'd1;
+          end else if (!scan_req) scan_req <= 1'b1;
+        end
       end
     end
   end

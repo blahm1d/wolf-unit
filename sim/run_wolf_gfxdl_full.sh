@@ -78,4 +78,4 @@ else
   vvp "$OUT" +PACED=1 2>&1 | tee "$LOG"
 fi
 
-grep -Eq '^(# )?PASS: tb_wolf_gfxdl_full .*model_err=0\)' "$LOG"
+LC_ALL=C grep -aEq '^(# )?PASS: tb_wolf_gfxdl_full .*model_err=0\)' "$LOG"

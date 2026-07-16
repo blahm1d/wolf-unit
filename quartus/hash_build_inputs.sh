@@ -19,6 +19,10 @@ list_source_inputs() {
     "$ROOT/sim/ddr3_avalon_model.sv" "$ROOT/sim/make_wolf_gfx_linear_hex.py" \
     "$ROOT/sim/run_ddr3.sh" "$ROOT/sim/tb_vram_ddr_loopback.sv" \
     "$ROOT/sim/tb_vram_ddr_xdiff.sv" \
+    "$ROOT/sim/run_wolf_video_ddr_pageflip.sh" \
+    "$ROOT/sim/tb_wolf_video_pageflip_seam.sv" \
+    "$ROOT/sim/tb_wolf_video_flip_guard.sv" \
+    "$ROOT/sim/tb_wolf_video_ddr_pageflip.sv" \
     "$ROOT/sim/run_wolf_vram_hirow.sh" "$ROOT/sim/tb_wolf_vram_hirow.sv" \
     "$ROOT/sim/run_wolf_gfxdl_e2e.sh" "$ROOT/sim/run_wolf_gfxdl_full.sh" \
     "$ROOT/sim/tb_wolf_gfxdl_e2e.sv" "$ROOT/sim/tb_wolf_gfxdl_full.sv" \

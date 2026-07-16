@@ -366,7 +366,7 @@ module wolf_top
     .clk(clk), .rst(core_rst), .ce_pix(ce_pix),
     // DPYSTRT double-buffer: row = (DPYSTRT ^ 0xfffc) >> 4 (MAME get_display_params,
     // tms34010.cpp:1150-1152); the game flips 0xFFFC<->0xEFFC per frame = base row
-    // 0<->256 (wolf_video.sv:30 measured). wolf_video latches it at vblank entry.
+    // 0<->256 (wolf_video.sv:30 measured). wolf_video commits it early in vblank after writes settle.
     .disp_row0(19'((dpystrt_w ^ 16'hfffc) >> 4)),   // (was hardcoded row0)
     .wr_busy(vram_wr_busy),   // gate the double-buffer flip until VRAM writes drain (commit-timing)
     .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),

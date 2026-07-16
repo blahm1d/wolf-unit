@@ -61,10 +61,11 @@ module wolf_video
   parameter int V_FP   = 15,
   parameter int V_SYNC = 3,
   parameter int V_BP   = 17,
-  parameter logic [11:0] COL_TAP = 56    // DPYTAP=28 (MAIN.ASM:1150) << 1; a real module param (not
+  parameter logic [11:0] COL_TAP = 56,   // DPYTAP=28 (MAIN.ASM:1150) << 1; a real module param (not
                                  // buried in a localparam) so callers can size their VRAM
                                  // prefetch window to cover [COL_TAP, COL_TAP+H_ACT) instead
                                  // of silently under-fetching (see wolf_top.sv NCOL).
+  parameter int FLIP_SETTLE_CYCLES = 128
 )(
   input  logic        clk,
   input  logic        rst,
@@ -79,6 +80,7 @@ module wolf_video
   input  logic                 wr_busy,   // VRAM write path draining -> gate the flip (commit-timing)
 
   // Frame-buffer read (registered, 1-clk latency): word address -> videoram word.
+  output logic [FB_ADDR_W-1:0] active_row0, // page actually committed for scanout/prefetch
   output logic [FB_ADDR_W-1:0] vram_raddr,
   input  logic [15:0]          vram_rdata,
   // Palette read (registered, 1-clk latency): 15-bit index -> xRGB1555.
@@ -109,10 +111,11 @@ module wolf_video
   // top-of-screen tear where scanout reads the flipped buffer before its writes committed (the
   // desert-stage top-corrupt/bottom-clean gradient + empty select portraits). Once per frame, in
   // the video domain -> zero per-blit CPU cost (no pump starvation).
-  localparam [7:0] FLIP_SETTLE = 8'd128;   // ce_pix cycles held after wr_busy drops (~16us; << vblank)
+  localparam [7:0] FLIP_SETTLE = FLIP_SETTLE_CYCLES[7:0]; // ~16us at default; < one hardware line
   logic [FB_ADDR_W-1:0] base_row, disp_row0_pend;
   logic        flip_armed;
   logic [7:0]  flip_settle;
+  assign active_row0 = base_row;
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -137,7 +140,11 @@ module wolf_video
       if (flip_armed) begin
         if (wr_busy)                flip_settle <= FLIP_SETTLE;          // still draining -> reload
         else if (flip_settle != 8'd0) flip_settle <= flip_settle - 8'd1;// count the accept->land settle
-        else begin base_row <= disp_row0_pend; flip_armed <= 1'b0; end   // LANDED -> apply the flip
+        else if (s0_vb && (vc == V_ACT)) begin
+          // Commit only during the first blank line. A target that settles later waits one
+          // frame, preserving the remaining 34 lines for both scanline buffers to prefetch.
+          base_row <= disp_row0_pend; flip_armed <= 1'b0;
+        end
       end
     end
   end

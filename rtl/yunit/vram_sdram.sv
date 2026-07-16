@@ -55,7 +55,9 @@ module vram_sdram #(
 
   // captured old entry values
   logic [15:0] o0, o1, o2, o3;
-  wire [7:0] oea = bo[3] ? o1[7:0] : o0[7:0];
+  // An <=8-bit access reads only the selected `ea`, always capturing it in o0
+  // (idx==0). Using o1 for an odd entry merged an unrelated stale low byte.
+  wire [7:0] oea = o0[7:0];
   // byte-lane merged new values (verbatim from yunit_mem)
   wire [15:0] vnew0  = vb_l ? {pal_l[7:0],  wd_l[7:0]}   : {wd_l[7:0],   o0[7:0]};
   wire [15:0] vnew1  = vb_l ? {pal_l[15:8], wd_l[15:8]}  : {wd_l[15:8],  o1[7:0]};

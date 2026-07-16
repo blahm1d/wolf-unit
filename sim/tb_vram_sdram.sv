@@ -88,6 +88,7 @@ module tb_vram_sdram;
     vb_ref=1'b0; vread_chk(200,4'd0,6'd16,"vb0_after_vb1");
     vb_ref=1'b1; vread_chk(200,4'd0,6'd16,"vb1_after");
     vb_ref=1'b0; vwrite(210,4'd0,6'd8,32'h00E1); vread_chk(210,4'd0,6'd8,"vb0_pix_rmw");
+    vwrite(210,4'd8,6'd8,32'h00D2); vread_chk(210,4'd8,6'd8,"vb0_pix_odd_rmw");
 
     if (errs==0) $display("== tb_vram_sdram PASS (LATENCY=%0d, %0d reads)", LAT, nchk);
     else         $display("== tb_vram_sdram FAIL (LATENCY=%0d, %0d/%0d errors)", LAT, errs, nchk);

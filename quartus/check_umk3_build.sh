@@ -20,6 +20,7 @@ DCS_LOG="$ROOT/sim/build/tb_wolf_dcs_stub.log"
 RATE_LOG="$ROOT/sim/build/tb_wolf_boot_extrom_rate.vsim.log"
 ADAPTER_LOG="$ROOT/sim/build/tb_yunit_sdram_adapter_startup.log"
 VRAM_LOG="$ROOT/sim/build/tb_vram_ddr.log"
+VIDEO_DDR_LOG="$ROOT/sim/build/tb_wolf_video_ddr_pageflip.log"
 HIROW_LOG="$ROOT/sim/build/tb_wolf_vram_hirow.log"
 CONTENTION_LOG="$ROOT/sim/build/ddr3_contention/contention.log"
 CONTROL_LOG="$ROOT/sim/build/ddr3_contention/control.log"
@@ -128,11 +129,18 @@ grep -Fq 'RESULT: PASS -- P0 DDR3 loopback verified' "$VRAM_LOG" || \
   fail "DDR3 VRAM P0 loopback gate did not pass cleanly"
 grep -Fq 'RESULT: PASS -- DDR3 VRAM subsystem bit-exact' "$VRAM_LOG" || \
   fail "DDR3 VRAM P1 cross-diff gate did not pass cleanly"
+[ -s "$VIDEO_DDR_LOG" ] || fail "Wolf DDR page-flip gate log is missing or empty"
+grep -Fq 'RESULT: PASS -- page-256 scanout seam matched' "$VIDEO_DDR_LOG" || \
+  fail "page-256 line-prefetch seam gate did not pass cleanly"
+grep -Fq 'RESULT: PASS -- late page commit deferred to first blank line' "$VIDEO_DDR_LOG" || \
+  fail "vblank-only page commit gate did not pass cleanly"
+grep -Fq 'RESULT: PASS -- full DDR page-flip chain matched' "$VIDEO_DDR_LOG" || \
+  fail "full Wolf DDR page-flip chain did not pass cleanly"
 [ -s "$HIROW_LOG" ] || fail "DDR3 VRAM high-row gate log is missing or empty"
 grep -Fq 'PASS: tb_wolf_vram_hirow' "$HIROW_LOG" || \
   fail "DDR3 VRAM high-row gate did not pass cleanly"
 [ -s "$FULL_LOG" ] || fail "full 20 MB gfx download log is missing or empty"
-grep -Eq '^(# )?PASS: tb_wolf_gfxdl_full .*model_err=0\)' "$FULL_LOG" || \
+LC_ALL=C grep -aEq '^(# )?PASS: tb_wolf_gfxdl_full .*model_err=0\)' "$FULL_LOG" || \
   fail "full 20 MB paced gfx download gate did not pass cleanly"
 [ -s "$CONTENTION_LOG" ] || fail "DDR3 contention gate log is missing or empty"
 grep -Fq 'RESULT: PASS' "$CONTENTION_LOG" || \
@@ -145,6 +153,7 @@ grep -Fq 'RESULT: PASS' "$CONTROL_LOG" || \
 [ "$RATE_LOG" -nt "$RELEASE_MARKER" ] || fail "CPU-rate gate predates this release run"
 [ "$ADAPTER_LOG" -nt "$RELEASE_MARKER" ] || fail "SDRAM startup gate predates this release run"
 [ "$VRAM_LOG" -nt "$RELEASE_MARKER" ] || fail "DDR3 VRAM gate predates this release run"
+[ "$VIDEO_DDR_LOG" -nt "$RELEASE_MARKER" ] || fail "Wolf DDR page-flip gate predates this release run"
 [ "$HIROW_LOG" -nt "$RELEASE_MARKER" ] || fail "DDR3 VRAM high-row gate predates this release run"
 [ "$FULL_LOG" -nt "$RELEASE_MARKER" ] || fail "full gfx gate predates this release run"
 [ "$CONTENTION_LOG" -nt "$RELEASE_MARKER" ] || fail "DDR3 contention gate predates this release run"
@@ -158,6 +167,7 @@ bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH" || \
 [ "$RUN_MARKER" -nt "$RATE_LOG" ] || fail "hardware build did not follow the CPU-rate gate"
 [ "$RUN_MARKER" -nt "$ADAPTER_LOG" ] || fail "hardware build did not follow the SDRAM startup gate"
 [ "$RUN_MARKER" -nt "$VRAM_LOG" ] || fail "hardware build did not follow the DDR3 VRAM gate"
+[ "$RUN_MARKER" -nt "$VIDEO_DDR_LOG" ] || fail "hardware build did not follow the Wolf DDR page-flip gate"
 [ "$RUN_MARKER" -nt "$HIROW_LOG" ] || fail "hardware build did not follow the DDR3 VRAM high-row gate"
 [ "$RUN_MARKER" -nt "$FULL_LOG" ] || fail "hardware build did not follow the full gfx gate"
 [ "$RUN_MARKER" -nt "$CONTENTION_LOG" ] || fail "hardware build did not follow the DDR3 contention gate"

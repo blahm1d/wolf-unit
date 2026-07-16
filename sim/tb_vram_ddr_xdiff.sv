@@ -76,6 +76,18 @@ module tb_vram_ddr_xdiff;
         .cfg_ignore_be(cfg_ignore_be), .cfg_write_lat(cfg_write_lat), .err_count(d_err) );
 
     integer tb_err = 0;
+    integer c_burst_count = 0, burst_before = 0, burst_guard_block_cycles = 0;
+    reg c_burst_q = 0;
+    always @(posedge clk) begin
+        c_burst_q <= u_ddr.c_is_burst;
+        if (u_ddr.c_is_burst && !c_burst_q) c_burst_count <= c_burst_count + 1;
+        // Count cycles where the pending C RMW read is otherwise issuable but the posted-range
+        // hazard keeps L2 idle. An immediate request can contribute at most one pre-NBA sample,
+        // so requiring several cycles below cannot false-pass on ordinary request registration.
+        if (!rst && u_ddr.c_start && !u_ddr.c_wr && u_ddr.c_posted_hazard &&
+            u_ddr.ls == 2'd0 && !u_ddr.tst_busy && !u_ddr.b_start && !u_ddr.a_rmw_lock)
+            burst_guard_block_cycles = burst_guard_block_cycles + 1;
+    end
 
     // latch each subsystem's rdata on its done (they complete at different times)
     reg s_seen, d_seen; reg [31:0] s_rd_l, d_rd_l; reg clr = 0;
@@ -225,6 +237,41 @@ module tb_vram_ddr_xdiff;
         end
     endtask
 
+    // Retarget scanout between the 32-beat pieces of a row fill. The cache must
+    // finish/tag the original row; using live scan_addr for later pieces creates
+    // one cache line containing 128-pixel chunks from two different rows.
+    task scan_retarget_mid_fill;
+        integer b, g;
+        reg [15:0] got;
+        begin
+            for (b=0; b<128; b=b+1) begin
+                u_ddrm.mem[(10<<7)+b] = {4{(16'hA000 | b[15:0])}};
+                u_ddrm.mem[(11<<7)+b] = {4{(16'hB000 | b[15:0])}};
+            end
+
+            @(negedge clk); d_scan_addr={9'd10,9'd0}; d_scan_req=1'b1;
+            wait (u_ddr.bts == 3'd2 && u_ddr.fillbeat < 8'd32);
+            wait (u_ddr.fillbeat >= 8'd32);
+            @(negedge clk); d_scan_req=1'b0;
+            @(negedge clk); d_scan_addr={9'd11,9'd0}; d_scan_req=1'b1;
+
+            g=0;
+            while (!d_scan_ack && g<5000) begin @(posedge clk); g=g+1; end
+            if (!d_scan_ack) begin
+                tb_err=tb_err+1;
+                $display("[xdiff] RETARGET WEDGE: no row-11 ack after a mid-fill page change");
+            end else begin
+                got=d_scan_data;
+                if (got !== 16'hB000) begin
+                    tb_err=tb_err+1;
+                    $display("[xdiff] RETARGET MIX: row 11 col 0=%h, expected B000 (old row chunk leaked)", got);
+                end
+            end
+            @(negedge clk); d_scan_req=1'b0;
+            repeat (4) @(negedge clk);
+        end
+    endtask
+
     integer i;
     task run_suite(input [127:0] tag);
         begin
@@ -317,6 +364,110 @@ module tb_vram_ddr_xdiff;
         $display("[xdiff] posted-write forwarding (cfg_write_lat=200): checked (errors so far=%0d)", tb_err);
         cfg_write_lat = 8'd0;
 
+        // ---- CROSS-WRITER POSTING: A-side and C-side partial updates share one DDR beat ---------
+        // Local same-writer forwarding is insufficient when CPU/autoerase and the blitter touch
+        // adjacent lanes before the previous full-beat RMW write lands.
+        cfg_write_lat=8'd255; cfg_rlat=8'd6; cfg_maxburst=8'd32; cfg_gapevery=8'd0;
+        u_sdr.mem[18'h1500]=16'h0101; u_sdr.mem[18'h1501]=16'h0202;
+        u_sdr.mem[18'h1502]=16'h0303; u_sdr.mem[18'h1503]=16'h0404;
+        u_ddrm.mem[18'h1500>>2]={16'h0404,16'h0303,16'h0202,16'h0101};
+        cpu_op(1'b1,28'h00A80,4'd0,6'd8,32'h000000A1,1'b0,16'h0000);
+        if (!u_ddr.fwd_valid || u_ddr.fwd_addr[16:0] != (18'h1500>>2)) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] A->C setup failed: A forward valid=%b beat=%h want=%h",
+                     u_ddr.fwd_valid,u_ddr.fwd_addr[16:0],(18'h1500>>2));
+        end
+        fb_write(18'h1501,16'hB2B2); fb_drain();
+        // Once C consumes A's forward, C must retain ownership for another partial
+        // update before DDR commits; otherwise the second update restores stale lanes.
+        fb_write(18'h1502,16'hC3C3); fb_drain();
+        repeat (300) @(negedge clk);
+        chk_entry_val(18'h1500,16'hA101); chk_entry_val(18'h1501,16'hB2B2);
+        chk_entry_val(18'h1502,16'hC3C3); chk_entry_val(18'h1503,16'h0404);
+
+        u_sdr.mem[18'h1510]=16'h1111; u_sdr.mem[18'h1511]=16'h2222;
+        u_sdr.mem[18'h1512]=16'h3333; u_sdr.mem[18'h1513]=16'h4444;
+        u_ddrm.mem[18'h1510>>2]={16'h4444,16'h3333,16'h2222,16'h1111};
+        fb_write(18'h1512,16'hC3C3); fb_drain();
+        if (!u_ddr.c_fwd_v || u_ddr.c_fwd_beat != (18'h1510>>2)) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] C->A setup failed: C forward valid=%b beat=%h want=%h",
+                     u_ddr.c_fwd_v,u_ddr.c_fwd_beat,(18'h1510>>2));
+        end
+        cpu_op(1'b1,28'h00A89,4'd8,6'd8,32'h000000D4,1'b0,16'h0000);
+        repeat (300) @(negedge clk);
+        chk_entry_val(18'h1512,16'hC3C3); chk_entry_val(18'h1513,16'hD444);
+        $display("[xdiff] cross-writer posted forwarding: checked (errors so far=%0d)",tb_err);
+        cfg_write_lat=8'd0;
+
+        // ---- PARTIAL AFTER BURSTS: tail forwarding plus retained disjoint posted ranges ----------
+        // Two disjoint three-beat runs drain as consecutive C_BURSTs. The second completion must
+        // widen, not replace, the first posted range. Revisit the newest tail through forwarding,
+        // then revisit a non-tail beat in the older range and prove its RMW remains blocked.
+        cfg_write_lat = 8'd255; cfg_busy=8'd200; cfg_maxburst = 8'd32; cfg_gapevery = 8'd0; cfg_rlat=8'd6;
+        burst_before = c_burst_count;
+        // Start one unrelated full-beat write under long backpressure. While C is occupied, both
+        // runs accumulate in its FIFO; they then complete less than 255 cycles apart and therefore
+        // genuinely overlap in the modeled posting window.
+        for (i=0;i<4;i=i+1) fb_write(18'h1A00+i[17:0], 16'hA000+i[15:0]);
+        for (i=0;i<12;i=i+1) fb_write(18'h1600+i[17:0], 16'hB000+i[15:0]);
+        for (i=0;i<12;i=i+1) fb_write(18'h1800+i[17:0], 16'hC000+i[15:0]);
+        fb_drain();
+        cfg_busy=8'd2;
+        if (c_burst_count < burst_before + 2) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] PARTIAL-AFTER-BURST GATE ERROR: stimulus did not produce two C_BURSTs");
+        end
+        if (u_ddr.posted_base > (18'h1600 >> 2) || u_ddr.posted_last < (18'h1808 >> 2)) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] POSTED-RANGE ERROR: disjoint older burst was forgotten (base=%h last=%h)",
+                     u_ddr.posted_base,u_ddr.posted_last);
+        end
+        if (!u_ddr.c_fwd_v || u_ddr.c_fwd_beat != (18'h1808 >> 2)) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] BURST-TAIL ERROR: latest tail forward beat=%h want=%h",
+                     u_ddr.c_fwd_beat,(18'h1808 >> 2));
+        end
+        cfg_rlat=8'd6;              // revisit before the newest tail's 255-cycle commit
+        fb_write(18'h1808, 16'hEEEE);
+        fb_drain();
+        // This older non-tail beat is not in the one-deep tail forward. Its RMW read must wait
+        // behind the retained union, not just experience the normal request-registration cycle.
+        burst_guard_block_cycles=0;
+        fb_write(18'h1600, 16'hE111);
+        fb_drain();
+        if (burst_guard_block_cycles < 8) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] BURST-GUARD ERROR: older non-tail RMW blocked only %0d cycles",
+                     burst_guard_block_cycles);
+        end
+        repeat (300) @(negedge clk);
+        chk_entry(18'h1600); chk_entry(18'h1601); chk_entry(18'h1602); chk_entry(18'h1603);
+        chk_entry(18'h1808); chk_entry(18'h1809); chk_entry(18'h180A); chk_entry(18'h180B);
+        $display("[xdiff] posted-burst tail forwarding + disjoint-range guard: checked (errors so far=%0d)", tb_err);
+        cfg_write_lat = 8'd0; cfg_rlat=8'd6;
+
+        // ---- WARM ROW COHERENCE: writes invalidate a previously filled scan cache row ---------
+        for (i=0;i<128;i=i+1) begin
+            u_ddrm.mem[(12<<7)+i]={4{16'h7100+i[15:0]}};
+            u_sdr.mem[(12<<9)+(i<<2)+0]=16'h7100+i[15:0];
+            u_sdr.mem[(12<<9)+(i<<2)+1]=16'h7100+i[15:0];
+            u_sdr.mem[(12<<9)+(i<<2)+2]=16'h7100+i[15:0];
+            u_sdr.mem[(12<<9)+(i<<2)+3]=16'h7100+i[15:0];
+        end
+        scan_row(9'd12,8);                  // warm rc_row=12
+        cfg_write_lat=8'd200;
+        fb_write({9'd12,9'd1},16'h7E57); fb_drain();
+        repeat (240) @(negedge clk);
+        scan_row(9'd12,8);                  // must refill, not return the warm copy
+        $display("[xdiff] warm-row write invalidation: checked (errors so far=%0d)",tb_err);
+        cfg_write_lat=8'd0;
+
+        // ---- PAGE-FLIP RETARGET: a row fill may span the vblank request reset ------------------
+        cfg_maxburst = 8'd32; cfg_gapevery = 8'd7;
+        scan_retarget_mid_fill;
+        $display("[xdiff] scan retarget coherence: checked (errors so far=%0d)", tb_err);
+
         // ---- RESET-MID-RMW: core rst pulse while the agent (sdram_por) drains a scanout burst ----
         // Must be LAST: the rst pulse resets the golden's SDRAM model, so only DDR3-direct checks
         // (chk_entry_val) are valid afterward. Exercises the L2 !tst_busy split-reset guard.
@@ -327,6 +478,12 @@ module tb_vram_ddr_xdiff;
         else             $display("RESULT: FAIL -- %0d error(s).", tb_err);
         $finish;
     end
-    initial begin #5000000; $display("RESULT: FAIL -- TIMEOUT"); $finish; end
+    initial begin
+        #5000000;
+        $display("[xdiff] timeout state ats=%0d cst=%0d ls=%0d guard=%0d a_start=%b a_wr=%b a_lock=%b c_start=%b c_wr=%b c_busy=%b sd_rd=%b sd_wr=%b",
+                 u_ddr.ats,u_ddr.cst,u_ddr.ls,u_ddr.posted_guard,u_ddr.a_start,u_ddr.a_wr,
+                 u_ddr.a_rmw_lock,u_ddr.c_start,u_ddr.c_wr,u_ddr.c_busy,u_ddr.sd_rd,u_ddr.sd_wr);
+        $display("RESULT: FAIL -- TIMEOUT"); $finish;
+    end
 endmodule
 `default_nettype wire
