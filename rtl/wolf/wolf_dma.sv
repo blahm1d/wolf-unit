@@ -353,9 +353,6 @@ module wolf_dma
   wire [7:0]  b1_eff   = ((state == S_PXB1) || (state == S_SKB1) || (state == S_SAB1))
                          ? src_data : b1_r;
   wire [15:0] win_now  = {b1_eff, b0_r};         // b1 | b0 latched
-  // cache-only window (S_PIX -> S_WR direct path: both bytes from cache)
-  wire [15:0] win_cache = {hitd1, hitd0};
-  wire [7:0]  px_cache  = (win_cache >> o_lo3) & {8'd0, pixmask};
   wire [15:0] win_sh   = win_now >> o_lo3;
   wire [7:0]  byte_now = win_sh[7:0];            // EXTRACTGEN(0xff)
   wire [8:0]  maskfull = (9'd1 << bpp_c) - 9'd1; // (1<<bpp)-1 (:442)
@@ -368,6 +365,13 @@ module wolf_dma
   wire        need_f0 = !hit0;
   wire        need_f1 = px_straddle && !hit1;
   wire [7:0]  pixmask  = maskfull[7:0];
+  // cache-only window (S_PIX -> S_WR direct path: both bytes from cache). Declared AFTER
+  // hitd0/hitd1/pixmask (Questa FSE 25.1std enforces declaration-before-use for wires
+  // referenced in another continuous assign — see wolf_top.sv's P0019 comment for the same
+  // rule cited elsewhere in this project). Pure reorder; the synthesized combinational logic
+  // is unchanged (no dependency cycle — hitd0/hitd1/pixmask never reference win_cache/px_cache).
+  wire [15:0] win_cache = {hitd1, hitd0};
+  wire [7:0]  px_cache  = (win_cache >> o_lo3) & {8'd0, pixmask};
   wire [7:0]  px_now   = byte_now & pixmask;     // EXTRACTGEN(mask)
 
   // S_SKAPP: row-head skip byte application (:461-476)

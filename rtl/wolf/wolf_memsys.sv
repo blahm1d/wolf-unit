@@ -268,8 +268,15 @@ module wolf_memsys
     .pic_rdata(pic_rdata_int), .pic_status({3'h0, pic_status_int}),
     .watchdog_kick(watchdog_kick), .gfxbank_o(gfxbank_o),
     .erase_start(erase_start), .erase_row0(erase_row0),
-    .erase_lines(erase_lines), .erase_busy(erase_busy),
-    .dbg_vram_cst(dbg_vram_cst)
+    .erase_lines(erase_lines), .erase_busy(erase_busy)
+`ifdef USE_SDRAM_VRAM
+    // dbg_vram_cst (VRAM-SDRAM C-lane drain FSM passthrough) only EXISTS on wolf_mem's port
+    // list under USE_SDRAM_VRAM (wolf_mem.sv's whole VRAM-SDRAM port block is `ifdef`-guarded);
+    // connecting it unconditionally here made this instantiation fail to elaborate in the
+    // default (no USE_SDRAM_VRAM) config — a latent bug, only surfaced now that a Questa
+    // integration TB is compiling wolf_memsys WITHOUT that define for the first time.
+    , .dbg_vram_cst(dbg_vram_cst)
+`endif
 `ifdef YM_EXT_RD
     , .gfx_rd(cpu_gfx_rd), .gfx_raddr(cpu_gfx_raddr),
       .gfx_rdata(cpu_gfx_rdata), .gfx_rack(cpu_gfx_rack), .cgfx_is_rom(cpu_gfx_is_rom)
@@ -297,6 +304,9 @@ module wolf_memsys
     , .palv_we_b(palv_we_b), .palv_ba(palv_ba), .palv_bwd(palv_bwd)
 `endif
   );
+`ifndef USE_SDRAM_VRAM
+  assign dbg_vram_cst = 3'd0;   // no VRAM-SDRAM C-lane drain FSM to report in this config
+`endif
 
   wolf_dma u_dma (
     .clk(clk), .rst(rst),
