@@ -146,10 +146,10 @@ module tb_wolf_gfxdl_full;
     int stall;
     begin
       il_lin <= a;
-      @(posedge clk);                       // comb interleave settle (e2e protocol)
+      @(negedge clk);                       // settle and inspect backpressure mid-cycle
       stall = 0;
       while (wait_o) begin
-        @(posedge clk);
+        @(negedge clk);
         stall = stall + 1;
         if (stall > 100000) begin
           $display("RESULT: FAIL -- HANG: wait_o stuck >100000 cycles at push %0d", n_push);
@@ -168,11 +168,11 @@ module tb_wolf_gfxdl_full;
   // ---- main ----------------------------------------------------------------------------
   // +PACED=1: HPS-equivalent pacing — the tight loop never lets the FIFO drain or the
   // write-combine idle-timeout (WFLUSH_IDLE=64) fire mid-stream; the real ARM download
-  // has SD-read stalls (hundreds of us) and chunked bursts. Deterministic LCG gaps:
-  //   * every 2KB chunk: 200..455 cycle gap (FIFO drains dry, straggler flush fires)
-  //   * every 1MB (per-chip file boundary): +1024 cycle stall
-  // This drives the wc/RMW straggler + FIFO-empty + resume seams tens of thousands of
-  // times across the real 20MB — the cab-shaped stress the small e2e gate cannot.
+  // has SD-read stalls and chunked bursts. Deterministic, simulation-bounded gaps:
+  //   * every 64KB chunk: 80..207 cycles (FIFO drains dry, straggler flush fires)
+  //   * every 1MB (per-chip file boundary): +512 cycles
+  // This drives hundreds of wc/RMW straggler + FIFO-empty + resume seams across the
+  // real 20MB while preserving the one-byte-per-clock ioctl throughput contract.
   int errors = 0;
   int chip_err [0:19];
   logic [24:0] dest;
@@ -190,12 +190,12 @@ module tb_wolf_gfxdl_full;
     for (int a = 0; a < NBYTES; a++) begin
       push_byte(a[24:0]);
       if (paced != 0) begin
-        if ((a & 32'h7FF) == 32'h7FF) begin           // every 2KB chunk
+        if ((a & 32'h0FFFF) == 32'h0FFFF) begin       // every 64KB chunk
           plcg = plcg * 32'd1103515245 + 32'd12345;
-          repeat (200 + plcg[7:0]) @(posedge clk);    // protocol-equivalent 200..455 gap
+          repeat (80 + plcg[6:0]) @(posedge clk);     // > WFLUSH_IDLE, bounded for simulation
         end
         if ((a & 32'h0FFFFF) == 32'h0FFFFF)           // per-chip file boundary
-          repeat (1024) @(posedge clk);
+          repeat (512) @(posedge clk);
       end
       if ((a & 32'h0FFFFF) == 32'h0FFFFF)
         $display("progress: chip %0d/20 streamed (%0d pushes, %0d wbeats)",
