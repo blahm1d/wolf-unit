@@ -12,6 +12,12 @@ MACRO="${1:-}"
 OUTNAME="${2:-Arcade-SmashTV}"
 
 export SV2V="${SV2V:-/c/tools/sv2v/sv2v-Windows/sv2v.exe}"
+if [ -n "$MACRO" ]; then
+  # Most Wolf-unit RTL is converted before Quartus sees it, so feature defines
+  # must reach sv2v as well as quartus_map. Without this, USE_DDR3_GFX is
+  # stripped from the generated blob and MRA index 1 stalls at the FIFO HWM.
+  export SV2V_EXTRA="${SV2V_EXTRA:+$SV2V_EXTRA }-D$MACRO"
+fi
 echo "=== sv2v ==="
 bash "$ROOT/quartus/build_sv2v.sh"
 
