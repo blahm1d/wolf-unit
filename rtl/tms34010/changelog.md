@@ -5,6 +5,24 @@ Dates are ISO 8601. Each completed task should add at least one entry.
 
 ## Unreleased
 
+### Fixed (interrupt entry resets ST to 0x10 — refutes A0030)
+- `tms34010_core.sv` CORE_INT_DONE: on interrupt entry the core now writes
+  ST ← `ST_RESET_VALUE` (0x00000010) instead of `st_value & ~(1<<ST_IE_BIT)`.
+  The GSP replaces the whole ST (IE=0, flags=0, FE0=0/FS0=16, FE1=0/FS1=0)
+  after pushing the full pre-interrupt ST — identical to TRAP. Spec: 1988 UG
+  §8.4 "Interrupt Processing" (page 8-5) step 3 + step-5 narrative ("Field 0
+  is 16 bits long and is zero extended"). MAME `check_interrupt()`→`RESET_ST()`
+  = `SET_ST(0x00000010)`. Refutes assumption A0030 ("clear only ST.IE").
+- Found by the MAME↔RTL differential debugger (tb_wolf_cpu_replay): 19 identical
+  ST bit-5 (FE0) mismatches, one per X1 (DMA-done) interrupt entry through the
+  UMK3 char-select draw. Fixed → 19 real divergences → 0.
+- New discriminating TB `sim/tb/tb_int_entry_fe0.sv` (pre-sets FE0=1 so
+  "clear-IE-only" and "reset-to-0x10" diverge; mutation-tested — reverting the
+  fix fails it with ST=0x30). Full unit suite: no regression (the pre-existing
+  tb_addc_subb SUBB failure is unrelated and predates this change).
+- Ported identically to the Smash T.V./Y-unit copy of this shared (copied, not
+  submoduled) TMS34010 core.
+
 ## 2026-07-10
 
 ### Fixed (instruction-TB harness revival — suite green again on both simulators)

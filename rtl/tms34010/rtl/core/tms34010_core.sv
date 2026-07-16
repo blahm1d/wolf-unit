@@ -2078,10 +2078,19 @@ module tms34010_core
                     || ((state_q == CORE_INT_DONE) && int_push_q);
   always_comb begin
     if (state_q == CORE_INT_DONE) begin
-      // Interrupt entry: clear ST.IE so nested maskable interrupts are masked
-      // until RETI restores the pushed ST. Other ST bits are preserved (the
-      // full ST was saved on the stack). A0030.
-      st_write_data = st_value & ~(32'd1 << ST_IE_BIT);
+      // Interrupt entry: the GSP replaces ST with its reset value 0x00000010
+      // (IE=0, flags=0, FE0=0/FS0=16, FE1=0/FS1=0=32) AFTER pushing the full
+      // pre-interrupt ST (pushed in CORE_INT_PUSH_ST) — identical to TRAP.
+      // Spec: 1988 UG §8.4 "Interrupt Processing" (page 8-5) step 3 + the
+      // step-5 narrative: "All interrupts are disabled; Field 0 is 16 bits
+      // long and is zero extended; Field 1 is 32 bits long and is zero
+      // extended." MAME check_interrupt() -> RESET_ST() (tms34010.cpp:702/645
+      // -> :226-229 SET_ST(0x00000010)). This SUPERSEDES A0030, which cleared
+      // only ST.IE and left FE0/FS/flags intact; that preserved-FE0 was a
+      // real MAME/spec divergence the MAME<->RTL differential debugger caught
+      // on every X1 (DMA-done) interrupt entry through the UMK3 char-select
+      // draw (19 identical ST bit-5 mismatches).
+      st_write_data = ST_RESET_VALUE;
     end else
     unique case (decoded.iclass)
       INSTR_PUTST: st_write_data = rf_rs1_data;

@@ -615,7 +615,32 @@ clip), with the V-bit and WV-interrupt (INTPEND bit 11) semantics per §7.10.
 
 ## A0030 — Maskable-interrupt entry clears only ST.IE (preserves other ST bits)
 - **Date**: 2026-06-04 (Task 0100).
-- **Status**: assumption (spec describes the push/vector sequence; the exact
+- **Status**: **REFUTED / RESOLVED 2026-07-15.** The device resets the WHOLE
+  ST to 0x00000010 on interrupt entry (identical to TRAP), NOT just clearing
+  ST.IE. Confirmed by BOTH the spec (rung-1) and MAME (rung-2):
+  - **Spec**: 1988 UG §8.4 "Interrupt Processing" (page 8-5), step 3 modifies
+    ST to the value drawn (0x00000010); the step-5 narrative states at the
+    first ISR instruction: "All interrupts are disabled; Field 0 is 16 bits
+    long and is **zero extended**; Field 1 is 32 bits long and is zero
+    extended." → IE=0, **FE0=0**, FS0=16, FE1=0, FS1=0, flags=0.
+  - **MAME**: `check_interrupt()` (docs/mame-ref/tms34010.cpp:700-703 maskable,
+    :640-645 NMI) does `PUSH(pc); PUSH(st); RESET_ST();` where `RESET_ST()`
+    (:226-229) = `SET_ST(0x00000010)`.
+  - **Empirical**: the UMK3 MAME↔RTL differential debugger (tb_wolf_cpu_replay)
+    caught this as 19 identical ST **bit-5 (FE0)** mismatches, one per X1
+    (DMA-done) interrupt entry through char-select. At those points the
+    workload's ST was 0x00200030 (FS0=16, FE0=1, IE=1, flags=0), so "clear IE
+    only" (→0x30) and "reset to 0x10" (→0x10) diverge in exactly FE0.
+  - **Fix**: CORE_INT_DONE `st_write_data = ST_RESET_VALUE` (was
+    `st_value & ~(1<<ST_IE_BIT)`). Discriminating TB: `sim/tb/tb_int_entry_fe0.sv`
+    (mutation-tested). Ported to the Smash T.V. copy of this shared core.
+  - **Latent note**: the write is still enabled only when `int_push_q`
+    (CORE_INT_DONE && push). MAME's RESET_ST is unconditional, so an NMI with
+    NMIM=1 (no context save) should ALSO reset ST — the RTL currently leaves ST
+    untouched on that (unexercised) path. Not fixed here (out of scope; no game
+    uses NMIM=1 NMI in play; not MAME-reachable in the measured workload).
+- Original assumption text (kept for the forensic trail):
+- **Status (orig)**: assumption (spec describes the push/vector sequence; the exact
   post-entry ST contents for a hardware interrupt are not quoted verbatim).
 - **Source**: 1988 UG §8 (interrupt processing): "the PC and the ST are pushed
   onto the stack" on interrupt; RETI "restores the ST and PC"; "Assuming the IE

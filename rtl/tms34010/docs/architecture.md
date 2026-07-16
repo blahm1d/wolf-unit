@@ -141,11 +141,15 @@ asserted, the core does not fetch — it runs a four-state entry sequence:
 CORE_FETCH (int_req) ─▶ CORE_INT_PUSH_PC  (mem[SP-32] ← PC)
                      ─▶ CORE_INT_PUSH_ST  (mem[SP-64] ← ST)
                      ─▶ CORE_INT_VECTOR   (PC ← mem[vector])
-                     ─▶ CORE_INT_DONE     (SP -= 64; ST.IE ← 0) ─▶ CORE_FETCH
+                     ─▶ CORE_INT_DONE     (SP -= 64; ST ← 0x10) ─▶ CORE_FETCH
 ```
 
 The push order (PC high, ST low) matches RETI's pop, so interrupt+RETI
-round-trips. Only ST.IE is cleared (A0030); the saved ST carries the rest.
+round-trips. On entry ST is reset to 0x00000010 (IE=0, FE0=0/FS0=16, FE1=0/
+FS1=0, flags=0), identical to TRAP — per 1988 UG §8.4 (page 8-5) and MAME
+`RESET_ST()`. The full pre-interrupt ST is saved on the stack and restored by
+RETI. (This corrects the former A0030 "clear only ST.IE" behavior; see
+docs/assumptions.md A0030 for the differential-debugger evidence.)
 
 **NMI** (Task 0103): a nonmaskable interrupt (host sets HSTCTLH.NMI) is sampled
 at the same `CORE_FETCH` boundary with priority over maskable requests and
