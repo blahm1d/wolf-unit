@@ -109,6 +109,18 @@ module tb_rets;
     end
   endtask
 
+  // Change the external bus during RETS writeback. The return PC must come
+  // from the value captured on mem_ack, not from this later bus value.
+  logic wb_race_active;
+  always_ff @(posedge clk) begin
+    if (rst) wb_race_active <= 1'b0;
+    else     wb_race_active <= (state_w == CORE_MEMORY) && mem_ack && !mem_we;
+  end
+  always_comb begin
+    if (wb_race_active) force mem_rdata = 32'hDEAD_BEE0;
+    else                release mem_rdata;
+  end
+
   initial begin : main
     int unsigned p;
     int unsigned i;

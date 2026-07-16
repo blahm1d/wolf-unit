@@ -575,9 +575,10 @@ package tms34010_pkg;
     INSTR_MOVE_ABS_M2M     = 7'd99, // MOVE @SAddr,@DAddr — field at mem[SAddr] -> mem[DAddr],
                               //                     both absolute (32-bit each). Enc 0x05C0 (F=0)/
                               //                     0x0DC0 (F=1). P0014: 4 imm words, read-then-write.
-    INSTR_MOVE_OFF_M2M     = 7'd100 // MOVE *Rs(SOff),*Rd(DOff) — field at mem[Rs+sext(SOff)] ->
+    INSTR_MOVE_OFF_M2M     = 7'd100, // MOVE *Rs(SOff),*Rd(DOff) — field at mem[Rs+sext(SOff)] ->
                               //                     mem[Rd+sext(DOff)]. Enc 0xB800 (F=0)/0xBA00 (F=1).
                               //                     P0015: 2 disp words, read-then-write.
+    INSTR_MOVE_OFF_M2M_POST = 7'd101 // MOVE *Rs(SOff),*Rd+; then Rd += FS.
   } instr_class_t;
 
   // Condition codes used by JRcc / JAcc (and other conditional ops).

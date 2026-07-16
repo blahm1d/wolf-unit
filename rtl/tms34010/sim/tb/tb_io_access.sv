@@ -103,6 +103,7 @@ module tb_io_access;
 
   localparam logic [31:0] A_PSIZE = IO_BASE_ADDR + (IO_IDX_PSIZE << 4); // C0000150
   localparam logic [31:0] A_PMASK = IO_BASE_ADDR + (IO_IDX_PMASK << 4); // C0000160
+  localparam logic [31:0] A_INTENB = IO_BASE_ADDR + (IO_IDX_INTENB << 4); // C0000110
 
   initial begin : main
     int unsigned p, i;
@@ -130,6 +131,16 @@ module tb_io_access;
     p = place_movi_il(p, 4'd5, 32'h0000_9999);
     p = place_store_abs(p, 4'd5, 32'h0000_0800);         // mem[word128] <- 0x9999
     p = place_load_abs (p, 4'd6, 32'h0000_0800);         // A6 <- 0x00009999
+    // 4) Execute the Wolf-unit instruction sequence that enables X1:
+    //    SETF 1; MOVE 1,@INTENB+1. Neighboring enable bits must survive.
+    p = place_movi_il(p, 4'd7, 32'h0000_0400);
+    p = place_store_abs(p, 4'd7, A_INTENB);
+    p = place_word(p, setf_enc(5'd1, 1'b0, 1'b0));
+    p = place_movi_il(p, 4'd8, 32'h0000_0001);
+    p = place_store_abs(p, 4'd8, A_INTENB + 32'd1);
+    p = place_load_abs (p, 4'd9, A_INTENB + 32'd1);
+    p = place_word(p, setf_enc(5'd16, 1'b0, 1'b0));
+    p = place_load_abs (p, 4'd10, A_INTENB);
 
     p = place_word(p, 16'hC0FF);
 
@@ -151,6 +162,10 @@ module tb_io_access;
       $display("TEST_RESULT: FAIL: 3: ext mem[128] expected=9999 actual=%04h", u_mem.mem[128]);
       failures++;
     end
+    // 4) The bit-addressed CPU path set X1E (bit 1), not reserved bit 0.
+    check_reg("4: INTENB+1 field reads as one", u_core.u_regfile.a_regs[9], 32'h0000_0001);
+    check_reg("4: full INTENB reads as 0x0402", u_core.u_regfile.a_regs[10], 32'h0000_0402);
+    check_io ("4: INTENB preserved neighbors and set X1E", IO_IDX_INTENB, 16'h0402);
 
     if (illegal_w !== 1'b0) begin
       $display("TEST_RESULT: FAIL: illegal_opcode_o was set");
@@ -158,7 +173,7 @@ module tb_io_access;
     end
 
     if (failures == 0) begin
-      $display("TEST_RESULT: PASS (I/O access: MOVE store/load to PSIZE/PMASK on-chip; external MOVE intact)");
+      $display("TEST_RESULT: PASS (I/O access: word and INTENB+1 field paths; external MOVE intact)");
     end else begin
       $display("TEST_RESULT: FAIL: %0d check(s) failed", failures);
     end

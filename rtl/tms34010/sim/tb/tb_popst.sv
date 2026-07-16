@@ -107,6 +107,18 @@ module tb_popst;
   localparam logic [DATA_WIDTH-1:0] ST_SEED  = 32'hC3C3_03C3;
   localparam logic [DATA_WIDTH-1:0] ST_TMP   = 32'h0000_0010;
 
+  // Change the external bus during POPST writeback. The core must use the
+  // value captured on mem_ack rather than this later bus value.
+  logic wb_race_active;
+  always_ff @(posedge clk) begin
+    if (rst) wb_race_active <= 1'b0;
+    else     wb_race_active <= (state_w == CORE_MEMORY) && mem_ack && !mem_we;
+  end
+  always_comb begin
+    if (wb_race_active) force mem_rdata = 32'hDEAD_BEEF;
+    else                release mem_rdata;
+  end
+
   initial begin : main
     int unsigned p;
     int unsigned i;
@@ -201,7 +213,7 @@ module tb_popst;
     end
 
     if (failures == 0) begin
-      $display("TEST_RESULT: PASS (PUSHST/POPST round-trip: ST recovered, SP restored, flags from popped value)");
+      $display("TEST_RESULT: PASS (POPST: ack-latched ST survives writeback bus mutation)");
     end else begin
       $display("TEST_RESULT: FAIL: %0d check(s) failed", failures);
     end

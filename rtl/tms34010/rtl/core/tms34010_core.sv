@@ -315,6 +315,24 @@ module tms34010_core
   // step 0 so it can be written to *Rd in step 1 (mem_rdata_eff is overwritten
   // by the next transaction).
   logic [DATA_WIDTH-1:0] move_data_q;
+  // MOVE field-load classes (MOVE *Rs,Rd / MOVE *Rs(off),Rd / MOVE @SAddr,Rd):
+  // captures the field-extended `mv_load_data` at the CORE_MEMORY mem_ack
+  // cycle. `mv_load_data` (declared further below, near the MOVE field-size
+  // machinery) is a pure always_comb function of the LIVE mem_rdata_eff bus
+  // with no capture register of its own — every other memory-consuming path
+  // in this file latches mem_rdata_eff into a _q register at the ack cycle
+  // (move_data_q above, imm_lo_q/imm_hi_q, popped_pc_q/popped_st_q, pix_dest_q,
+  // etc.) before consuming it at CORE_WRITEBACK, one cycle later. Without this
+  // latch, rf_wr_data/flag_input would read mv_load_data at WRITEBACK, by
+  // which point this prefetching core has already issued the NEXT opcode
+  // fetch and the bus has moved on (docs/architecture.md: mem_ack is a
+  // one-cycle "data valid" pulse, not a held value) — reading the wrong
+  // (next-fetch) data into the destination register. Declared here for
+  // grouping with the other ack-cycle latches, but DRIVEN by a separate
+  // always_ff further below (right after mv_load_data's own declaration/
+  // computation) — Questa/ModelSim require declare-before-use, and
+  // mv_load_data isn't declared until that point in the file.
+  logic [DATA_WIDTH-1:0] mv_load_data_q;
 
   // TRAP 0 is special per SPVU001A page 12-253: it does NOT push PC' or
   // ST onto the stack — it just sets ST <- 0x10 and fetches the vector
@@ -340,7 +358,8 @@ module tms34010_core
       // P0014/P0015: MOVE @,@ and MOVE *Rs(o),*Rd(o) step 0 latches the source
       // field for the step-1 write.
       if ((decoded.iclass == INSTR_MOVE_ABS_M2M ||
-           decoded.iclass == INSTR_MOVE_OFF_M2M) && mem_op_step == 2'd0) begin
+           decoded.iclass == INSTR_MOVE_OFF_M2M ||
+           decoded.iclass == INSTR_MOVE_OFF_M2M_POST) && mem_op_step == 2'd0) begin
         move_data_q <= mem_rdata_eff;
       end
       // PIXT store plane-mask RMW: step 0 reads the destination pixel; latch
@@ -348,11 +367,20 @@ module tms34010_core
       if (decoded.iclass == INSTR_MOVE_FIELD_STORE && pixt_rmw && mem_op_step == 2'd0) begin
         pix_dest_q <= mem_rdata_eff;
       end
+      // NOTE: the MOVE field-load ack-cycle latch (mv_load_data_q) is driven
+      // by a separate always_ff further below (next to the MOVE field-size
+      // machinery that computes mv_load_data), since mv_load_data is not
+      // declared until that point in the file and Questa/ModelSim require
+      // declare-before-use within a module.
       // Latch popped values per-iclass per-step before moving on.
       if (decoded.iclass == INSTR_RETI) begin
         if (mem_op_step == 2'd0) popped_st_q <= mem_rdata_eff;
         if (mem_op_step == 2'd1) popped_pc_q <= mem_rdata_eff;
       end
+      if (decoded.iclass == INSTR_POPST)
+        popped_st_q <= mem_rdata_eff;
+      if (decoded.iclass == INSTR_RETS)
+        popped_pc_q <= mem_rdata_eff;
       // TRAP vector fetch:
       //   - N>0: step 2 (after the two pushes).
       //   - N=0: step 0 (the only step).
@@ -372,7 +400,8 @@ module tms34010_core
                                  : mem_op_step + 2'd1;
         INSTR_MOVE_FIELD_M2M,
         INSTR_MOVE_ABS_M2M,                              // P0014
-        INSTR_MOVE_OFF_M2M:                              // P0015
+        INSTR_MOVE_OFF_M2M,                              // P0015
+        INSTR_MOVE_OFF_M2M_POST:
                     mem_op_step <= (mem_op_step == 2'd1) ? 2'd0 : mem_op_step + 2'd1;
         // PIXT store RMW: step 0 (read) -> step 1 (write) -> 0. Regular MOVE
         // store (no force_pixel) is single-step and falls through to default.
@@ -1341,7 +1370,16 @@ module tms34010_core
   logic                  mv_fe;             // 1 = sign-extend on load
   logic [DATA_WIDTH-1:0] mv_fs_ext;         // FS zero-extended to the pointer width
   logic [DATA_WIDTH-1:0] mv_fmask;
-  logic [DATA_WIDTH-1:0] mv_load_data;      // field-extended load result
+  logic [DATA_WIDTH-1:0] mv_load_data;      // field-extended load result, valid
+                                             // ONLY at the CORE_MEMORY ack cycle
+                                             // (pure always_comb of live
+                                             // mem_rdata_eff). Consumers at
+                                             // CORE_WRITEBACK must read the
+                                             // ack-cycle latch mv_load_data_q
+                                             // instead (declared near
+                                             // move_data_q) — mem_rdata_eff has
+                                             // moved on to the next prefetch by
+                                             // then.
   assign mv_fs_raw = instr_word_q[9] ? st_value[ST_FS1_HI:ST_FS1_LO]
                                      : st_value[ST_FS0_HI:ST_FS0_LO];
   // MOVB (decoded.force_byte) forces an 8-bit field and sign-extension on
@@ -1364,6 +1402,26 @@ module tms34010_core
       mv_load_data = mem_rdata_eff | ~mv_fmask;             // sign-extend
     end else begin
       mv_load_data = mem_rdata_eff & mv_fmask;              // zero-extend
+    end
+  end
+
+  // Ack-cycle capture for mv_load_data_q (declared near move_data_q, up with
+  // the other multi-step-memory-transaction latches). Placed here, after
+  // mv_load_data's own declaration/computation, purely so Questa/ModelSim's
+  // declare-before-use rule is satisfied — the semantics are identical to
+  // (and this is logically part of) the ack-cycle latch group in the
+  // "Multi-step memory transaction support" block above. MOVE_FIELD_LOAD /
+  // MOVE_ABS_LOAD / MOVE_OFF_LOAD are all single-step (mem_op_step stays 0
+  // throughout, per the `default: mem_op_step <= 2'd0` arm in that block),
+  // so no step-gating is needed here.
+  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
+    if (rst) begin
+      mv_load_data_q <= '0;
+    end else if (state_q == CORE_MEMORY && mem_ack
+                 && (decoded.iclass == INSTR_MOVE_FIELD_LOAD
+                     || decoded.iclass == INSTR_MOVE_ABS_LOAD
+                     || decoded.iclass == INSTR_MOVE_OFF_LOAD)) begin
+      mv_load_data_q <= mv_load_data;
     end
   end
 
@@ -1892,21 +1950,26 @@ module tms34010_core
       // MMFM: per-iteration pop writes mem_rdata_eff to the popped register;
       // the WRITEBACK pass writes final Rp (= initial + 32*count).
       INSTR_MMFM:   rf_wr_data = mmfm_pop_wr ? mem_rdata_eff : mm_rp_q;
-      // MOVE *Rs,Rd: Rd <- the 32 bits read from mem[Rs]. mem_rdata_eff still
-      // holds the value at WRITEBACK (no new transaction is issued there).
+      // MOVE *Rs,Rd: Rd <- the 32 bits read from mem[Rs]. The value is
+      // latched into mv_load_data_q at the CORE_MEMORY ack (mem_rdata_eff
+      // itself is long gone by WRITEBACK — this core prefetches the next
+      // opcode, so the bus has moved on one cycle later).
       // Store inc/dec writes the auto-updated pointer back to Rd at
       // WRITEBACK (plain store has wb_reg_en=0, so this is unused there).
       INSTR_MOVE_FIELD_STORE: rf_wr_data = mv_ptr_new;
-      // Load: at WRITEBACK -> the field-extended data to Rd; during
+      // Load: at WRITEBACK -> the latched field-extended data to Rd; during
       // CORE_MEMORY (inc/dec) -> the updated pointer to Rs.
-      INSTR_MOVE_FIELD_LOAD: rf_wr_data = mv_load_ptr_wr ? mv_ptr_new : mv_load_data;
+      INSTR_MOVE_FIELD_LOAD: rf_wr_data = mv_load_ptr_wr ? mv_ptr_new : mv_load_data_q;
       // Indirect-to-indirect inc/dec: source pointer Rs (step-0 ack) or
       // destination pointer Rd (WRITEBACK).
       INSTR_MOVE_FIELD_M2M: rf_wr_data = m2m_src_wr ? m2m_src_new : m2m_dst_new;
       // MOVE @SAddr,Rd: Rd <- the field-extended value read from the
       // absolute address. MOVE *Rs(off),Rd: same, from the offset address.
+      // Both read the value latched at the ack cycle (mv_load_data_q), not
+      // the live mv_load_data — see mv_load_data_q declaration.
       INSTR_MOVE_ABS_LOAD,
-      INSTR_MOVE_OFF_LOAD:  rf_wr_data = mv_load_data;
+      INSTR_MOVE_OFF_LOAD:  rf_wr_data = mv_load_data_q;
+      INSTR_MOVE_OFF_M2M_POST: rf_wr_data = rf_rs2_data + mv_fs_ext;
       INSTR_CVXYL:  rf_wr_data = cvxyl_result;
       INSTR_FILL_L,
       INSTR_FILL_XY: rf_wr_data = fill_addr_q;  // final (linear) DADDR -> B2 (CORE_FILL_WB)
@@ -2098,7 +2161,7 @@ module tms34010_core
       INSTR_EXGF:  st_write_data = exgf_new_st;
       INSTR_DINT:  st_write_data = st_value & ~(32'd1 << ST_IE_BIT);
       INSTR_EINT:  st_write_data = st_value |  (32'd1 << ST_IE_BIT);
-      INSTR_POPST: st_write_data = mem_rdata_eff;        // popped 32-bit ST value
+      INSTR_POPST: st_write_data = popped_st_q;
       INSTR_RETI:  st_write_data = popped_st_q;      // ST captured in step 0
       INSTR_TRAP:  st_write_data = ST_RESET_VALUE;   // 0x10: IE=0, flags=0, FS0=16, FS1=0 (= reset ST).
       default:     st_write_data = '0;
@@ -2231,7 +2294,7 @@ module tms34010_core
           // word-aligned (since it was pushed by a CALL/CALLA/CALLR
           // or TRAP), so no bottom-nibble mask is needed.
           pc_load_en    = 1'b1;
-          pc_load_value = mem_rdata_eff;
+          pc_load_value = popped_pc_q;
         end
         INSTR_RETI: begin
           // Return from interrupt: PC <- popped_pc_q (latched in
@@ -2307,6 +2370,7 @@ module tms34010_core
     .req      (mem_req),
     .we       (mem_we_int),    // the access's write intent
     .addr     (mem_addr),
+    .size     (mem_size),
     .wdata    (mem_wdata[15:0]),
     .rdata    (io_rdata16),
     .is_io    (io_is_io),
@@ -2495,15 +2559,17 @@ module tms34010_core
       INSTR_MMTM:   flag_input = '{n: ~rf_rs2_data[DATA_WIDTH-1],
                                     c: 1'b0, z: 1'b0, v: 1'b0};
       // MOVE load (indirect / offset / absolute): implicit compare-to-0 of
-      // the loaded field AFTER FE sign/zero extension (mv_load_data). N =
-      // result sign, Z = result==0, V=0; C masked off by wb_flag_mask. For a
-      // PIXT load (force_pixel) the only defined status bit is V = (pixel !=
-      // 0); the PIXT-load decode masks N/C/Z off (they are spec-Undefined).
+      // the loaded field AFTER FE sign/zero extension, read from the ack-cycle
+      // latch mv_load_data_q (not the live mv_load_data — see its
+      // declaration). N = result sign, Z = result==0, V=0; C masked off by
+      // wb_flag_mask. For a PIXT load (force_pixel) the only defined status
+      // bit is V = (pixel != 0); the PIXT-load decode masks N/C/Z off (they
+      // are spec-Undefined).
       INSTR_MOVE_FIELD_LOAD,
       INSTR_MOVE_ABS_LOAD,
-      INSTR_MOVE_OFF_LOAD:  flag_input = '{n: mv_load_data[DATA_WIDTH-1],
-                                    c: 1'b0, z: (mv_load_data == '0),
-                                    v: (decoded.force_pixel && (mv_load_data != '0))};
+      INSTR_MOVE_OFF_LOAD:  flag_input = '{n: mv_load_data_q[DATA_WIDTH-1],
+                                    c: 1'b0, z: (mv_load_data_q == '0),
+                                    v: (decoded.force_pixel && (mv_load_data_q != '0))};
       INSTR_ADDXY:  flag_input = addxy_flags;
       INSTR_SUBXY:  flag_input = subxy_flags;
       INSTR_CMPXY:  flag_input = cmpxy_flags;
@@ -3100,9 +3166,10 @@ module tms34010_core
           INSTR_MOVE_FIELD_LOAD: begin
             // MOVE [-]*Rs[+],Rd: read an FS-bit field from mem[mv_addr].
             // mv_addr = pointer Rs (postinc/none) or Rs-FS (predec). The
-            // field-extended data (mv_load_data) goes to Rd at WRITEBACK;
-            // for inc/dec the updated pointer Rs±FS is written via the
-            // mv_load_ptr_wr path on this ack.
+            // field-extended data is latched (mv_load_data_q) on this same
+            // ack and goes to Rd at WRITEBACK; for inc/dec the updated
+            // pointer Rs±FS is written via the mv_load_ptr_wr path on this
+            // ack.
             mem_req   = 1'b1;
             mem_we_int    = 1'b0;
             mem_addr  = mv_addr;           // = Rs or Rs-FS (predec)
@@ -3197,6 +3264,20 @@ module tms34010_core
               mem_wdata  = move_data_q;
             end
           end
+          INSTR_MOVE_OFF_M2M_POST: begin
+            // MOVE *Rs(SOff),*Rd+: read at Rs+signed offset, write at Rd,
+            // then WRITEBACK advances only the destination pointer by FS.
+            mem_req  = 1'b1;
+            mem_size = mv_fs;
+            if (mem_op_step == 2'd0) begin
+              mem_we_int = 1'b0;
+              mem_addr   = rf_rs1_data + imm32;
+            end else begin
+              mem_we_int = 1'b1;
+              mem_addr   = rf_rs2_data;
+              mem_wdata  = move_data_q;
+            end
+          end
           default: ;  // no transaction (shouldn't reach with needs_memory_op=0)
         endcase
         if (mem_ack) begin
@@ -3210,7 +3291,8 @@ module tms34010_core
             INSTR_MMFM: if (mm_mask_will_be_empty) state_d = CORE_WRITEBACK;
             INSTR_MOVE_FIELD_M2M,
             INSTR_MOVE_ABS_M2M,                                                     // P0014
-            INSTR_MOVE_OFF_M2M:   if (mem_op_step == 2'd1) state_d = CORE_WRITEBACK; // P0015
+            INSTR_MOVE_OFF_M2M,
+            INSTR_MOVE_OFF_M2M_POST: if (mem_op_step == 2'd1) state_d = CORE_WRITEBACK;
             // PIXT store RMW stays for its write step; single-step store exits.
             INSTR_MOVE_FIELD_STORE:
                         if (!pixt_rmw || mem_op_step == 2'd1) state_d = CORE_WRITEBACK;

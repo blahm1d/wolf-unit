@@ -46,6 +46,7 @@ module tms34010_io_regs
   input  wire logic                  req,      // access strobe
   input  wire logic                  we,       // 1 = write, 0 = read
   input  wire logic [ADDR_WIDTH-1:0] addr,     // full 32-bit bit-address
+  input  wire logic [FIELD_SIZE_WIDTH-1:0] size,// field width in bits
   input  wire logic [15:0]           wdata,
 
   // Pixel-clock ENABLE for the video-timing counters (u_video). Threaded from
@@ -143,12 +144,36 @@ module tms34010_io_regs
   // dead/stored 0 hangs the spin. Writes still fall through to io_reg[idx] (dead
   // storage for these two indices) -- harmless, and matches MAME, where the
   // stored write does not feed the computed read.
+  logic field_contained;
+  logic [15:0] selected_rdata;
+  assign field_contained = size >= FIELD_SIZE_WIDTH'(1)
+                        && size <= FIELD_SIZE_WIDTH'(16)
+                        && ({2'b00, addr[3:0]} + size <= FIELD_SIZE_WIDTH'(16));
+  always_comb begin
+    selected_rdata = io_reg[idx];
+    if (idx == IO_IDX_VCOUNT)
+      selected_rdata = vid_vcount;
+    else if (idx == IO_IDX_HCOUNT)
+      selected_rdata = vid_hcount;
+    else if (idx == IO_IDX_INTPEND)
+      selected_rdata = io_reg[idx] | (16'(lint1_lvl) << INT_X1_BIT);
+  end
   assign rdata = !is_io ? 16'h0
-               : (idx == IO_IDX_VCOUNT)  ? vid_vcount
-               : (idx == IO_IDX_HCOUNT)  ? vid_hcount
-               : (idx == IO_IDX_INTPEND)
-                 ? (io_reg[idx] | (16'(lint1_lvl) << INT_X1_BIT))
-                 : io_reg[idx];
+               : field_contained ? (selected_rdata >> addr[3:0])
+               : selected_rdata;
+
+  // I/O locations use bit-addressed field semantics for fields wholly within
+  // one 16-bit register. Wolf-unit code relies on a one-bit store to INTENB+1
+  // to set X1E without changing the other enables. Cross-register I/O fields
+  // retain the legacy one-register behavior and are not implemented here.
+  logic [15:0] io_write_mask;
+  logic [15:0] io_write_data;
+  always_comb begin
+    io_write_mask = 16'hFFFF;
+    if (field_contained)
+      io_write_mask = (17'h1FFFF >> (17 - size)) << addr[3:0];
+    io_write_data = field_contained ? (wdata << addr[3:0]) : wdata;
+  end
 
   // Dedicated graphics taps.
   assign psize_o   = io_reg[IO_IDX_PSIZE];
@@ -171,7 +196,8 @@ module tms34010_io_regs
       end
     end else begin
       if (req && we && is_io) begin
-        io_reg[idx] <= wdata;
+        io_reg[idx] <= (io_reg[idx] & ~io_write_mask)
+                     | (io_write_data & io_write_mask);
       end else if (nmi_clear) begin
         // The device automatically clears HSTCTLH.NMI when it takes the NMI
         // (1988 UG §8). A normal I/O write takes precedence (the else-if order):

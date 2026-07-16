@@ -36,6 +36,7 @@ module tb_vcount_read;
 
   logic                  req, we;
   logic [ADDR_WIDTH-1:0] addr;
+  logic [FIELD_SIZE_WIDTH-1:0] size = FIELD_SIZE_WIDTH'(16);
   logic [15:0]           wdata, rdata;
   logic                  is_io;
   logic [15:0]           psize_w, convdp_w, convsp_w, control_w, pmask_w;
@@ -43,7 +44,7 @@ module tb_vcount_read;
 
   tms34010_io_regs u_io (
     .clk(clk), .rst(rst),
-    .req(req), .we(we), .addr(addr), .wdata(wdata),
+    .req(req), .we(we), .addr(addr), .size(size), .wdata(wdata),
     .ce_pix(ce_pix),
     .rdata(rdata), .is_io(is_io),
     .psize_o(psize_w), .convdp_o(convdp_w), .convsp_o(convsp_w),

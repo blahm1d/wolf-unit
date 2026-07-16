@@ -55,6 +55,11 @@ module tb_move_m2m_field;
   function automatic instr_word_t m2m_postinc_enc(input reg_idx_t rs, input reg_idx_t rd);
     m2m_postinc_enc = 16'h9800 | (instr_word_t'(rs) << 5) | instr_word_t'(rd); // MOVE *Rs+,*Rd+
   endfunction
+  function automatic instr_word_t off_m2m_post_enc(input reg_idx_t rs, input reg_idx_t rd,
+                                                    input logic f_sel);
+    off_m2m_post_enc = 16'hD000 | (instr_word_t'(f_sel) << 9)
+                     | (instr_word_t'(rs) << 5) | instr_word_t'(rd);
+  endfunction
   function automatic instr_word_t setf_enc(input logic [4:0] fs,
                                            input logic fe, input logic f_sel);
     setf_enc = 16'b0000_0100_0000_0000
@@ -102,13 +107,16 @@ module tb_move_m2m_field;
     // middle of the program). Point the vector back at word 0.
     u_mem.mem[254] = 16'h0000;   // reset vector low  half - PC = 0x00000000
     u_mem.mem[255] = 16'h0000;   // reset vector high half
-    for (i = 120; i < 200; i++) u_mem.mem[i] = 16'h0000; // clear data region
+    for (i = 120; i < 220; i++) u_mem.mem[i] = 16'h0000; // clear data region
 
     // Preloaded source fields.
     u_mem.mem[128] = 16'h00C3;   // case 1 src: 8-bit field 0xC3 @ bit 0x800
     u_mem.mem[136] = 16'h005A;   // case 2 src: 8-bit field 0x5A @ bit 0x880
     u_mem.mem[160] = 16'hBC00;   // case 3 src: 12-bit field 0xABC @ bit 0xA08
     u_mem.mem[161] = 16'h000A;   //             (boff 8: word160[15:8]=BC, word161[3:0]=A)
+    u_mem.mem[196] = 16'h007E;   // case 4 src: base 0xC00 + signed offset 0x40
+    u_mem.mem[224] = 16'hBEEF;   // case 5 src: base 0xE40 + signed offset -0x40
+    u_mem.mem[225] = 16'hCAFE;
 
     p = 0;
     // 1) FS=8 plain copy: mem[0x800] (0xC3) -> mem[0x900].
@@ -129,6 +137,21 @@ module tb_move_m2m_field;
     p = place_movi_il(p, 4'd6, 32'h0000_0B08);   // dst ptr
     p = place_word(p, m2m_enc(4'd5, 4'd6));
 
+    // 4) F1 FS=8, source offset +0x40, destination postincrement only.
+    p = place_word(p, setf_enc(5'd8, 1'b0, 1'b1));
+    p = place_movi_il(p, 4'd7, 32'h0000_0C00);   // source base
+    p = place_movi_il(p, 4'd8, 32'h0000_0D00);   // destination pointer
+    p = place_word(p, off_m2m_post_enc(4'd7, 4'd8, 1'b1));
+    p = place_word(p, 16'h0040);                 // signed source bit offset
+
+    // 5) F0 FS=32 with a negative source offset; destination advances by 32.
+    p = place_word(p, setf_enc(5'd0, 1'b0, 1'b0));
+    p = place_word(p, 16'h0DE0);                 // SETC; MOVE must preserve it
+    p = place_movi_il(p, 4'd9, 32'h0000_0E40);   // source base
+    p = place_movi_il(p, 4'd10, 32'h0000_0F00);  // destination pointer
+    p = place_word(p, off_m2m_post_enc(4'd9, 4'd10, 1'b0));
+    p = place_word(p, 16'hFFC0);                 // signed source bit offset -0x40
+
     p = place_word(p, 16'hC0FF);
 
     repeat (3) @(posedge clk);
@@ -146,6 +169,19 @@ module tb_move_m2m_field;
     //    word177[3:0]=0xA.
     check_word("3: mem[176] = 0xBC00", 176, 16'hBC00);
     check_word("3: mem[177] = 0x000A", 177, 16'h000A);
+    // 4) Source was A7+0x40, only destination A8 postincremented by FS1=8.
+    check_word("4: mem[208] = 0x007E", 208, 16'h007E);
+    check_reg ("4: A7 source unchanged", u_core.u_regfile.a_regs[7], 32'h0000_0C00);
+    check_reg ("4: A8 = 0xD08 (+8)", u_core.u_regfile.a_regs[8], 32'h0000_0D08);
+    // 5) Negative offset selected 0xE00; source stayed fixed and Rd += 32.
+    check_word("5: mem[240] low", 240, 16'hBEEF);
+    check_word("5: mem[241] high", 241, 16'hCAFE);
+    check_reg ("5: A9 source unchanged", u_core.u_regfile.a_regs[9], 32'h0000_0E40);
+    check_reg ("5: A10 = 0xF20 (+32)", u_core.u_regfile.a_regs[10], 32'h0000_0F20);
+    if (u_core.u_status_reg.c_o !== 1'b1) begin
+      $display("TEST_RESULT: FAIL: 5: MOVE changed carry");
+      failures++;
+    end
 
     if (illegal_w !== 1'b0) begin
       $display("TEST_RESULT: FAIL: illegal_opcode_o was set");
@@ -153,7 +189,7 @@ module tb_move_m2m_field;
     end
 
     if (failures == 0) begin
-      $display("TEST_RESULT: PASS (MOVE M2M field: FS!=32 copy, FS pointer step, straddling src+dst)");
+      $display("TEST_RESULT: PASS (MOVE M2M field: sizes, inc/dec, offset-source/postinc-dest)");
     end else begin
       $display("TEST_RESULT: FAIL: %0d check(s) failed", failures);
     end

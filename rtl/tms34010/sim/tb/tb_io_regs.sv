@@ -19,6 +19,7 @@ module tb_io_regs;
 
   logic                  req, we;
   logic [ADDR_WIDTH-1:0] addr;
+  logic [FIELD_SIZE_WIDTH-1:0] size;
   logic [15:0]           wdata;
   logic [15:0]           rdata;
   logic                  is_io;
@@ -33,7 +34,7 @@ module tb_io_regs;
 
   tms34010_io_regs u_io (
     .clk(clk), .rst(rst),
-    .req(req), .we(we), .addr(addr), .wdata(wdata),
+    .req(req), .we(we), .addr(addr), .size(size), .wdata(wdata),
     .rdata(rdata), .is_io(is_io),
     .psize_o(psize_w), .convdp_o(convdp_w), .convsp_o(convsp_w),
     .control_o(control_w), .pmask_o(pmask_w),
@@ -46,7 +47,16 @@ module tb_io_regs;
   // Synchronous write over the access interface.
   task automatic io_write(input logic [ADDR_WIDTH-1:0] a, input logic [15:0] d);
     @(negedge clk);
-    req = 1'b1; we = 1'b1; addr = a; wdata = d;
+    req = 1'b1; we = 1'b1; addr = a; size = FIELD_SIZE_WIDTH'(16); wdata = d;
+    @(negedge clk);
+    req = 1'b0; we = 1'b0;
+  endtask
+
+  task automatic io_write_field(input logic [ADDR_WIDTH-1:0] a,
+                                input logic [FIELD_SIZE_WIDTH-1:0] s,
+                                input logic [15:0] d);
+    @(negedge clk);
+    req = 1'b1; we = 1'b1; addr = a; size = s; wdata = d;
     @(negedge clk);
     req = 1'b0; we = 1'b0;
   endtask
@@ -86,12 +96,13 @@ module tb_io_regs;
   localparam logic [ADDR_WIDTH-1:0] A_CONVSP  = IO_BASE_ADDR + (IO_IDX_CONVSP  << 4);
   localparam logic [ADDR_WIDTH-1:0] A_CONVDP  = IO_BASE_ADDR + (IO_IDX_CONVDP  << 4);
   localparam logic [ADDR_WIDTH-1:0] A_CONTROL = IO_BASE_ADDR + (IO_IDX_CONTROL << 4);
+  localparam logic [ADDR_WIDTH-1:0] A_INTENB  = IO_BASE_ADDR + (IO_IDX_INTENB  << 4);
   localparam logic [ADDR_WIDTH-1:0] A_HESYNC  = IO_BASE_ADDR + (IO_IDX_HESYNC  << 4); // idx 0
   localparam logic [ADDR_WIDTH-1:0] A_REFCNT  = IO_BASE_ADDR + (IO_IDX_REFCNT  << 4); // idx 31
 
   initial begin : main
     failures = 0;
-    req = 1'b0; we = 1'b0; addr = '0; wdata = '0;
+    req = 1'b0; we = 1'b0; addr = '0; size = FIELD_SIZE_WIDTH'(16); wdata = '0;
 
     // Confirm the address arithmetic matches the spec map.
     if (A_PSIZE !== 32'hC000_0150) begin
@@ -141,6 +152,13 @@ module tb_io_regs;
     //    0x00000150 shares the low bits with PSIZE but is not I/O space.
     io_write(32'h0000_0150, 16'hAAAA);
     check_read("5: PSIZE unchanged (0x0008)", A_PSIZE, 16'h0008);
+
+    // 6) Wolf-unit DMA setup writes a one-bit field at INTENB+1 to set X1E.
+    io_write(A_INTENB, 16'h0400);
+    io_write_field(A_INTENB + 32'd1, FIELD_SIZE_WIDTH'(1), 16'h0001);
+    check_read("6: INTENB+1 sets X1E", A_INTENB, 16'h0402);
+    io_write_field(A_INTENB + 32'd1, FIELD_SIZE_WIDTH'(1), 16'h0000);
+    check_read("6: INTENB+1 clears X1E", A_INTENB, 16'h0400);
 
     if (failures == 0) begin
       $display("TEST_RESULT: PASS (io_regs: reset-0, write/read-back, is_io decode, non-I/O ignored)");
