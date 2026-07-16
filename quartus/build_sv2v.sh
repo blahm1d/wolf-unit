@@ -29,7 +29,7 @@ SV+=( "$ROOT/rtl/wolf/wolf_mem.sv" "$ROOT/rtl/wolf/wolf_dma.sv" "$ROOT/rtl/wolf/
       "$ROOT/rtl/yunit/vram_sdram.sv" "$ROOT/rtl/yunit/vram_sdram_top.sv" "$ROOT/rtl/wolf/ram_sdram.sv" \
       "$ROOT/rtl/sdram/stv_vram_ddr_agent.sv" "$ROOT/rtl/sdram/stv_vram_ddr_top.sv" \
       "$ROOT/rtl/sdram/wolf_gfx_ddr_top.sv" "$ROOT/rtl/sdram/wolf_ddr3_arb.sv" \
-      "$ROOT/rtl/wolf/wolf_memsys.sv" \
+      "$ROOT/rtl/wolf/wolf_memsys.sv" "$ROOT/rtl/wolf/wolf_dcs_stub.sv" \
       "$ROOT/rtl/wolf/wolf_video.sv" "$ROOT/rtl/yunit/yunit_scanline.sv" \
       "$ROOT/rtl/wolf/wolf_video_top.sv" "$ROOT/rtl/wolf/wolf_palram.sv" \
       "$ROOT/rtl/sdram/yunit_sdram_arb.sv" "$ROOT/rtl/sdram/sdram_stock.sv" "$ROOT/rtl/sdram/yunit_sdram_adapter.sv" \
