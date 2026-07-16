@@ -79,6 +79,7 @@ module wolf_top
   input  logic [24:0] gfx_dl_addr,
   input  logic [7:0]  gfx_dl_data,
   output logic        gfx_dl_ack,
+  output logic        gfx_dl_idle,
 
   // SDRAM (MT48LC16M16) pins
   inout  wire  [15:0] SDRAM_DQ,
@@ -241,9 +242,12 @@ module wolf_top
 `endif
 `ifndef USE_DDR3_VRAM
   // No DDR3 VRAM -> the DDRAM_* Avalon master is unused; tie it off. Under USE_DDR3_VRAM
-  // the memsys's DDR VRAM agent drives these (see the u_sys instantiation below).
+  // the memsys's DDR VRAM agent drives these (see the u_sys instantiation below). GFX can
+  // also own DDRAM_* independently, so only tie the port off when neither feature is active.
+`ifndef USE_DDR3_GFX
   assign DDRAM_ADDR=29'd0; assign DDRAM_BURSTCNT=8'd0; assign DDRAM_RD=1'b0;
   assign DDRAM_DIN=64'd0;  assign DDRAM_BE=8'd0;       assign DDRAM_WE=1'b0;
+`endif
 `endif
   logic        erase_busy, blit_busy;
   wire  [2:0]  dbg_vram_cst;   // DIAG: C-lane drain FSM state (from stv_vram_ddr_top) — pin the wedge
@@ -495,6 +499,7 @@ module wolf_top
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
     .cg_req(cgfx_rd & ~cgfx_is_rom), .cg_addr(cgfx_addr), .cg_data(gfx_cgfx_data), .cg_ack(gfx_cgfx_ack),
     .dl_wr(gfx_dl_wr), .dl_addr(gfx_dl_addr), .dl_data(gfx_dl_data), .dl_ack(gfx_dl_ack),
+    .dl_idle(gfx_dl_idle),
     .dbg_wbeats(dbg_gfx_wbeats), .dbg_srd(dbg_gfx_srd), .dbg_cgrd(dbg_gfx_cgrd),
     .ddram_addr(gfx_ddram_addr), .ddram_burstcnt(gfx_ddram_bc),
     .ddram_rd(gfx_ddram_rd), .ddram_we(gfx_ddram_we),
@@ -508,9 +513,14 @@ module wolf_top
 
   wolf_ddr3_arb u_ddr3arb (
     .clk(clk),
+`ifdef USE_DDR3_VRAM
     .a_addr(vram_ddram_addr), .a_burstcnt(vram_ddram_bc), .a_rd(vram_ddram_rd), .a_we(vram_ddram_we),
     .a_din(vram_ddram_din), .a_be(vram_ddram_be),
     .a_busy(vram_ddram_busy), .a_dout(vram_ddram_dout), .a_dout_ready(vram_ddram_dready),
+`else
+    .a_addr(29'd0), .a_burstcnt(8'd0), .a_rd(1'b0), .a_we(1'b0),
+    .a_din(64'd0), .a_be(8'd0), .a_busy(), .a_dout(), .a_dout_ready(),
+`endif
     .b_addr(gfx_ddram_addr), .b_burstcnt(gfx_ddram_bc), .b_rd(gfx_ddram_rd), .b_we(gfx_ddram_we),
     .b_din(gfx_ddram_din), .b_be(gfx_ddram_be),
     .b_busy(gfx_ddram_busy), .b_dout(gfx_ddram_dout), .b_dout_ready(gfx_ddram_dready),
@@ -519,6 +529,7 @@ module wolf_top
     .ddram_busy(DDRAM_BUSY), .ddram_dout(DDRAM_DOUT), .ddram_dout_ready(DDRAM_DOUT_READY));
 `else
   assign gfx_dl_ack     = 1'b0;   // gfx_dl_* unused in this config (SDRAM-based gfx, or gfx deferred)
+  assign gfx_dl_idle    = 1'b1;
   assign dbg_gfx_wbeats = 26'd0;
   assign dbg_gfx_srd    = 16'd0;
   assign dbg_gfx_cgrd   = 16'd0;

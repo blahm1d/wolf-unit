@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Hash every source, constraint, project, build-flow, and release-gate input.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MODE="${1:-}"
+MANIFEST="${2:-$ROOT/build_syn/hw_inputs.sha256}"
+
+list_source_inputs() {
+  find "$ROOT/sys" "$ROOT/rtl" -type f \
+    \( -name '*.sv' -o -name '*.v' -o -name '*.vhd' -o -name '*.vhdl' \
+       -o -name '*.vh' -o -name '*.svh' -o -name '*.qip' -o -name '*.tcl' \
+       -o -name '*.sdc' -o -name '*.hex' -o -name '*.mif' \) -print0
+  find "$ROOT/quartus" -maxdepth 1 -type f -name '*.sh' -print0
+  printf '%s\0' \
+    "$ROOT/Arcade-SmashTV.qsf" "$ROOT/Arcade-SmashTV.qpf" "$ROOT/files.qip" \
+    "$ROOT/Arcade-SmashTV.sv" \
+    "$ROOT/releases/Ultimate Mortal Kombat 3.mra" \
+    "$ROOT/sim/ddr3_avalon_model.sv" "$ROOT/sim/make_wolf_gfx_linear_hex.py" \
+    "$ROOT/sim/run_wolf_gfxdl_e2e.sh" "$ROOT/sim/run_wolf_gfxdl_full.sh" \
+    "$ROOT/sim/tb_wolf_gfxdl_e2e.sv" "$ROOT/sim/tb_wolf_gfxdl_full.sv"
+}
+
+list_inputs() {
+  list_source_inputs
+  printf '%s\0' "$ROOT/build_id.v" "$ROOT/build_syn/smashtv_core.v"
+}
+
+write_manifest() {
+  local selector="$1"
+  local output="$2"
+  mkdir -p "$(dirname "$output")"
+  local tmp="$output.tmp"
+  "$selector" | sort -z | xargs -0 sha256sum > "$tmp"
+  mv "$tmp" "$output"
+}
+
+case "$MODE" in
+  write)
+    write_manifest list_inputs "$MANIFEST"
+    ;;
+  write-source)
+    write_manifest list_source_inputs "$MANIFEST"
+    ;;
+  check)
+    [ -s "$MANIFEST" ] || { echo "FAIL: build-input hash manifest is missing" >&2; exit 1; }
+    VERIFY="$MANIFEST.verify.$$"
+    write_manifest list_inputs "$VERIFY"
+    cmp -s "$MANIFEST" "$VERIFY" || {
+      rm -f "$VERIFY"
+      echo "FAIL: build-input set or content differs from the captured manifest" >&2
+      exit 1
+    }
+    rm -f "$VERIFY"
+    ;;
+  check-source)
+    [ -s "$MANIFEST" ] || { echo "FAIL: source/gate hash manifest is missing" >&2; exit 1; }
+    VERIFY="$MANIFEST.verify.$$"
+    write_manifest list_source_inputs "$VERIFY"
+    cmp -s "$MANIFEST" "$VERIFY" || {
+      rm -f "$VERIFY"
+      echo "FAIL: source/gate input set or content differs from the captured manifest" >&2
+      exit 1
+    }
+    rm -f "$VERIFY"
+    ;;
+  *)
+    echo "usage: hash_build_inputs.sh {write|write-source|check|check-source} [manifest]" >&2
+    exit 2
+    ;;
+esac

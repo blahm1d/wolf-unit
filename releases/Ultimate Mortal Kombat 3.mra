@@ -8,8 +8,8 @@
 
      gfx ROM loads via USE_DDR3_GFX (index=1, on-chip interleave transform + boot-copy into
      HPS DDR3 — see rtl/wolf/wolf_gfx_interleave.sv, rtl/sdram/wolf_gfx_ddr_top.sv). Requires
-     the RBF to have been built with -DUSE_DDR3_GFX; a build WITHOUT it just ignores index=1
-     (gfx_dl_active never drops, harmless). DCS (ADSP-2105) sound is still DEFERRED — no
+     the RBF to have been built with -DUSE_DDR3_GFX; builds without it stall index=1
+     and are rejected by the release preflight. DCS (ADSP-2105) sound is still DEFERRED — no
      audio yet, video sprites should render.
 -->
 
@@ -38,10 +38,10 @@
         <part name="l1.2_mortal_kombat_3_u63_ultimate.u63" crc="6d301faf"/>
     </rom>
 
-    <!-- gfx ROM: 20 chips, RAW linear concatenation (NOT pre-interleaved -- the core's
+    <!-- gfx ROM: 20 chips, RAW linear concatenation (NOT pre-interleaved; the core's
          wolf_gfx_interleave does the byte-interleave transform at download time, same as the
          u54/u63 program-ROM lane interleave above). Order matches sim/make_wolf_gfx_linear_hex.py's
-         CHIPS list and mame-gospel/midway/midwunit.cpp ROM_START(umk3):884-909 EXACTLY -- any
+         CHIPS list and mame-gospel/midway/midwunit.cpp ROM_START(umk3):884-909 EXACTLY; any
          reorder here breaks the interleave assumption. Routed via ioctl_index=1. -->
     <rom index="1" zip="umk3.zip" md5="None">
         <part name="l1_mortal_kombat_3_u133_game_rom.u133" crc="79b94667"/>

@@ -379,13 +379,25 @@ wire        gfxdl_dl_wr;
 wire [24:0] gfxdl_dl_addr;
 wire [7:0]  gfxdl_dl_data;
 wire        gfx_dl_ack;
+wire        gfx_fifo_idle;
+wire        gfx_writer_idle;
 wire [25:0] gfx_push_cnt;
 wolf_gfxdl_fifo u_gfxdlfifo (
 	.clk(clk_sys), .sdram_por(sdram_por),
 	.push(gfx_download & ioctl_wr), .push_addr(gfx_dest_addr), .push_data(ioctl_dout[7:0]),
-	.wait_o(gfxdl_wait),
+	.wait_o(gfxdl_wait), .idle_o(gfx_fifo_idle),
 	.dl_wr(gfxdl_dl_wr), .dl_addr(gfxdl_dl_addr), .dl_data(gfxdl_dl_data), .dl_ack(gfx_dl_ack),
 	.dbg_pushes(gfx_push_cnt));
+
+// Arm reset at index 0, carry it across any framework gap before index 1, then
+// hold through the index-1 FIFO/DDR drain and a post-acceptance quiet period.
+wire gfx_download_hold;
+wolf_gfxdl_guard u_gfxdl_guard (
+	.clk(clk_sys), .sdram_por(sdram_por), .rom_download(rom_download),
+	.gfx_download(gfx_download),
+	.fifo_idle(gfx_fifo_idle), .writer_idle(gfx_writer_idle),
+	.core_hold(gfx_download_hold));
+wire game_download = gfx_download_hold;
 
 // latch the raw ioctl_index seen on any non-index-0 download write: confirms on the DIAG
 // overlay whether the MRA <rom index="1"> stream really arrives as ioctl_index==1 (the
@@ -480,7 +492,7 @@ wolf_top #(.ROM_HEX("")) wolf_top
 
 	.inputs(inputs),
 
-	.ioctl_download(rom_download),
+	.ioctl_download(game_download),
 	.ioctl_wr(yt_ioctl_wr),
 	.ioctl_addr(yt_ioctl_addr),
 	.ioctl_dout(yt_ioctl_dout),
@@ -495,6 +507,7 @@ wolf_top #(.ROM_HEX("")) wolf_top
 	.gfx_dl_addr(gfxdl_dl_addr),
 	.gfx_dl_data(gfxdl_dl_data),
 	.gfx_dl_ack(gfx_dl_ack),
+	.gfx_dl_idle(gfx_writer_idle),
 	.dbg_gfx_wbeats(dbg_gfx_wbeats),
 	.dbg_gfx_srd(dbg_gfx_srd),
 	.dbg_gfx_cgrd(dbg_gfx_cgrd),
@@ -539,7 +552,7 @@ wolf_top #(.ROM_HEX("")) wolf_top
 smashtv_diag2_overlay u_diag2 (
 	.clk(clk_sys), .ce_pix(ce_pix), .rst(reset),
 	.core_rst(dbg_core_rst), .sdram_ready(dbg_sdram_ready), .unp_done(dbg_unp_done),
-	.ioctl_download(rom_download), .cpu_req(dbg_cpu_req), .mem_ack(dbg_mem_ack),
+	.ioctl_download(game_download), .cpu_req(dbg_cpu_req), .mem_ack(dbg_mem_ack),
 	.int1(dbg_int1), .vblank_irq(dbg_vblank_irq), .cpu_ce(dbg_cpu_ce),
 	.pc(dbg_pc), .illegal(dbg_illegal),
 	.derailed(dbg_derailed), .culprit_pc(dbg_culprit_pc),

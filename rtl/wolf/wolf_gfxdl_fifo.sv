@@ -24,6 +24,7 @@ module wolf_gfxdl_fifo #(
     input  logic [24:0] push_addr,
     input  logic [7:0]  push_data,
     output logic        wait_o,        // -> ioctl_wait (HWM backpressure)
+    output logic        idle_o,        // FIFO empty and no held downstream byte
 
     // drain side (wolf_top gfx_dl_* handshake: hold wr until ack)
     output logic        dl_wr,
@@ -36,14 +37,15 @@ module wolf_gfxdl_fifo #(
 );
     reg  [32:0] fifo [0:(1<<AW)-1];    // {dest_addr[24:0], data[7:0]}
     reg  [AW:0] wp, rp;
+    reg         hold;
+    reg [24:0]  addr_r;
+    reg [7:0]   data_r;
     wire [AW:0] occ   = wp - rp;
     wire        full  = (occ == (1 << AW));
     wire        empty = (wp == rp);
     assign wait_o = (occ >= HWM[AW:0]);
+    assign idle_o = empty && !hold;
 
-    reg        hold;
-    reg [24:0] addr_r;
-    reg [7:0]  data_r;
     assign dl_wr   = hold;
     assign dl_addr = addr_r;
     assign dl_data = data_r;

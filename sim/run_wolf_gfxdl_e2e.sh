@@ -19,6 +19,7 @@
 #       beat inside the 255-cycle posting window.  expected FAIL: MISMATCH in the W5
 #       true-split window (w5_tsplit>0) -- verifier Finding 1's differential probe,
 #       promoted into the standing gate
+#   M5  quiet guard reduced 512 -> 1 cycle: immediate final-byte read sees stale DDR
 # Then the REAL RTL runs under ignore_be=1 AND ignore_be=0: both must PASS.
 set -e
 cd "$(dirname "$0")/.."
@@ -26,22 +27,25 @@ IVERILOG=${IVERILOG:-/c/iverilog/bin/iverilog}
 VVP=${VVP:-/c/iverilog/bin/vvp}
 B="sim/build/gfxdl_e2e"
 mkdir -p "$B"
+GATE_MARKER="$B/gate.pass"
+rm -f "$GATE_MARKER"
 
 MODEL="sim/ddr3_avalon_model.sv"
 TB="sim/tb_wolf_gfxdl_e2e.sv"
 R_IL="rtl/wolf/wolf_gfx_interleave.sv"
 R_FIFO="rtl/wolf/wolf_gfxdl_fifo.sv"
+R_GUARD="rtl/wolf/wolf_gfxdl_guard.sv"
 R_TOP="rtl/sdram/wolf_gfx_ddr_top.sv"
 R_ARB="rtl/sdram/wolf_ddr3_arb.sv"
 R_AGENT="rtl/sdram/stv_vram_ddr_agent.sv"
 
 fails=0
 
-# run_case tag plusargs expect(sources...)
+# run_case tag plusargs expect guard_source sources...
 #   expect: PASS | FAIL_HANG | FAIL_MM | FAIL_MM_W3 | FAIL_MM_W5
 run_case() {
-  local tag="$1" plus="$2" expect="$3"; shift 3
-  "$IVERILOG" -g2012 -o "$B/$tag.vvp" "$@" "$MODEL" "$TB"
+  local tag="$1" plus="$2" expect="$3" guard="$4"; shift 4
+  "$IVERILOG" -g2012 -o "$B/$tag.vvp" "$@" "$guard" "$MODEL" "$TB"
   set +e
   "$VVP" "$B/$tag.vvp" $plus > "$B/$tag.log" 2>&1
   set -e
@@ -70,7 +74,7 @@ echo "== M1: P0022 regate (write front-end reset on sdram_por || rst) -> expect 
 cp "$R_TOP" "$B/m1_wolf_gfx_ddr_top.sv"
 sed -i '0,/if (sdram_por) begin/s//if (sdram_por || rst) begin/' "$B/m1_wolf_gfx_ddr_top.sv"
 grep -q "sdram_por || rst" "$B/m1_wolf_gfx_ddr_top.sv" || { echo "M1 sed did not apply"; exit 1; }
-run_case m1_regate "+ignore_be=1" FAIL_HANG "$R_IL" "$R_FIFO" "$B/m1_wolf_gfx_ddr_top.sv" "$R_ARB" "$R_AGENT"
+run_case m1_regate "+ignore_be=1" FAIL_HANG "$R_GUARD" "$R_IL" "$R_FIFO" "$B/m1_wolf_gfx_ddr_top.sv" "$R_ARB" "$R_AGENT"
 
 echo "== M2: partial-BE direct write, RMW bypassed (STV P1.5) -> expect MISMATCH =="
 cp "$R_TOP" "$B/m2_wolf_gfx_ddr_top.sv"
@@ -79,30 +83,39 @@ sed -i 's/ost <= O_FRD;/ost <= O_FWR;/'      "$B/m2_wolf_gfx_ddr_top.sv"
 grep -q "tst_be(wl_mask)" "$B/m2_wolf_gfx_ddr_top.sv" || { echo "M2 sed(be) did not apply"; exit 1; }
 # 3 occurrences after the sed: forwarding-hit branch + O_FRDW + the rewritten O_FRD line
 grep -c "ost <= O_FWR;" "$B/m2_wolf_gfx_ddr_top.sv" | grep -q "^3$" || { echo "M2 sed(bypass) did not apply"; exit 1; }
-run_case m2_partial_be "+ignore_be=1" FAIL_MM "$R_IL" "$R_FIFO" "$B/m2_wolf_gfx_ddr_top.sv" "$R_ARB" "$R_AGENT"
+run_case m2_partial_be "+ignore_be=1" FAIL_MM "$R_GUARD" "$R_IL" "$R_FIFO" "$B/m2_wolf_gfx_ddr_top.sv" "$R_ARB" "$R_AGENT"
 
 echo "== M3: interleave group-4 base 0x1400000 -> 0x1000000 -> expect chip-17 MISMATCH =="
 cp "$R_IL" "$B/m3_wolf_gfx_interleave.sv"
 sed -i "s/25'h1400000/25'h1000000/" "$B/m3_wolf_gfx_interleave.sv"
 grep -q "25'h1000000" "$B/m3_wolf_gfx_interleave.sv" || { echo "M3 sed did not apply"; exit 1; }
-run_case m3_interleave "+ignore_be=1" FAIL_MM_W3 "$B/m3_wolf_gfx_interleave.sv" "$R_FIFO" "$R_TOP" "$R_ARB" "$R_AGENT"
+run_case m3_interleave "+ignore_be=1" FAIL_MM_W3 "$R_GUARD" "$B/m3_wolf_gfx_interleave.sv" "$R_FIFO" "$R_TOP" "$R_ARB" "$R_AGENT"
 
 echo "== M4: same-beat write forwarding DISABLED (STV P1.6) -> expect W5 stale-read MISMATCH =="
 cp "$R_TOP" "$B/m4_wolf_gfx_ddr_top.sv"
 sed -i 's/if (fwd_valid && (wc_beat == fwd_beat)) begin/if (1'"'"'b0) begin/' "$B/m4_wolf_gfx_ddr_top.sv"
 grep -q "if (1'b0) begin" "$B/m4_wolf_gfx_ddr_top.sv" || { echo "M4 sed did not apply"; exit 1; }
-run_case m4_no_fwd "+ignore_be=1" FAIL_MM_W5 "$R_IL" "$R_FIFO" "$B/m4_wolf_gfx_ddr_top.sv" "$R_ARB" "$R_AGENT"
+run_case m4_no_fwd "+ignore_be=1" FAIL_MM_W5 "$R_GUARD" "$R_IL" "$R_FIFO" "$B/m4_wolf_gfx_ddr_top.sv" "$R_ARB" "$R_AGENT"
+
+echo "== M5: post-acceptance quiet guard 512 -> 1 cycle -> expect final-byte MISMATCH =="
+cp "$TB" "$B/m5_tb_wolf_gfxdl_e2e.sv"
+sed -i 's/QUIET_CYCLES(512)/QUIET_CYCLES(1)/' "$B/m5_tb_wolf_gfxdl_e2e.sv"
+grep -q "QUIET_CYCLES(1)" "$B/m5_tb_wolf_gfxdl_e2e.sv" || { echo "M5 sed did not apply"; exit 1; }
+TB_SAVE="$TB"; TB="$B/m5_tb_wolf_gfxdl_e2e.sv"
+run_case m5_short_guard "+ignore_be=1" FAIL_MM_W5 "$R_GUARD" "$R_IL" "$R_FIFO" "$R_TOP" "$R_ARB" "$R_AGENT"
+TB="$TB_SAVE"
 
 # ---- real RTL (both model configs must PASS) --------------------------------------------
 echo "== REAL RTL, cfg_ignore_be=1 + cfg_write_lat=255 (measured f2h_sdram1) =="
-run_case real_ib1 "+ignore_be=1" PASS "$R_IL" "$R_FIFO" "$R_TOP" "$R_ARB" "$R_AGENT"
+run_case real_ib1 "+ignore_be=1" PASS "$R_GUARD" "$R_IL" "$R_FIFO" "$R_TOP" "$R_ARB" "$R_AGENT"
 
 echo "== REAL RTL, cfg_ignore_be=0 (BE-honoring DDR; equivalent for a be=FF-only design) =="
-run_case real_ib0 "+ignore_be=0" PASS "$R_IL" "$R_FIFO" "$R_TOP" "$R_ARB" "$R_AGENT"
+run_case real_ib0 "+ignore_be=0" PASS "$R_GUARD" "$R_IL" "$R_FIFO" "$R_TOP" "$R_ARB" "$R_AGENT"
 
 echo
 if [ "$fails" = "0" ]; then
-  echo "GATE: PASS -- e2e download gate green + all 4 mutants killed for the right reason"
+  echo "GATE: PASS -- e2e download gate green + all 5 mutants killed for the right reason"
+  : > "$GATE_MARKER"
 else
   echo "GATE: FAIL -- $fails case(s) did not meet expectation"
   exit 1

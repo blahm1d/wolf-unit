@@ -61,15 +61,14 @@ module stv_vram_ddr_agent #(
     localparam ST_IDLE=3'd0, ST_WR=3'd1, ST_RD_REQ=3'd2, ST_RD_RCV=3'd3, ST_WRB=3'd4;
     reg [2:0] state;
     reg [63:0] ddram_din_r;   // single-beat / idle write data (registered)
+    reg [7:0] beat;     // read beats consumed
+    reg [7:0] bcnt;     // latched burst length for the read
     // during a burst the slave takes the FWFT head every !busy cycle; else the reg path
     assign ddram_din = (state == ST_WRB) ? tst_wdata : ddram_din_r;
     // pop the FWFT source the SAME cycle a beat is accepted (comb, so din tracks in time).
     // Gate on ddram_we too (a beat transfers only on we && !waitrequest) so the phantom first
     // ST_WRB cycle (we not yet asserted) never pops the source — matches the accept gate below.
     assign tst_wnext = (state == ST_WRB) && ddram_we && !ddram_busy && (beat != bcnt - 8'd1);
-    reg [7:0] beat;     // read beats consumed
-    reg [7:0] bcnt;     // latched burst length for the read
-
     always @(posedge clk) begin
         if (sdram_por) begin
             state <= ST_IDLE; beat <= 8'd0; bcnt <= 8'd1;

@@ -23,7 +23,8 @@
 `default_nettype none
 module ddr3_avalon_model #(
     parameter [28:0] BASE = 29'h6400000,   // VRAM DDR window base (must match the agent), byte 0x32000000
-    parameter integer SW  = 18             // window size = 2^SW beats (256K beats = 2 MB)
+    parameter integer SW  = 18,            // window size = 2^SW beats (256K beats = 2 MB)
+    parameter integer INIT_MEM = 1         // disable when a testbench supplies its own pattern
 )(
     input             clk,
     input             rst,             // models f2sdram_safe_terminator draining/reset on sdram_por
@@ -110,7 +111,7 @@ module ddr3_avalon_model #(
     initial begin
         ms = M_IDLE; busy = 1'b1; dout = 64'bx; dout_ready = 1'b0; err_count = 0;
         bp = 0; lat = 0; rem = 0; aidx = 0; cA = 0; cB = 0; cBE = 0; cD = 0; pw_v = 0; pw_c = 0;
-        for (k = 0; k < WORDS; k = k + 1) mem[k] = 64'd0;
+        if (INIT_MEM) for (k = 0; k < WORDS; k = k + 1) mem[k] = 64'd0;
     end
 
     always @(posedge clk) begin

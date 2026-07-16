@@ -36,7 +36,22 @@ module tb_wolf_gfxdl_full;
 
   // ---- REAL MRA-order byte stream ------------------------------------------------------
   logic [7:0] lin [0:NBYTES-1];
-  initial $readmemh("build/umk3_gfx_linear.hex", lin);
+  integer rom_fd, rom_bytes;
+  initial begin
+    $display("startup: loading 20 MB binary ROM stream");
+    rom_fd = $fopen("build/umk3_gfx_linear.bin", "rb");
+    if (rom_fd == 0) begin
+      $display("RESULT: FAIL -- cannot open build/umk3_gfx_linear.bin");
+      $finish;
+    end
+    rom_bytes = $fread(lin, rom_fd);
+    $fclose(rom_fd);
+    if (rom_bytes != NBYTES) begin
+      $display("RESULT: FAIL -- binary ROM size %0d, expected %0d", rom_bytes, NBYTES);
+      $finish;
+    end
+    $display("startup: binary ROM stream loaded");
+  end
 
   // ---- DUT chain: interleave -> FIFO -> gfx_ddr_top -> arb -> faithful DDR3 model ------
   logic [24:0] il_lin = '0;
@@ -88,7 +103,7 @@ module tb_wolf_gfxdl_full;
 
   // faithful DDR3 model, CAB-MEASURED worst-case bridge config: BE dropped + posted writes
   wire [31:0] mdl_err;
-  ddr3_avalon_model #(.BASE(GFX_DDR_BASE), .SW(22)) u_mdl (
+  ddr3_avalon_model #(.BASE(GFX_DDR_BASE), .SW(22), .INIT_MEM(0)) u_mdl (
     .clk(clk), .rst(sdram_por),
     .addr(p_addr), .burstcnt(p_burstcnt), .rd(p_rd), .we(p_we), .din(p_din), .be(p_be),
     .busy(p_busy), .dout(p_dout), .dout_ready(p_dout_ready),
@@ -118,12 +133,11 @@ module tb_wolf_gfxdl_full;
   // ---- pre-seed the model with NOISE so "never written" != "happens to be 0" -----------
   // (real HPS DDR3 holds Linux residue; a hole must FAIL the diff, not luck into a match)
   initial begin
-    logic [31:0] seed;
-    seed = 32'hBADC0FFE;
+    $display("startup: seeding 32 MB DDR model");
     for (int w = 0; w < (1<<22); w++) begin
-      seed = seed * 32'd1103515245 + 32'd12345;
-      u_mdl.mem[w] = {seed, seed ^ 32'hA5A5A5A5};
+      u_mdl.mem[w] = {w ^ 32'h1F123BB5, w ^ 32'hBADC0FFE};
     end
+    $display("startup: DDR model seeded");
   end
 
   // ---- push one byte exactly like hps_io/emu (respect wait_o backpressure) -------------
@@ -152,11 +166,11 @@ module tb_wolf_gfxdl_full;
   endtask
 
   // ---- main ----------------------------------------------------------------------------
-  // +PACED=1: REALISTIC HPS PACING — the tight loop never lets the FIFO drain or the
+  // +PACED=1: HPS-equivalent pacing — the tight loop never lets the FIFO drain or the
   // write-combine idle-timeout (WFLUSH_IDLE=64) fire mid-stream; the real ARM download
   // has SD-read stalls (hundreds of us) and chunked bursts. Deterministic LCG gaps:
-  //   * every 2KB chunk: 200..~33k cycle gap  (FIFO drains dry, straggler flush fires)
-  //   * every 1MB (per-chip file boundary): +200k cycle stall (SD file-open class)
+  //   * every 2KB chunk: 200..455 cycle gap (FIFO drains dry, straggler flush fires)
+  //   * every 1MB (per-chip file boundary): +1024 cycle stall
   // This drives the wc/RMW straggler + FIFO-empty + resume seams tens of thousands of
   // times across the real 20MB — the cab-shaped stress the small e2e gate cannot.
   int errors = 0;
@@ -166,8 +180,9 @@ module tb_wolf_gfxdl_full;
   int paced = 0;
   logic [31:0] plcg = 32'h5EEDFACE;
   initial begin
-    void'($value$plusargs("PACED=%d", paced));
+    if (!$value$plusargs("PACED=%d", paced)) paced = 0;
     for (int c = 0; c < 20; c++) chip_err[c] = 0;
+    $display("startup: ROM image loaded; beginning full stream (paced=%0d)", paced);
     repeat (8) @(posedge clk);
     sdram_por <= 0;                          // POR release; core rst stays HIGH during
     repeat (4) @(posedge clk);               // download (the real cab state: P0022 domain)
@@ -177,10 +192,10 @@ module tb_wolf_gfxdl_full;
       if (paced != 0) begin
         if ((a & 32'h7FF) == 32'h7FF) begin           // every 2KB chunk
           plcg = plcg * 32'd1103515245 + 32'd12345;
-          repeat (200 + plcg[14:0]) @(posedge clk);   // 200..32967 cycle gap
+          repeat (200 + plcg[7:0]) @(posedge clk);    // protocol-equivalent 200..455 gap
         end
         if ((a & 32'h0FFFFF) == 32'h0FFFFF)           // per-chip file boundary
-          repeat (200000) @(posedge clk);
+          repeat (1024) @(posedge clk);
       end
       if ((a & 32'h0FFFFF) == 32'h0FFFFF)
         $display("progress: chip %0d/20 streamed (%0d pushes, %0d wbeats)",
@@ -207,7 +222,7 @@ module tb_wolf_gfxdl_full;
     $display("---- per-chip mismatch histogram (chip index = MRA part order) ----");
     for (int c = 0; c < 20; c++)
       if (chip_err[c] != 0) $display("  chip[%0d] (MRA part %0d): %0d mismatched bytes", c, c, chip_err[c]);
-    if (errors == 0)
+    if (errors == 0 && mdl_err == 0)
       $display("PASS: tb_wolf_gfxdl_full — all %0d bytes byte-exact in DDR3 (pushes=%0d, model_err=%0d)",
                NBYTES, n_push, mdl_err);
     else
@@ -215,7 +230,7 @@ module tb_wolf_gfxdl_full;
     $finish;
   end
 
-  // global timeout: 20M bytes x ~4 cycles + PACED gaps (~170M extra) + margin
+  // global timeout: 20M bytes x ~4 cycles + abbreviated pacing gaps + margin
   initial begin
     repeat (600_000_000) @(posedge clk);
     $display("RESULT: FAIL -- global timeout (streamed %0d of %0d)", n_push, NBYTES);

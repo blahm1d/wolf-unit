@@ -10,6 +10,16 @@ QBIN=/c/intelFPGA_lite/17.0/quartus/bin64
 REV=Arcade-SmashTV
 MACRO="${1:-}"
 OUTNAME="${2:-Arcade-SmashTV}"
+RUN_MARKER="$ROOT/build_syn/hw_build.start"
+INPUT_HASH="$ROOT/build_syn/hw_inputs.sha256"
+
+# Remove prior success evidence before this run. A failed stage must not leave an
+# older raw/release RBF or log set that a later preflight could mistake for current.
+rm -f "$ROOT/build_syn/hw_map.log" "$ROOT/build_syn/hw_fit.log" \
+      "$ROOT/build_syn/hw_sta.log" "$ROOT/build_syn/hw_asm.log" \
+      "$INPUT_HASH" "$ROOT/output_files/$REV.rbf" "$ROOT/releases/$OUTNAME.rbf"
+mkdir -p "$ROOT/build_syn"
+: > "$RUN_MARKER"
 
 export SV2V="${SV2V:-/c/tools/sv2v/sv2v-Windows/sv2v.exe}"
 if [ -n "$MACRO" ]; then
@@ -26,6 +36,7 @@ MACROARG=()
 [ -n "$MACRO" ] && MACROARG=(--verilog_macro="$MACRO")
 echo "=== quartus_map ${MACRO:+(macro $MACRO)} ==="
 "$QBIN/quartus_map" $REV -c $REV "${MACROARG[@]}" 2>&1 | tee build_syn/hw_map.log | grep -iE "error|successful" | tail -3
+bash "$ROOT/quartus/hash_build_inputs.sh" write "$INPUT_HASH"
 echo "=== quartus_fit ==="
 "$QBIN/quartus_fit" $REV -c $REV 2>&1 | tee build_syn/hw_fit.log | grep -iE "error|successful" | tail -3
 echo "=== quartus_sta ==="

@@ -90,6 +90,7 @@ module wolf_gfx_ddr_top #(
     input  logic [24:0]  dl_addr,      // linear BYTE address into the gfx ROM (0..0x1FFFFFF)
     input  logic [7:0]   dl_data,
     output logic         dl_ack,       // pulses once dl_data has been accepted
+    output logic         dl_idle,      // combine buffer and DDR owner fully drained
 
     // observability (DIAG builds; harmless constants otherwise)
     output logic [25:0]  dbg_wbeats,   // committed byte-writes (full umk3 download = 0x1400000)
@@ -442,5 +443,7 @@ module wolf_gfx_ddr_top #(
     assign tst_addr     = fsel ? {4'd0, wl_beat} : psel ? {4'd0, pf_target} : {4'd0, o_line};
     assign tst_burstcnt = 8'd1;
     assign tst_wdata    = wl_data;
+    assign dl_idle      = !wc_valid && (ost == O_IDLE) && !tst_busy
+                        && !tst_rd_req && !tst_wr_req;
 endmodule
 `default_nettype wire

@@ -48,7 +48,9 @@ module tb_wolf_gfxdl_e2e;
 
   logic clk = 0; always #5 clk = ~clk;
   logic sdram_por = 1;
-  logic rst       = 1;   // core reset: HIGH from time 0 through the whole download
+  logic rom_download = 1;
+  logic gfx_download = 0;
+  wire  rst;
 
   logic        cfg_ib;   // ddr3 model cfg_ignore_be (plusarg, default 1 = measured bridge)
   logic [31:0] ib_arg;
@@ -62,12 +64,13 @@ module tb_wolf_gfxdl_e2e;
   logic        push = 0;
   logic [24:0] push_addr = '0;
   logic [7:0]  push_data = '0;
-  wire         wait_o;
+  wire         wait_o, fifo_idle;
   wire         dl_wr;  wire [24:0] dl_addr;  wire [7:0] dl_data;  wire dl_ack;
   wire [25:0]  dbg_pushes;
   wolf_gfxdl_fifo u_fifo (
     .clk(clk), .sdram_por(sdram_por),
-    .push(push), .push_addr(push_addr), .push_data(push_data), .wait_o(wait_o),
+    .push(push), .push_addr(push_addr), .push_data(push_data),
+    .wait_o(wait_o), .idle_o(fifo_idle),
     .dl_wr(dl_wr), .dl_addr(dl_addr), .dl_data(dl_data), .dl_ack(dl_ack),
     .dbg_pushes(dbg_pushes));
 
@@ -77,6 +80,7 @@ module tb_wolf_gfxdl_e2e;
   logic        cg_req = 0;   logic [25:0] cg_addr = '0;
   wire  [7:0]  cg_data;      wire cg_ack;
   wire  [25:0] dbg_wbeats;   wire [15:0] dbg_srd, dbg_cgrd;
+  wire         writer_idle;
   wire  [28:0] b_addr;  wire [7:0] b_burstcnt;  wire b_rd, b_we;
   wire  [63:0] b_din;   wire [7:0] b_be;
   wire         b_busy;  wire [63:0] b_dout;  wire b_dout_ready;
@@ -85,10 +89,16 @@ module tb_wolf_gfxdl_e2e;
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
     .cg_req(cg_req), .cg_addr(cg_addr), .cg_data(cg_data), .cg_ack(cg_ack),
     .dl_wr(dl_wr), .dl_addr(dl_addr), .dl_data(dl_data), .dl_ack(dl_ack),
+    .dl_idle(writer_idle),
     .dbg_wbeats(dbg_wbeats), .dbg_srd(dbg_srd), .dbg_cgrd(dbg_cgrd),
     .ddram_addr(b_addr), .ddram_burstcnt(b_burstcnt),
     .ddram_rd(b_rd), .ddram_we(b_we), .ddram_din(b_din), .ddram_be(b_be),
     .ddram_busy(b_busy), .ddram_dout(b_dout), .ddram_dout_ready(b_dout_ready));
+
+  wolf_gfxdl_guard #(.QUIET_CYCLES(512)) u_guard (
+    .clk(clk), .sdram_por(sdram_por), .rom_download(rom_download),
+    .gfx_download(gfx_download),
+    .fifo_idle(fifo_idle), .writer_idle(writer_idle), .core_hold(rst));
 
   // ---- 2-way arbiter: A (VRAM priority) tied to an IDLE requester, B = gfx -----------
   wire [28:0] p_addr;  wire [7:0] p_burstcnt;  wire p_rd, p_we;
@@ -215,9 +225,19 @@ module tb_wolf_gfxdl_e2e;
     $display("[tb] gfx download e2e: cfg_ignore_be=%0d cfg_write_lat=255 (measured f2h_sdram1)", cfg_ib);
 
     // (1) power-on reset pulse; core rst STAYS HIGH (real MiSTer download semantics)
-    sdram_por = 1; rst = 1;
+    sdram_por = 1;
     repeat (8) @(posedge clk);
     sdram_por <= 1'b0;
+
+    // The framework may close index 0 before opening index 1. The guard must stay
+    // armed across that gap or the CPU can run briefly against an empty gfx region.
+    repeat (8) @(posedge clk);
+    rom_download <= 1'b0;
+    repeat (64) @(posedge clk);
+    if (!rst) begin
+      $display("[tb] FAIL: reset dropped in the index-0 to index-1 gap"); errs = errs + 1;
+    end
+    gfx_download <= 1'b1;
 
     // (3) PLL-lock -> HPS-transfer idle gap: ~500 idle cycles BEFORE any data
     // (killed the first cut's dl_active phase latch)
@@ -253,6 +273,7 @@ module tb_wolf_gfxdl_e2e;
     repeat (150) @(posedge clk);         // > WFLUSH_IDLE(64) so A timeout-flushes ALONE;
                                          // < cfg_write_lat(255) so B lands IN the window
     push_byte(25'h0002001, 5);           // odd partner -> dest 0x8004 (same beat, lane 4)
+    gfx_download <= 1'b0;                // framework closes index 1 after the last push
 
     // (6) end of download: drain to ack==push while rst is STILL high
     drain_stall = 0;
@@ -264,12 +285,31 @@ module tb_wolf_gfxdl_e2e;
         $finish;
       end
     end
-    // hold rst high a while longer, then drop it only AFTER the download is over.
-    // 800 > WFLUSH_IDLE(64) + RMW + cfg_write_lat(255) backstop: the final timeout
-    // flush lands AND its posted write commits before any readback can observe it.
-    repeat (800) @(posedge clk);
+    // Production reset guard: wait for FIFO empty and final DDR commit.
+    drain_stall = 0;
+    while (rst) begin
+      @(posedge clk);
+      drain_stall = drain_stall + 1;
+      if (drain_stall > 200000) begin
+        $display("RESULT: FAIL -- HANG: reset guard never observed a fully drained gfx path");
+        $finish;
+      end
+    end
+    if (!fifo_idle || !writer_idle) begin
+      $display("[tb] FAIL: reset dropped before fifo/writer idle"); errs = errs + 1;
+    end
 
-    // (9) ack==push + FIFO accepted everything, before any read traffic
+    // Read the final posted byte immediately. This protects the quiet margin: a
+    // one-cycle guard observes stale DDR before cfg_write_lat expires.
+    rd_src({7'd0, exp_addr[n_push-1]}, got);
+    if (got !== exp_data[n_push-1]) begin
+      $display("[tb] MISMATCH immediate-final dest=%07x got=%02x exp=%02x",
+               exp_addr[n_push-1], got, exp_data[n_push-1]);
+      errs = errs + 1;
+      win_err[exp_win[n_push-1]] = win_err[exp_win[n_push-1]] + 1;
+    end
+
+    // (9) ack==push + FIFO accepted everything after the immediate final-byte probe
     if (ack_cnt != n_push) begin
       $display("[tb] FAIL: ack_cnt=%0d != push=%0d (stuck bytes)", ack_cnt, n_push); errs = errs + 1;
     end
@@ -281,7 +321,6 @@ module tb_wolf_gfxdl_e2e;
     end
     $display("[tb] download drained: %0d pushes, %0d acks, dbg_wbeats=%0d", n_push, ack_cnt, dbg_wbeats);
 
-    rst <= 1'b0;                         // NOW the core comes out of reset
     repeat (50) @(posedge clk);
 
     // (7) readback A: EVERY pushed byte via the blitter src port
@@ -295,7 +334,7 @@ module tb_wolf_gfxdl_e2e;
         win_err[exp_win[k]] = win_err[exp_win[k]] + 1;
       end
     end
-    n_src_rd = n_push;
+    n_src_rd = n_push + 1;
     $display("[tb] src readback done: %0d bytes, errs so far %0d", n_src_rd, errs);
 
     // (8) readback B: CPU gfx-window sample, ~1KB spread across all windows
