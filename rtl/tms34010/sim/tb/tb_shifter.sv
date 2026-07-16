@@ -51,11 +51,27 @@ module tb_shifter;
                        input logic                  exp_c,
                        input logic                  exp_z,
                        input string                 label);
+    // All non-SLA ops output V=0 from the shifter (V is "Unaffected" at the
+    // instruction level via the decode mask). SLA is checked with check_v.
     if (result !== exp_result || flags.n !== exp_n ||
         flags.c !== exp_c || flags.z !== exp_z || flags.v !== 1'b0) begin
       $display("TEST_RESULT: FAIL: %s: got r=%08h n=%0b c=%0b z=%0b v=%0b; expected r=%08h n=%0b c=%0b z=%0b v=0",
                label, result, flags.n, flags.c, flags.z, flags.v,
                exp_result, exp_n, exp_c, exp_z);
+      failures++;
+    end
+  endtask
+
+  // SLA carries a real V (arithmetic-left-shift overflow), so it needs an
+  // explicit exp_v. MAME 34010ops.hxx SLA: V=1 iff a significant bit is
+  // shifted out / the sign changes.
+  task automatic check_v(input logic [DATA_WIDTH-1:0] exp_result,
+                         input logic exp_n, input logic exp_c, input logic exp_z, input logic exp_v,
+                         input string label);
+    if (result !== exp_result || flags.n !== exp_n || flags.c !== exp_c ||
+        flags.z !== exp_z || flags.v !== exp_v) begin
+      $display("TEST_RESULT: FAIL: %s: got r=%08h n=%0b c=%0b z=%0b v=%0b; expected r=%08h n=%0b c=%0b z=%0b v=%0b",
+               label, result, flags.n, flags.c, flags.z, flags.v, exp_result, exp_n, exp_c, exp_z, exp_v);
       failures++;
     end
   endtask
@@ -90,9 +106,20 @@ module tb_shifter;
     // result = 0 (Z); C = a[31] = 1
     check(32'd0, 1'b0, 1'b1, 1'b1, "SLL 8000_0000<<1 (Z+C)");
 
-    // -------- SLA (== SLL in current impl) --------
+    // -------- SLA (arithmetic left; real V = overflow, MAME 34010ops.hxx) --------
+    // 0x40000000<<1 -> 0x80000000: positive turns negative => significant bit
+    // lost => V=1. C = a[31] = 0.
     apply(SHIFT_OP_SLA, 32'h4000_0000, 5'd1);
-    check(32'h8000_0000, 1'b1, 1'b0, 1'b0, "SLA 4000_0000<<1 (sign change; V=0 per A0009)");
+    check_v(32'h8000_0000, 1'b1, 1'b0, 1'b0, 1'b1, "SLA 4000_0000<<1 (overflow V=1)");
+    // 0x00000001<<1 -> 0x2: no significant bit lost => V=0.
+    apply(SHIFT_OP_SLA, 32'h0000_0001, 5'd1);
+    check_v(32'h0000_0002, 1'b0, 1'b0, 1'b0, 1'b0, "SLA 1<<1 (no overflow V=0)");
+    // 0xC0000000<<1 -> 0x80000000: negative stays negative (sign preserved) => V=0. C=a[31]=1.
+    apply(SHIFT_OP_SLA, 32'hC000_0000, 5'd1);
+    check_v(32'h8000_0000, 1'b1, 1'b1, 1'b0, 1'b0, "SLA C000_0000<<1 (no overflow V=0)");
+    // 0x00000001<<31 -> 0x80000000: sign flips => V=1. C = a[32-31]=a[1]=0.
+    apply(SHIFT_OP_SLA, 32'h0000_0001, 5'd31);
+    check_v(32'h8000_0000, 1'b1, 1'b0, 1'b0, 1'b1, "SLA 1<<31 (overflow V=1)");
 
     // -------- SRL --------
     apply(SHIFT_OP_SRL, 32'h8000_0000, 5'd1);

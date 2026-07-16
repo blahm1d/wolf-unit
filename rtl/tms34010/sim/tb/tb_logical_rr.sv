@@ -172,12 +172,16 @@ module tb_logical_rr;
     check_reg("XOR B2 = AAAAAAAA ^ 55555555 = FFFFFFFF",
               u_core.u_regfile.b_regs[2], 32'hFFFF_FFFF);
 
-    // Final ST reflects the last instruction (XOR B1, B2 = 0xFFFF_FFFF).
-    // N=1 (MSB set), Z=0, C=0, V=0.
-    check_bit("ST.N after XOR -> FFFFFFFF", u_core.u_status_reg.n_o, 1'b1);
-    check_bit("ST.Z after XOR -> FFFFFFFF", u_core.u_status_reg.z_o, 1'b0);
-    check_bit("ST.C (logical clears C)",     u_core.u_status_reg.c_o, 1'b0);
-    check_bit("ST.V (logical clears V)",     u_core.u_status_reg.v_o, 1'b0);
+    // TMS34010 boolean ops affect ONLY Z; N/C/V are Unaffected (MAME:
+    // CLR_Z()+SET_Z_VAL, 34010ops.hxx — NOT the default full mask). Before
+    // the final XOR, MOVI B2=0x55555555 (positive) left N=0, and C=V=0. The
+    // XOR result 0xFFFFFFFF has bit31=1, but N MUST stay 0 because XOR does
+    // not touch N. The pre-fix full-mask RTL wrongly set N=result[31]=1 here,
+    // so this N=0 check FAILS on the unfixed RTL (discriminating).
+    check_bit("ST.Z after XOR -> FFFFFFFF (nonzero)", u_core.u_status_reg.z_o, 1'b0);
+    check_bit("ST.N Unaffected by XOR (stays 0)",      u_core.u_status_reg.n_o, 1'b0);
+    check_bit("ST.C Unaffected by XOR (stays 0)",      u_core.u_status_reg.c_o, 1'b0);
+    check_bit("ST.V Unaffected by XOR (stays 0)",      u_core.u_status_reg.v_o, 1'b0);
 
     if (failures == 0) begin
       $display("TEST_RESULT: PASS (4 logical RR cases verified; encoding helper matches XOR A0,A0=0x5600)");

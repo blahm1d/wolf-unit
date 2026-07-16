@@ -20,7 +20,9 @@
 //       SLL/SLA/RL: a[32 - amount]   (the MSB-side bit that just departed)
 //       SRL/SRA/RR: a[amount - 1]    (the LSB-side bit that just departed)
 //       amount == 0: C = 0 (nothing shifted).
-//   V : always 0 in Phase 2 (per A0009).
+//   V : SLA only — arithmetic-left-shift overflow (a significant bit is
+//       shifted past/into the sign). 0 for SLL/SRL/SRA/RL/RR. The decode
+//       flag mask makes V "Unaffected" for every op except SLA.
 //
 // Synthesis notes:
 //   - One `always_comb` block with safe defaults at the top.
@@ -71,6 +73,17 @@ module tms34010_shifter
   assign right_comp = a >> complement_w6;
   assign left_comp  = a << complement_w6;
 
+  // SLA (shift-left-arithmetic) overflow V. MAME (34010ops.hxx SLA):
+  //   mask = (0xffffffff << (31-k)) & 0x7fffffff;
+  //   res2 = SIGN(a) ? a^mask : a;   V = (res2 & mask) != 0
+  // i.e. V=1 iff any of the `amount` bits just below the sign bit differ
+  // from the sign bit (a significant bit is shifted out / the sign flips).
+  // Only consumed for SLA (all other shift ops mask V off).
+  logic [DATA_WIDTH-1:0] sla_v_mask;
+  logic [DATA_WIDTH-1:0] sla_v_res2;
+  assign sla_v_mask = (32'hFFFF_FFFF << (6'd31 - amount_w6)) & 32'h7FFF_FFFF;
+  assign sla_v_res2 = a[DATA_WIDTH-1] ? (a ^ sla_v_mask) : a;
+
   always_comb begin
     // Defaults: identity passthrough.
     result  = a;
@@ -81,9 +94,14 @@ module tms34010_shifter
 
     if (amount != '0) begin
       unique case (op)
-        SHIFT_OP_SLL, SHIFT_OP_SLA: begin
+        SHIFT_OP_SLL: begin
           result  = left;
           flags.c = a[left_carry_idx];
+        end
+        SHIFT_OP_SLA: begin
+          result  = left;
+          flags.c = a[left_carry_idx];
+          flags.v = |(sla_v_res2 & sla_v_mask);   // arithmetic-shift overflow
         end
         SHIFT_OP_SRL: begin
           result  = right_l;

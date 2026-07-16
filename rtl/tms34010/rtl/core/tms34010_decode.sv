@@ -534,6 +534,11 @@ module tms34010_decode
       decoded.alu_op          = ALU_OP_PASS_B;   // pass the immediate through
       decoded.wb_reg_en       = 1'b1;
       decoded.wb_flags_en     = 1'b1;
+      // MOVI status per SPVU001A (MOVI IW, same move family as MOVE Rs,Rd
+      // p.12-126): N = data[31], Z = (data==0), V = 0, C **Unaffected**.
+      // PASS_B drives C=0, so without masking C off the move would clobber
+      // the carry flag (measured: char-select MOVI #1 wrongly cleared C).
+      decoded.wb_flag_mask    = '{n: 1'b1, c: 1'b0, z: 1'b1, v: 1'b1};
     end
 
     // -----------------------------------------------------------------------
@@ -550,6 +555,10 @@ module tms34010_decode
       decoded.alu_op          = ALU_OP_PASS_B;
       decoded.wb_reg_en       = 1'b1;
       decoded.wb_flags_en     = 1'b1;
+      // MOVI status per SPVU001A (MOVI IL, same move family as MOVE Rs,Rd
+      // p.12-126): N = data[31], Z = (data==0), V = 0, C **Unaffected**.
+      // Mask C off (PASS_B drives C=0) so the immediate load preserves carry.
+      decoded.wb_flag_mask    = '{n: 1'b1, c: 1'b0, z: 1'b1, v: 1'b1};
     end
 
     // -----------------------------------------------------------------------
@@ -702,6 +711,9 @@ module tms34010_decode
       decoded.alu_op      = ALU_OP_ANDN;
       decoded.wb_reg_en   = 1'b1;
       decoded.wb_flags_en = 1'b1;
+      // TMS34010 boolean ops affect ONLY Z (N/C/V Unaffected): MAME uses
+      // CLR_Z()+SET_Z_VAL(*rd) (34010ops.hxx). Not the default full mask.
+      decoded.wb_flag_mask = '{n: 1'b0, c: 1'b0, z: 1'b1, v: 1'b0};
     end
     if (top11 == ORI_IL_TOP11) begin
       decoded.illegal     = 1'b0;
@@ -712,6 +724,8 @@ module tms34010_decode
       decoded.alu_op      = ALU_OP_OR;
       decoded.wb_reg_en   = 1'b1;
       decoded.wb_flags_en = 1'b1;
+      // TMS34010 boolean ops affect ONLY Z (N/C/V Unaffected). See ANDI.
+      decoded.wb_flag_mask = '{n: 1'b0, c: 1'b0, z: 1'b1, v: 1'b0};
     end
     if (top11 == XORI_IL_TOP11) begin
       decoded.illegal     = 1'b0;
@@ -722,6 +736,8 @@ module tms34010_decode
       decoded.alu_op      = ALU_OP_XOR;
       decoded.wb_reg_en   = 1'b1;
       decoded.wb_flags_en = 1'b1;
+      // TMS34010 boolean ops affect ONLY Z (N/C/V Unaffected). See ANDI.
+      decoded.wb_flag_mask = '{n: 1'b0, c: 1'b0, z: 1'b1, v: 1'b0};
     end
 
     // -----------------------------------------------------------------------
@@ -1153,6 +1169,10 @@ module tms34010_decode
       decoded.use_shifter = 1'b1;
       decoded.wb_reg_en   = 1'b1;
       decoded.wb_flags_en = 1'b1;
+      // SLL (logical) affects C, Z only; N, V Unaffected. MAME: CLR_CZ()
+      // + SET_C_BIT_HI + SET_Z_VAL (34010ops.hxx). N is NOT set from the
+      // result (the char-select SLL #8 divergence: MAME kept N, RTL cleared it).
+      decoded.wb_flag_mask = '{n: 1'b0, c: 1'b1, z: 1'b1, v: 1'b0};
     end
     if (top6 == SRA_K_TOP6) begin
       decoded.illegal     = 1'b0;
@@ -1164,6 +1184,9 @@ module tms34010_decode
       decoded.use_shifter = 1'b1;
       decoded.wb_reg_en   = 1'b1;
       decoded.wb_flags_en = 1'b1;
+      // SRA (arithmetic right) affects N, C, Z; V Unaffected. MAME: CLR_NCZ()
+      // + SET_C_BIT_LO + SET_NZ_VAL.
+      decoded.wb_flag_mask = '{n: 1'b1, c: 1'b1, z: 1'b1, v: 1'b0};
     end
     if (top6 == SRL_K_TOP6) begin
       decoded.illegal     = 1'b0;
@@ -1175,6 +1198,9 @@ module tms34010_decode
       decoded.use_shifter = 1'b1;
       decoded.wb_reg_en   = 1'b1;
       decoded.wb_flags_en = 1'b1;
+      // SRL (logical right) affects C, Z only; N, V Unaffected. MAME: CLR_CZ()
+      // + SET_C_BIT_LO + SET_Z_VAL.
+      decoded.wb_flag_mask = '{n: 1'b0, c: 1'b1, z: 1'b1, v: 1'b0};
     end
     if (top6 == RL_K_TOP6) begin
       decoded.illegal     = 1'b0;
@@ -1186,6 +1212,9 @@ module tms34010_decode
       decoded.use_shifter = 1'b1;
       decoded.wb_reg_en   = 1'b1;
       decoded.wb_flags_en = 1'b1;
+      // RL (rotate left) affects C, Z only; N, V Unaffected. MAME: CLR_CZ()
+      // + SET_C_BIT_HI + SET_Z_VAL.
+      decoded.wb_flag_mask = '{n: 1'b0, c: 1'b1, z: 1'b1, v: 1'b0};
     end
 
     // -----------------------------------------------------------------------
@@ -1233,6 +1262,10 @@ module tms34010_decode
           decoded.alu_op          = ALU_OP_NOT;
           decoded.wb_reg_en       = 1'b1;
           decoded.wb_flags_en     = 1'b1;
+          // NOT is a boolean op: affects ONLY Z; N/C/V Unaffected. MAME:
+          // CLR_Z()+SET_Z_VAL(*rd) (34010ops.hxx). (NEG/NEGB above are
+          // arithmetic — they keep the default full N/C/Z/V mask.)
+          decoded.wb_flag_mask    = '{n: 1'b0, c: 1'b0, z: 1'b1, v: 1'b0};
         end
         // The 2-bit selector is fully enumerated above; the default keeps
         // the per-instruction defaults (set at the top of this always_comb)
@@ -1270,6 +1303,7 @@ module tms34010_decode
       decoded.use_shifter = 1'b1;
       decoded.wb_reg_en   = 1'b1;
       decoded.wb_flags_en = 1'b1;
+      decoded.wb_flag_mask = '{n: 1'b0, c: 1'b1, z: 1'b1, v: 1'b0};  // SLL: C,Z only (see SLL_K)
     end
     if (top7 == SRA_RR_TOP7) begin
       decoded.illegal     = 1'b0;
@@ -1281,6 +1315,7 @@ module tms34010_decode
       decoded.use_shifter = 1'b1;
       decoded.wb_reg_en   = 1'b1;
       decoded.wb_flags_en = 1'b1;
+      decoded.wb_flag_mask = '{n: 1'b1, c: 1'b1, z: 1'b1, v: 1'b0};  // SRA: N,C,Z (V unaffected)
     end
     if (top7 == SRL_RR_TOP7) begin
       decoded.illegal     = 1'b0;
@@ -1292,6 +1327,7 @@ module tms34010_decode
       decoded.use_shifter = 1'b1;
       decoded.wb_reg_en   = 1'b1;
       decoded.wb_flags_en = 1'b1;
+      decoded.wb_flag_mask = '{n: 1'b0, c: 1'b1, z: 1'b1, v: 1'b0};  // SRL: C,Z only
     end
     if (top7 == RL_RR_TOP7) begin
       decoded.illegal     = 1'b0;
@@ -1303,6 +1339,7 @@ module tms34010_decode
       decoded.use_shifter = 1'b1;
       decoded.wb_reg_en   = 1'b1;
       decoded.wb_flags_en = 1'b1;
+      decoded.wb_flag_mask = '{n: 1'b0, c: 1'b1, z: 1'b1, v: 1'b0};  // RL: C,Z only
     end
 
     // -----------------------------------------------------------------------
@@ -1846,12 +1883,15 @@ module tms34010_decode
     // Rp by 32 per push. Final Rp is written back to the regfile slot
     // for the original Rp index.
     //
-    // Per SPVU001A page 12-111, MMTM updates only N: "N is set to the
-    // sign of the result of 0 - Rp" (the ORIGINAL Rp), with two stated
-    // exceptions (Rp=0 -> N=1, Rp=0x80000000 -> N=0). That closed form
-    // is exactly N = ~Rp[31]; the core computes it from the original Rp
-    // in the flag_input mux. C/Z/V are "Unaffected", so the flag mask is
-    // N-only (Task 0057).
+    // MMTM STATUS: on the TMS34010, MMTM leaves N/C/Z/V ALL UNAFFECTED.
+    // The N = ~Rp[31] behavior documented for MMTM is a TMS34020-ONLY
+    // feature: MAME gates it on `if (m_is_34020) { CLR_N(); SET_N_VAL(Rp ^
+    // 0x80000000); }` (src/devices/cpu/tms34010/34010ops.hxx). Wolf-unit /
+    // UMK3 is a plain TMS34010, so no flag is written. The MAME<->RTL
+    // differential debugger caught this at ROM FF805A70 (MMTM SP): MAME
+    // ST=0x00200030 (N unaffected) vs the old RTL's 0x80200030 (N wrongly
+    // set from ~SP[31]). MAME source outranks the mis-read User's Guide
+    // quote per the reliability ladder. Supersedes Task 0057.
     // -----------------------------------------------------------------------
     if (top11 == MMTM_TOP11) begin
       decoded.illegal         = 1'b0;
@@ -1861,8 +1901,7 @@ module tms34010_decode
       decoded.rs_idx          = reg_idx_from_instr;    // also Rp (for rs2 path)
       decoded.alu_op          = ALU_OP_SUB;
       decoded.wb_reg_en       = 1'b1;
-      decoded.wb_flags_en     = 1'b1;            // N flag (sign of 0 - Rp)
-      decoded.wb_flag_mask    = '{n: 1'b1, c: 1'b0, z: 1'b0, v: 1'b0};
+      decoded.wb_flags_en     = 1'b0;            // TMS34010: all status Unaffected
       decoded.needs_imm16     = 1'b1;            // fetch the mask word
       decoded.needs_memory_op = 1'b1;
     end
@@ -1977,6 +2016,9 @@ module tms34010_decode
     // commutative (or via ANDN's complement-of-b form) so no swap is
     // needed.
     // -----------------------------------------------------------------------
+    // TMS34010 boolean ops (AND/ANDN/OR/XOR/NOT) affect ONLY Z; N/C/V are
+    // Unaffected. MAME: CLR_Z()+SET_Z_VAL(*rd) (34010ops.hxx). The default
+    // full mask would clobber N/C/V, so each arm sets a Z-only mask.
     if (top7 == AND_RR_TOP7) begin
       decoded.illegal         = 1'b0;
       decoded.iclass          = INSTR_AND_RR;
@@ -1986,6 +2028,7 @@ module tms34010_decode
       decoded.alu_op          = ALU_OP_AND;
       decoded.wb_reg_en       = 1'b1;
       decoded.wb_flags_en     = 1'b1;
+      decoded.wb_flag_mask    = '{n: 1'b0, c: 1'b0, z: 1'b1, v: 1'b0};
     end
 
     if (top7 == ANDN_RR_TOP7) begin
@@ -1999,6 +2042,7 @@ module tms34010_decode
       decoded.alu_op          = ALU_OP_ANDN;
       decoded.wb_reg_en       = 1'b1;
       decoded.wb_flags_en     = 1'b1;
+      decoded.wb_flag_mask    = '{n: 1'b0, c: 1'b0, z: 1'b1, v: 1'b0};
     end
 
     if (top7 == OR_RR_TOP7) begin
@@ -2010,6 +2054,7 @@ module tms34010_decode
       decoded.alu_op          = ALU_OP_OR;
       decoded.wb_reg_en       = 1'b1;
       decoded.wb_flags_en     = 1'b1;
+      decoded.wb_flag_mask    = '{n: 1'b0, c: 1'b0, z: 1'b1, v: 1'b0};
     end
 
     if (top7 == XOR_RR_TOP7) begin
@@ -2021,6 +2066,7 @@ module tms34010_decode
       decoded.alu_op          = ALU_OP_XOR;
       decoded.wb_reg_en       = 1'b1;
       decoded.wb_flags_en     = 1'b1;
+      decoded.wb_flag_mask    = '{n: 1'b0, c: 1'b0, z: 1'b1, v: 1'b0};
     end
 
     // -----------------------------------------------------------------------

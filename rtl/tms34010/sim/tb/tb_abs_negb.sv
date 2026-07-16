@@ -222,7 +222,9 @@ module tb_abs_negb;
     // NEGB scenario A: C=0, Rd=0x55555555 → expected 0xAAAAAAAB, NCZV=1100
     // (spec row 3 in the NEGB table: page 12-168)
     p = place_movi_il(p, REG_FILE_A, 4'd7, 32'h5555_5555);
-    // MOVI cleared C, so C=0 going into the NEGB.
+    // Explicitly clear C (CLRC=0x0320). MOVI does NOT affect C on the
+    // TMS34010 (C Unaffected), so we must not rely on MOVI to seed C=0.
+    u_mem.mem[p] = 16'h0320; p = p + 1;                 // CLRC -> C=0
     u_mem.mem[p] = negb_enc(REG_FILE_A, 4'd7); p = p + 1;
 
     // NEGB scenario B: C=1, Rd=0x80000000 → expected 0x7FFFFFFF, NCZV=0100
@@ -239,6 +241,9 @@ module tb_abs_negb;
     // NEGB scenario C: C=0, Rd=0xFFFFFFFF → expected 0x00000001, NCZV=0100
     // (NEGB of -1 with C=0 → +1). C is cleared by MOVI A9.
     p = place_movi_il(p, REG_FILE_A, 4'd9, 32'hFFFF_FFFF);
+    // Explicitly clear C (prior NEGB in scenario B left C set; MOVI no longer
+    // clears it since MOVI leaves C Unaffected on the TMS34010).
+    u_mem.mem[p] = 16'h0320; p = p + 1;                 // CLRC -> C=0
     u_mem.mem[p] = negb_enc(REG_FILE_A, 4'd9); p = p + 1;
 
     // NEGB scenario D: C=1, Rd=0xFFFFFFFF → expected 0x00000000, NCZV=0110

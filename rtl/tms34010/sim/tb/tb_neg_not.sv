@@ -6,6 +6,9 @@
 // Encoding (SPVU001A A-14):
 //   NEG Rd  = 0000 0011 101R DDDD   (bits[6:5] = 01)
 //   NOT Rd  = 0000 0011 111R DDDD   (bits[6:5] = 11)
+//   NOTE: NOT is a TMS34010 boolean op — it affects ONLY Z; N/C/V are
+//   Unaffected (MAME CLR_Z()+SET_Z_VAL). This TB checks register results
+//   only; flag semantics are covered in tb_logical_flags.
 //
 // Operations:
 //   NEG:  0 - Rd → Rd      Flags: N, C, Z, V from the negation.

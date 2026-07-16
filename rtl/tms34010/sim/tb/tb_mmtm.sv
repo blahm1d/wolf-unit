@@ -217,12 +217,14 @@ module tb_mmtm;
     check_mem32("MMTM: mem[Rp-224] = A14", 114, reg_sentinel(14));
     check_mem32("MMTM: mem[Rp-256] = SP",  112, reg_sentinel(15));
 
-    // N flag (SPVU001A page 12-111) = sign of (0 - Rp) = ~Rp[31]. The
-    // initial Rp (0x0800) is positive, so N must be 1. C/Z/V Unaffected.
-    // The trailing 0xC0FF (JRUC -1) halt doesn't touch flags, so the
-    // MMTM-set N persists to here.
-    if (u_core.st_n !== 1'b1) begin
-      $display("TEST_RESULT: FAIL: MMTM N flag: expected 1 (Rp positive), actual %0b",
+    // MMTM STATUS on the TMS34010: N/C/Z/V are ALL Unaffected (the N=~Rp[31]
+    // behavior is TMS34020-only — MAME gates it on m_is_34020, 34010ops.hxx).
+    // The last instruction to touch N before this MMTM is the MOVI that loaded
+    // SP (0x00000800, positive) -> N=0; MMTM must leave it 0. An RTL that
+    // (wrongly) set N=~Rp[31]=~0=1 would fail here. Flag-unaffected behavior is
+    // exercised exhaustively in tb_mmtm_nflag; this is a lightweight guard.
+    if (u_core.st_n !== 1'b0) begin
+      $display("TEST_RESULT: FAIL: MMTM must leave N Unaffected (expected 0), actual %0b",
                u_core.st_n);
       failures++;
     end
