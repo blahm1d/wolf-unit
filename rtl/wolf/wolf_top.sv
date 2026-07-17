@@ -70,6 +70,14 @@ module wolf_top
   input  logic [17:0] snd_dl_addr,
   input  logic [7:0]  snd_dl_data,
 
+  // DCS1 sound ROM download: packed byte stream U2|U3|U4|U5 (4 MB). This
+  // remains separate from the legacy CVSD-shaped snd_dl_* port above.
+  input  logic        dcs_dl_active,
+  input  logic        dcs_dl_wr,
+  input  logic [21:0] dcs_dl_addr,
+  input  logic [7:0]  dcs_dl_data,
+  output logic        dcs_dl_ack,
+
   // USE_DDR3_GFX only: gfx ROM boot-copy (byte stream, clk domain, ALREADY interleave-
   // transformed by the emu top's wolf_gfx_interleave). NO phase/active signal — the gfx
   // DDR3 block arbitrates write-vs-read per transaction (the first cut's dl_active latch
@@ -154,8 +162,10 @@ module wolf_top
   logic unp_done;
   // Hold the core during ROM download AND the subsequent gfx-unpack pass: SDRAM stays
   // initialized (ready) so the ioctl/unpack channels can write it, while the CPU/video
-  // wait until the ROMs are loaded and the gfx is unpacked.
-  wire  core_rst = rst | ~sdram_ready | ioctl_download | ~unp_done;
+  // wait until the ROMs are loaded and the gfx is unpacked. DCS ROM download is also
+  // held until its byte FIFO and DDR writer are fully drained.
+  wire  dcs_dl_busy;
+  wire  core_rst = rst | ~sdram_ready | ioctl_download | dcs_dl_active | dcs_dl_busy | ~unp_done;
 
   // ---- CPU on clk + clock-enable (P0019: NO separate async clk_cpu) -----------
   // HISTORY: the CPU used to run on a separate clk_cpu (~24 MHz) PLL tap, with
@@ -263,11 +273,45 @@ module wolf_top
   logic        snd_data_wr_w, snd_data_rd_w, snd_reset_w;
   logic [7:0]  snd_data_wdata_w, snd_rdata_w;
   logic [15:0] snd_stat_w;
+  logic signed [15:0] dcs_audio;
+`ifdef USE_DDR3_GFX
+  wire        dcs_rom_req, dcs_rom_rdy;
+  wire [18:0] dcs_rom_addr;
+  wire [63:0] dcs_rom_q;
+  wire [28:0] dcs_ddram_addr; wire [7:0] dcs_ddram_bc; wire dcs_ddram_rd, dcs_ddram_we;
+  wire [63:0] dcs_ddram_din;  wire [7:0] dcs_ddram_be; wire dcs_ddram_busy;
+  wire [63:0] dcs_ddram_dout; wire dcs_ddram_dready;
+
+  wolf_dcs_board u_dcs_board (
+    .clk(clk), .rst(core_rst), .host_reset(snd_reset_w),
+    .host_cmd_wr(snd_data_wr_w), .host_cmd_data(snd_data_wdata_w),
+    .host_resp_rd(snd_data_rd_w), .host_resp_data(snd_rdata_w),
+    .host_status(snd_stat_w),
+    .rom_req(dcs_rom_req), .rom_addr(dcs_rom_addr),
+    .rom_rdy(dcs_rom_rdy), .rom_q(dcs_rom_q),
+    .audio(dcs_audio));
+
+  wolf_dcs_ddr_top u_dcs_ddr (
+    .clk(clk), .sdram_por(sdram_por),
+    .dl_wr(dcs_dl_wr), .dl_addr(dcs_dl_addr), .dl_data(dcs_dl_data),
+    .dl_ack(dcs_dl_ack), .dl_busy(dcs_dl_busy),
+    .rom_req(dcs_rom_req), .rom_addr(dcs_rom_addr),
+    .rom_rdy(dcs_rom_rdy), .rom_q(dcs_rom_q),
+    .ddram_addr(dcs_ddram_addr), .ddram_burstcnt(dcs_ddram_bc),
+    .ddram_rd(dcs_ddram_rd), .ddram_we(dcs_ddram_we),
+    .ddram_din(dcs_ddram_din), .ddram_be(dcs_ddram_be),
+    .ddram_busy(dcs_ddram_busy), .ddram_dout(dcs_ddram_dout),
+    .ddram_dout_ready(dcs_ddram_dready));
+`else
   wolf_dcs_stub u_dcs_stub (
     .clk(clk), .rst(core_rst),
     .snd_reset(snd_reset_w), .snd_data_wr(snd_data_wr_w), .snd_data_i(snd_data_wdata_w),
     .snd_data_rd(snd_data_rd_w), .snd_rdata(snd_rdata_w), .snd_stat(snd_stat_w)
   );
+  assign dcs_dl_ack  = 1'b0;
+  assign dcs_dl_busy = 1'b0;
+  assign dcs_audio   = '0;
+`endif
   // palette write-tap (wolf: 15-bit palette index, 32768-color)
   logic        palv_we_a, palv_we_b; logic [14:0] palv_aa, palv_ba; logic [15:0] palv_awd, palv_bwd;
 
@@ -374,7 +418,8 @@ module wolf_top
     // tms34010.cpp:1150-1152). Hardware loads it from DPYSTRT at VSBLNK and the game
     // may override it during blanking; 0xFFFC<->0xEFFC maps to base row 0<->256.
     .disp_row0(19'((dpyadr_w ^ 16'hfffc) >> 4)),
-    .wr_busy(vram_wr_busy),   // gate the double-buffer flip until VRAM writes drain (commit-timing)
+    .wr_busy(vram_wr_busy), .blit_busy(blit_busy),
+                              // publish only after DMA generation and VRAM draining both finish
     .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
     .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
@@ -501,6 +546,11 @@ module wolf_top
   wire [28:0] gfx_ddram_addr;  wire [7:0] gfx_ddram_bc;  wire gfx_ddram_rd,  gfx_ddram_we;
   wire [63:0] gfx_ddram_din;   wire [7:0] gfx_ddram_be;  wire gfx_ddram_busy;
   wire [63:0] gfx_ddram_dout;  wire gfx_ddram_dready;
+  // Preserve the proven VRAM/GFX arbiter intact, then add DCS as a second,
+  // lower-priority outer client.
+  wire [28:0] vg_ddram_addr; wire [7:0] vg_ddram_bc; wire vg_ddram_rd, vg_ddram_we;
+  wire [63:0] vg_ddram_din;  wire [7:0] vg_ddram_be; wire vg_ddram_busy;
+  wire [63:0] vg_ddram_dout; wire vg_ddram_dready;
 
   wolf_gfx_ddr_top u_gfxddr (
     .clk(clk), .rst(core_rst), .sdram_por(sdram_por),
@@ -532,6 +582,18 @@ module wolf_top
     .b_addr(gfx_ddram_addr), .b_burstcnt(gfx_ddram_bc), .b_rd(gfx_ddram_rd), .b_we(gfx_ddram_we),
     .b_din(gfx_ddram_din), .b_be(gfx_ddram_be),
     .b_busy(gfx_ddram_busy), .b_dout(gfx_ddram_dout), .b_dout_ready(gfx_ddram_dready),
+    .ddram_addr(vg_ddram_addr), .ddram_burstcnt(vg_ddram_bc), .ddram_rd(vg_ddram_rd), .ddram_we(vg_ddram_we),
+    .ddram_din(vg_ddram_din), .ddram_be(vg_ddram_be),
+    .ddram_busy(vg_ddram_busy), .ddram_dout(vg_ddram_dout), .ddram_dout_ready(vg_ddram_dready));
+
+  wolf_ddr3_arb u_ddr3arb_dcs (
+    .clk(clk),
+    .a_addr(vg_ddram_addr), .a_burstcnt(vg_ddram_bc), .a_rd(vg_ddram_rd), .a_we(vg_ddram_we),
+    .a_din(vg_ddram_din), .a_be(vg_ddram_be),
+    .a_busy(vg_ddram_busy), .a_dout(vg_ddram_dout), .a_dout_ready(vg_ddram_dready),
+    .b_addr(dcs_ddram_addr), .b_burstcnt(dcs_ddram_bc), .b_rd(dcs_ddram_rd), .b_we(dcs_ddram_we),
+    .b_din(dcs_ddram_din), .b_be(dcs_ddram_be),
+    .b_busy(dcs_ddram_busy), .b_dout(dcs_ddram_dout), .b_dout_ready(dcs_ddram_dready),
     .ddram_addr(DDRAM_ADDR), .ddram_burstcnt(DDRAM_BURSTCNT), .ddram_rd(DDRAM_RD), .ddram_we(DDRAM_WE),
     .ddram_din(DDRAM_DIN), .ddram_be(DDRAM_BE),
     .ddram_busy(DDRAM_BUSY), .ddram_dout(DDRAM_DOUT), .ddram_dout_ready(DDRAM_DOUT_READY));
@@ -586,8 +648,8 @@ module wolf_top
   // Wolf's sound is the net-new DCS, not the Y-unit CVSD. It is not wired for the first
   // flash: wolf_memsys's snd_* taps are open and audio is silent. clk_snd / snd_dl_* /
   // rst_pon remain unused inputs (kept so the emu wiring is unchanged).
-  assign audio_l = '0;
-  assign audio_r = '0;
+  assign audio_l = dcs_audio;
+  assign audio_r = dcs_audio;
 
   // ---- boot-instrument taps (DIAG_BOOT overlay reads these; harmless in normal build) ----
   assign dbg_core_rst    = core_rst;

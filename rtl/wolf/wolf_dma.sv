@@ -61,12 +61,22 @@
 //    our multi-cycle draw update the register file but cannot affect the
 //    in-flight blit (all state is latched at S_SETUP) — observably identical
 //    for any MAME-expressible sequence.
-//  * A COMMAND trigger while busy is ignored (registers still written,
-//    blit_irq still cleared per :715). Real software waits for bit15/IRQ.
-//  * dma_done's 41ns-per-pixel timer (:835) is not modeled; busy falls when
-//    the engine finishes (which is already slower than 41ns/pixel).
-//  * busy is composed into COMMAND reads as bit15 (live), like yunit_dma;
-//    the stored bit15 is also cleared at completion per dma_done (:626).
+//  * A COMMAND trigger while busy resumes a documented first DGO halt. After
+//    an irrevocable second-zero kill, the first replacement GO is frozen and
+//    launched when private traffic drains; other busy triggers are ignored
+//    (registers still write and blit_irq still clears per :715).
+//  * MAME's approximate 41ns-per-pixel dma_done timer (:835) is not imposed
+//    as a minimum delay. Busy/IRQ follow actual transfer and write-drain
+//    completion, as the DMA2 hardware contract describes. Captured production
+//    workloads may finish slightly before MAME's estimate; the release gates
+//    pin their ordered output and require them not to exceed that cadence.
+//  * COMMAND reads return the stored DGO bit, matching dma_r and allowing a
+//    stopped transfer to read clear while private source/write traffic drains.
+//    busy remains a separate internal/output lifetime and dma_done still clears
+//    stored bit15 at normal completion (:626).
+//  * DMA2 DGO stop semantics are observable only in this multi-cycle RTL:
+//    the first DGO=0 pauses after any active source/fb transaction, DGO=1
+//    resumes the preserved FSM, and a second DGO=0 kills without dma_done.
 //
 // Verified by sim/tb_wolf_dma.sv (Icarus, -g2012).
 
@@ -139,11 +149,30 @@ module wolf_dma
   // ---- Register file -----------------------------------------------------
   logic [15:0] regf [DMA_NREGS];
   logic        busy_r;
-  // DMACTRL STOP (W*2): NBA SYS.EQU:219-224 — COMMAND bit15 "0=STOP DMA (W*2)".
-  // kill_cnt counts consecutive bit15=0 COMMAND writes while busy; the 2nd arms
-  // abort_r, which drains the FSM to S_IDLE at a safe handshake boundary.
-  logic [1:0]  kill_cnt;
-  logic        abort_r;
+  // DMA2.DOC DGO semantics. halt_pending_r seeks the next source-safe walker
+  // boundary; walker_halted_r freezes there while queued writes drain;
+  // paused_r marks the fully drained halt; kill_pending_r tracks a second zero.
+  logic        halt_pending_r;
+  logic        walker_halted_r;
+  logic        paused_r;
+  logic        kill_pending_r;
+  // A replacement GO may arrive while the second-zero kill is still waiting
+  // for an asserted source/write request to finish. The same snapshot also
+  // preserves the first normal busy-time GO; MAME submits adjacent component
+  // blits before the preceding modeled DMA timer has expired.
+  logic [15:0] restart_regf [DMA_NREGS];
+  logic        restart_pending_r;
+  logic        setup_from_restart_r;
+  // MAME's fight/attract bursts can stack mirrored background components
+  // deeply; the timed attract replay can fill 32 entries before the drain.
+  localparam integer NORMAL_Q_DEPTH = 96;
+  localparam integer NORMAL_Q_PTR_W = $clog2(NORMAL_Q_DEPTH);
+  localparam integer NORMAL_Q_CNT_W = $clog2(NORMAL_Q_DEPTH + 1);
+  logic [15:0] normal_q_regf [0:NORMAL_Q_DEPTH-1][DMA_NREGS];
+  logic [NORMAL_Q_PTR_W-1:0] normal_q_wptr, normal_q_rptr;
+  logic [NORMAL_Q_CNT_W-1:0] normal_q_count;
+  logic [15:0] normal_launch_regf [DMA_NREGS];
+  logic        setup_from_normal_q_r;
 
   // Constant-select helpers (continuous assigns; safe on Icarus).
   wire [15:0] cmd_reg  = regf[DMA_COMMAND];
@@ -169,10 +198,12 @@ module wolf_dma
   wire        cfg_bank  = r_config[5];
   wire [4:0]  regnum_w  = dma_regmap(cfg_bank, reg_addr);
   wire        wdata_trig = reg_wdata[DMA_CMD_TRIG_BIT];
+  wire        command_w  = reg_we && (regnum_w == DMA_COMMAND);
   // Trigger ONLY when the write lands on DMA_COMMAND and the NEW command has
   // bit15 (:709-717; COMBINE_DATA with mem_mask=0xffff = full-word replace,
   // so the new command IS reg_wdata).
-  wire        trig_w    = reg_we && (regnum_w == DMA_COMMAND) && wdata_trig;
+  wire        trig_w    = command_w && wdata_trig;
+  wire        stop_w    = command_w && !wdata_trig;
 
 `ifdef DIAG_FLIP
   assign dbg_blit_trig = trig_w;
@@ -185,11 +216,12 @@ module wolf_dma
   assign dma_palette = r_pal;
 
   // dma_r: offset 0 reads as register 1 (midtunit_v.cpp:638-645); reads do
-  // NOT use register_map. COMMAND reads get live busy in bit15 (yunit pattern).
+  // NOT use register_map and return the stored register verbatim. In
+  // particular, DGO reads zero immediately after STOP even if this RTL still
+  // has a private source/write handshake to retire before the kill is safe.
   wire [3:0]  eff_raddr = (reg_addr == 4'd0) ? 4'd1 : reg_addr;
   wire [14:0] cmd_lo15  = cmd_reg[14:0];
-  assign reg_rdata = (eff_raddr == 4'd1) ? {busy_r, cmd_lo15}
-                                         : regf[{1'b0, eff_raddr}];
+  assign reg_rdata = regf[{1'b0, eff_raddr}];
 
   // ---- FSM ---------------------------------------------------------------
   typedef enum logic [4:0] {
@@ -204,6 +236,52 @@ module wolf_dma
     S_DONE
   } state_t;
   state_t state, state_n;
+
+  // Four queued writes decouple the pixel walker from the level-held
+  // framebuffer request. The writer pops one entry into registered outputs,
+  // holds it through fb_ack, then necessarily spends a full cycle with fb_we
+  // low before it can pop the next entry.
+  localparam int FBQ_DEPTH = 4;
+  logic [FB_ADDR_W-1:0] fbq_addr [0:FBQ_DEPTH-1];
+  logic [15:0]          fbq_data [0:FBQ_DEPTH-1];
+  logic [1:0]           fbq_wptr_r, fbq_rptr_r;
+  logic [2:0]           fbq_count_r;
+  logic                 fb_writer_active_r;
+  wire                  fbq_empty_w = (fbq_count_r == 3'd0);
+  wire                  fbq_full_w  = (fbq_count_r == 3'd4);
+  wire                  fb_writer_idle_w = !fb_writer_active_r && !fb_we;
+  wire                  local_writes_drained_w = fbq_empty_w && fb_writer_idle_w;
+
+  // A stop may not withdraw an asserted source request. Once that request is
+  // acknowledged, walker_halted_r freezes its successor before another source
+  // request or framebuffer enqueue can begin. The independent writer continues
+  // until every already-queued write has been acknowledged.
+  wire source_wait_w = (state == S_SKB0) || (state == S_SKB1) ||
+                       (state == S_PXB0) || (state == S_PXB1) ||
+                       (state == S_SAB0) || (state == S_SAB1);
+  wire walker_boundary_w = !source_wait_w || src_ack;
+
+  wire first_stop_w  = stop_w && busy_r && !paused_r &&
+                       !halt_pending_r && !walker_halted_r && !kill_pending_r;
+  wire second_stop_w = stop_w && busy_r &&
+                       (paused_r || halt_pending_r || walker_halted_r || kill_pending_r);
+  wire halt_request_w = halt_pending_r || first_stop_w;
+  wire kill_request_w = kill_pending_r || second_stop_w;
+
+  // A DGO=1 command wins while the first halt is seeking/draining its safe
+  // boundary. A second zero is irrevocable: queued-but-unissued writes may be
+  // discarded, but an asserted writer request and source request both finish.
+  wire stop_boundary_enter_w = !trig_w && !walker_halted_r && !paused_r &&
+                               (halt_request_w || kill_request_w) && walker_boundary_w;
+  wire stop_source_advance_w = stop_boundary_enter_w && source_wait_w && src_ack;
+  wire walker_kill_safe_w = walker_halted_r || paused_r || walker_boundary_w;
+  wire kill_enter_w = !trig_w && kill_request_w && walker_kill_safe_w &&
+                      !fb_writer_active_r;
+  wire pause_enter_w = !trig_w && !kill_request_w && !paused_r &&
+                       (walker_halted_r || stop_boundary_enter_w) &&
+                       local_writes_drained_w;
+  wire fsm_step_w = !paused_r && !walker_halted_r && !kill_enter_w &&
+                    (!stop_boundary_enter_w || stop_source_advance_w);
 
   // ---- Latched blit parameters (S_SETUP; dma_w:721-796) ------------------
   logic [3:0]         bpp_c;                 // (command>>12)&7, 0 => 8 (:722, .ipp:12)
@@ -274,18 +352,39 @@ module wolf_dma
   logic [31:0]        radv_r;                // tyr_r * rowbits_r (:590)
   logic [31:0]        w2adv_r, w3adv_r;      // w2p_r/w3p_r * bpp_c (:576,:604)
 
-  // ---- S_SETUP decode (comb from regf; dma_w) -----------------------------
-  wire [3:0]  mode_w     = cmd_reg[3:0];
-  wire        xflip_w    = cmd_reg[4];         // XFlip enters the dispatch as
+  // ---- S_SETUP decode (comb from the accepted command image; dma_w) -------
+  // Normal commands consume regf after S_TRIG. A GO queued behind an
+  // irrevocable kill consumes the frozen image captured on that GO instead.
+  // Keep these as explicit muxes: Icarus does not reliably synthesize a
+  // variable-index unpacked-array read from an automatic function here.
+  wire [15:0] s_cmd     = setup_from_normal_q_r ? normal_launch_regf[DMA_COMMAND] : setup_from_restart_r ? restart_regf[DMA_COMMAND] : cmd_reg;
+  wire [15:0] s_lrskip  = setup_from_normal_q_r ? normal_launch_regf[DMA_LRSKIP]  : setup_from_restart_r ? restart_regf[DMA_LRSKIP]  : r_lrskip;
+  wire [15:0] s_offlo   = setup_from_normal_q_r ? normal_launch_regf[DMA_OFFSETLO] : setup_from_restart_r ? restart_regf[DMA_OFFSETLO] : r_offlo;
+  wire [15:0] s_offhi   = setup_from_normal_q_r ? normal_launch_regf[DMA_OFFSETHI] : setup_from_restart_r ? restart_regf[DMA_OFFSETHI] : r_offhi;
+  wire [15:0] s_xstart  = setup_from_normal_q_r ? normal_launch_regf[DMA_XSTART] : setup_from_restart_r ? restart_regf[DMA_XSTART] : r_xstart;
+  wire [15:0] s_ystart  = setup_from_normal_q_r ? normal_launch_regf[DMA_YSTART] : setup_from_restart_r ? restart_regf[DMA_YSTART] : r_ystart;
+  wire [15:0] s_width   = setup_from_normal_q_r ? normal_launch_regf[DMA_WIDTH] : setup_from_restart_r ? restart_regf[DMA_WIDTH] : r_width;
+  wire [15:0] s_height  = setup_from_normal_q_r ? normal_launch_regf[DMA_HEIGHT] : setup_from_restart_r ? restart_regf[DMA_HEIGHT] : r_height;
+  wire [15:0] s_pal     = setup_from_normal_q_r ? normal_launch_regf[DMA_PALETTE] : setup_from_restart_r ? restart_regf[DMA_PALETTE] : r_pal;
+  wire [15:0] s_color   = setup_from_normal_q_r ? normal_launch_regf[DMA_COLOR] : setup_from_restart_r ? restart_regf[DMA_COLOR] : r_color;
+  wire [15:0] s_scalex  = setup_from_normal_q_r ? normal_launch_regf[DMA_SCALE_X] : setup_from_restart_r ? restart_regf[DMA_SCALE_X] : r_scalex;
+  wire [15:0] s_scaley  = setup_from_normal_q_r ? normal_launch_regf[DMA_SCALE_Y] : setup_from_restart_r ? restart_regf[DMA_SCALE_Y] : r_scaley;
+  wire [15:0] s_top     = setup_from_normal_q_r ? normal_launch_regf[DMA_TOPCLIP] : setup_from_restart_r ? restart_regf[DMA_TOPCLIP] : r_top;
+  wire [15:0] s_bot     = setup_from_normal_q_r ? normal_launch_regf[DMA_BOTCLIP] : setup_from_restart_r ? restart_regf[DMA_BOTCLIP] : r_bot;
+  wire [15:0] s_left    = setup_from_normal_q_r ? normal_launch_regf[DMA_LEFTCLIP] : setup_from_restart_r ? restart_regf[DMA_LEFTCLIP] : r_left;
+  wire [15:0] s_right   = setup_from_normal_q_r ? normal_launch_regf[DMA_RIGHTCLIP] : setup_from_restart_r ? restart_regf[DMA_RIGHTCLIP] : r_right;
+
+  wire [3:0]  mode_w     = s_cmd[3:0];
+  wire        xflip_w    = s_cmd[4];         // XFlip enters the dispatch as
                                                // (command&0x1f) bit4 (.ipp:66-81)
-  wire        yflip_w    = cmd_reg[5];         // :733
-  wire        lrsplit_w  = cmd_reg[6];         // :787 (command & 0x40)
-  wire        skip_w     = cmd_reg[7];         // :813/:822 (command & 0x80)
-  wire [1:0]  preskip_w  = cmd_reg[9:8];       // :734
-  wire [1:0]  postskip_w = cmd_reg[11:10];     // :735
-  wire [3:0]  bpp_w      = dma_bpp(cmd_reg);   // :722 + .ipp:12 (bpp 0 => 8)
-  wire [15:0] xstep_w    = (r_scalex == 16'd0) ? 16'h0100 : r_scalex; // :736
-  wire [15:0] ystep_w    = (r_scaley == 16'd0) ? 16'h0100 : r_scaley; // :737
+  wire        yflip_w    = s_cmd[5];         // :733
+  wire        lrsplit_w  = s_cmd[6];         // :787 (command & 0x40)
+  wire        skip_w     = s_cmd[7];         // :813/:822 (command & 0x80)
+  wire [1:0]  preskip_w  = s_cmd[9:8];       // :734
+  wire [1:0]  postskip_w = s_cmd[11:10];     // :735
+  wire [3:0]  bpp_w      = dma_bpp(s_cmd);   // :722 + .ipp:12 (bpp 0 => 8)
+  wire [15:0] xstep_w    = (s_scalex == 16'd0) ? 16'h0100 : s_scalex; // :736
+  wire [15:0] ystep_w    = (s_scaley == 16'd0) ? 16'h0100 : s_scaley; // :737
   wire        scale_w    = (xstep_w != 16'h0100) || (ystep_w != 16'h0100); // :811
 
   // mode -> (Zero, NonZero) per the dispatch-table construction,
@@ -312,7 +411,7 @@ module wolf_dma
 
   // gfxoffset determination (:745-763)
   wire [31:0] gfxoff0 = (mode_w == 4'hC) ? 32'd0                    // :749-750
-                                         : {r_offhi, r_offlo};      // :746
+                                         : {s_offhi, s_offlo};      // :746
   wire [31:0] gfxoff1 = ((GFX_ROM_LARGE == 1'b0) && (gfxoff0 >= 32'h0200_0000))
                         ? (gfxoff0 - 32'h0200_0000) : gfxoff0;      // :753-754 (inert on Wolf)
   wire [31:0] gfxoff2 = (gfxoff1 >= 32'hF800_0000)
@@ -320,20 +419,20 @@ module wolf_dma
   wire        skipdma_w = (gfxoff2 >= 32'h1000_0000);               // :757-762
 
   // startskip/endskip split on command&0x40 (:787-796)
-  wire [31:0] startskip_w = lrsplit_w ? {24'd0, r_lrskip[7:0]}  : 32'd0;            // :789 / :794
-  wire [31:0] endskip_w   = lrsplit_w ? {24'd0, r_lrskip[15:8]} : {16'd0, r_lrskip}; // :790 / :795
+  wire [31:0] startskip_w = lrsplit_w ? {24'd0, s_lrskip[7:0]}  : 32'd0;            // :789 / :794
+  wire [31:0] endskip_w   = lrsplit_w ? {24'd0, s_lrskip[15:8]} : {16'd0, s_lrskip}; // :790 / :795
 
   // Constant part-selects hoisted out of always_ff (Icarus portability, per
   // the yunit_dma convention).
-  wire [9:0] w_width10  = r_width[9:0];    // :727 (& 0x3ff)
-  wire [9:0] w_height10 = r_height[9:0];   // :728 (& 0x3ff)
-  wire [9:0] w_xpos10   = r_xstart[9:0];   // :725 (& XPOSMASK)
-  wire [8:0] w_ypos9    = r_ystart[8:0];   // :726 (& YPOSMASK)
-  wire [7:0] w_color8   = r_color[7:0];    // :730 (& 0xff)
-  wire [8:0] w_top9     = r_top[8:0];      // :740 (& 0x1ff)
-  wire [8:0] w_bot9     = r_bot[8:0];      // :741 (& 0x1ff)
-  wire [9:0] w_left10   = r_left[9:0];     // :742 (& 0x3ff)
-  wire [9:0] w_right10  = r_right[9:0];    // :743 (& 0x3ff)
+  wire [9:0] w_width10  = s_width[9:0];    // :727 (& 0x3ff)
+  wire [9:0] w_height10 = s_height[9:0];   // :728 (& 0x3ff)
+  wire [9:0] w_xpos10   = s_xstart[9:0];   // :725 (& XPOSMASK)
+  wire [8:0] w_ypos9    = s_ystart[8:0];   // :726 (& YPOSMASK)
+  wire [7:0] w_color8   = s_color[7:0];    // :730 (& 0xff)
+  wire [8:0] w_top9     = s_top[8:0];      // :740 (& 0x1ff)
+  wire [8:0] w_bot9     = s_bot[8:0];      // :741 (& 0x1ff)
+  wire [9:0] w_left10   = s_left[9:0];     // :742 (& 0x3ff)
+  wire [9:0] w_right10  = s_right[9:0];    // :743 (& 0x3ff)
 
   // ---- Draw-engine combinational helpers ----------------------------------
   wire [31:0] xstep32   = {16'd0, xstep_c};
@@ -386,12 +485,15 @@ module wolf_dma
   wire signed [31:0] ss_fp   = startskip_c <<< 8;     // startskip << 8 (:448)
   wire [31:0] ss_diff_w = $unsigned(ss_fp - ix);      // guarded by ix < ss_fp
 
-  // Sequential-divider control. div_go is a 1-cycle pulse on entry to a divide
-  // state; the dividend is muxed by which one (pre/xstep for skip, ss_diff/xstep
-  // for startskip). div_busy holds the FSM until the quotient (dquo) is ready.
+  // Sequential-divider control. Unity xstep has an exact shift quotient and an
+  // exact dividend product, so it bypasses both the divider and multiply state.
+  // Other xsteps retain the 32-cycle divider path unchanged.
   wire        entering_skdiv = (state == S_SKDIV) && (state_q1 != S_SKDIV);
   wire        entering_rpdiv = (state == S_RPDIV) && (state_q1 != S_RPDIV);
-  wire        div_go   = entering_skdiv | entering_rpdiv;
+  wire        xstep_unity_w = (xstep_c == 16'h0100);
+  wire        fast_skdiv_w = entering_skdiv && xstep_unity_w;
+  wire        fast_rpdiv_w = entering_rpdiv && xstep_unity_w;
+  wire        div_go   = (entering_skdiv | entering_rpdiv) && !xstep_unity_w;
   wire [31:0] div_num  = entering_skdiv ? pre_fp_w : ss_diff_w;
   wire [31:0] div_den  = xstep32;
   wire        div_busy = drun | div_go;
@@ -414,6 +516,15 @@ module wolf_dma
   // d = &videoram[sy*512]; d[sx] (:499). sx NOT re-masked to 511.
   wire [FB_ADDR_W-1:0] fb_addr_w =
       ({{(FB_ADDR_W-9){1'b0}}, sy} << FB_ROWSHIFT) + {{(FB_ADDR_W-10){1'b0}}, sx};
+
+  // S_WR is the sole FIFO producer. The writer consumes only entries that
+  // were already present at the start of the cycle; a full FIFO therefore
+  // backpressures S_WR for one cycle even if the writer pops concurrently.
+  wire fbq_push_w = fsm_step_w && (state == S_WR) && do_write_w && !fbq_full_w;
+  wire fbq_discard_w = kill_request_w;
+  wire fbq_pop_w = !fb_writer_active_r && !fbq_empty_w && !kill_request_w;
+  wire fbq_backpressure_w = (state == S_WR) && do_write_w && fbq_full_w;
+  wire dma_done_ready_w = local_writes_drained_w && !wr_busy;
 
   // S_ROWADV: row advance (:562-608)
   wire [31:0] iy_u = $unsigned(iy);
@@ -452,13 +563,15 @@ module wolf_dma
                  end else state_n = S_DONE;
       S_SKB0:    if (src_ack) state_n = S_SKB1;
       S_SKB1:    if (src_ack) state_n = S_SKDIV;
-      S_SKDIV:   if (!div_busy) state_n = S_SKMUL;  // wait: dquo = pre/xstep
+      S_SKDIV:   if (xstep_unity_w) state_n = S_SKAPP;
+                  else if (!div_busy) state_n = S_SKMUL;  // wait: dquo = pre/xstep
       S_SKMUL:   state_n = S_SKAPP;                 // form txm_r = dquo*xstep
       S_SKAPP:   state_n = S_ROWPREP;
       S_ROWPREP: if (y_clip_w)        state_n = S_RAMUL0;  // :480-481 (row still advances)
                  else if (ix < ss_fp) state_n = S_RPDIV;   // startskip (:484)
                  else                 state_n = S_PIX;
-      S_RPDIV:   if (!div_busy) state_n = S_RPMUL;  // wait: dquo = ss_diff/xstep
+      S_RPDIV:   if (xstep_unity_w) state_n = S_RPAPP;
+                  else if (!div_busy) state_n = S_RPMUL;  // wait: dquo = ss_diff/xstep
       S_RPMUL:   state_n = S_RPAPP;                 // form txm_r = dquo*xstep
       S_RPAPP:   state_n = S_PIX;
       S_PIX:     if (!pix_remain)      state_n = S_RAMUL0;        // :503 -> row advance
@@ -471,8 +584,9 @@ module wolf_dma
                    if (need_f1) state_n = S_PXB1; else state_n = S_WR;
                  end
       S_PXB1:    if (src_ack) state_n = S_WR;
-      // Self-pace on fb_ack (yunit pattern): hold until the write is accepted.
-      S_WR:      if (do_write_w && !fb_ack) state_n = S_WR; else state_n = S_PIX;
+      // Resolve one pixel locally. Transparent pixels advance immediately;
+      // write-producing pixels advance once the local FIFO has room.
+      S_WR:      if (do_write_w && fbq_full_w) state_n = S_WR; else state_n = S_PIX;
       S_RAMUL0:  state_n = S_RAMUL1;               // reg tyr_r, w2p_r
       S_RAMUL1:  state_n = S_ROWADV;               // reg radv_r, w2adv_r
       S_ROWADV:  if (scale_c && skip_c && (tyr_r != 9'd0)) state_n = S_SACHK;
@@ -483,67 +597,84 @@ module wolf_dma
       S_SAMUL0:  state_n = S_SAMUL1;               // reg w3p_r
       S_SAMUL1:  state_n = S_SAAPP;                // reg w3adv_r
       S_SAAPP:   state_n = S_SACHK;
-      S_DONE:    if (wr_busy)      state_n = S_DONE;    // hold: writes still draining to VRAM
-                 else if (trig_w) state_n = S_TRIG;     // DEFECT-A: same 1-cycle regf[COMMAND]->state
-                 else             state_n = S_IDLE;      // hazard as S_IDLE; route through S_TRIG too
+      S_DONE:    if (!dma_done_ready_w) state_n = S_DONE;
+                  // An older queued component must retire before a new GO
+                  // arriving on this completion edge; otherwise the newest
+                  // layer can overtake the queued layer during motion.
+                  else if ((normal_q_count != 0) && trig_w) state_n = S_DONE;
+                  else if (trig_w || restart_pending_r || (normal_q_count != 0)) state_n = S_TRIG;
+                  else             state_n = S_IDLE;      // hazard as S_IDLE; route through S_TRIG too
       default:   state_n = S_IDLE;
     endcase
 
-    // ---- DMACTRL STOP (W*2) abort — REAL-HW semantic MAME cannot exhibit ---------
-    // NBA SYS.EQU:219-224: COMMAND bit15 "0=STOP DMA (W*2), 1=START DMA (W)"; the
-    // games' per-frame display pump KILLS any in-flight blit first (NDSP1.ASM
-    // DISPLAY:1083-1085: two 0-writes to DMACTRL) then fires the new queue head.
-    // MAME's blits are instantaneous (drawn inside dma_w) so a busy kill cannot
-    // exist there and dma_w ignores bit15=0; our multi-cycle blit MUST honor it or
-    // the zombie blit eats the next trigger (triggers only start from IDLE/DONE)
-    // -> the queue-head object drops every frame (cab: 'IDWAY PRESENTS', missing
-    // fighters). Abort exits ONLY at safe boundaries: never mid src/fb handshake
-    // (level-held req protocol must not drop a req before its ack), and lets the
-    // sequential divider drain. No S_DONE pass = no blit_irq from an abort (a
-    // stopped DMA never completes; the pump fires the next blit explicitly).
-`ifndef WOLF_NO_STOPW2
-`ifdef WOLF_KILL_TRUNCATE
-    // OLD P0025 (truncate, opt-in for A/B): the killed blit aborts to IDLE mid-draw, so ONLY the
-    // rows drawn before the display-pump kill land — the missing-portraits/absent-sprites cab bug
-    // (a large blit caught mid-draw by the per-frame DMACTRL bit15=0 kill; MAME's instant blit was
-    // already complete so its kill is a no-op). Exit at safe boundaries only.
-    if (abort_r) begin
-      case (state)
-        S_IDLE:                                    state_n = S_IDLE;
-        S_SKB0, S_SKB1, S_PXB0, S_PXB1,
-        S_SAB0, S_SAB1: if (src_ack)               state_n = S_IDLE;
-        S_WR:           if (!do_write_w || fb_ack) state_n = S_IDLE;
-        S_SKDIV, S_RPDIV: if (!div_busy)           state_n = S_IDLE;
-        default:                                   state_n = S_IDLE;
-      endcase
-    end
-`endif
-    // DEFAULT (2026-07-13 LET-FINISH, port of STV yunit_dma 835f875): on a kill, do NOT truncate —
-    // let the blit run to completion so ALL width×height pixels land, matching MAME (the blit already
-    // finished instantly before the kill). All blit state is latched at S_SETUP (:62) so the next
-    // blit's register writes during the finish cannot corrupt it; busy_r clears at the abort landing
-    // (:822) and S_DONE fires the single done-IRQ (:783) — MAME's dma_done timer fires regardless of
-    // the kill. This is the missing-portraits fix: truncated portraits (drawn to ~few% then cut) now
-    // draw fully. gate: tb_wolf_dma_stopw2 — killed mid-draw blit writes ALL px (was truncated).
-`endif
   end
 
   // source fetch request/address (byte-granular)
-  assign src_req  = (state == S_SKB0) || (state == S_SKB1) ||
-                    (state == S_PXB0) || (state == S_PXB1) ||
-                    (state == S_SAB0) || (state == S_SAB1);
+  assign src_req  = !paused_r && !walker_halted_r &&
+                    ((state == S_SKB0) || (state == S_SKB1) ||
+                     (state == S_PXB0) || (state == S_PXB1) ||
+                     (state == S_SAB0) || (state == S_SAB1));
   assign src_addr = ((state == S_SKB1) || (state == S_PXB1) || (state == S_SAB1))
                     ? o_byte1 : o_byte0;
 
-  // internal completion write: dma_done clears the stored COMMAND bit15
-  // (:626). Routed through the same (variable-index) write port as CPU writes
-  // so Icarus never sees a constant array-index write; the CPU write wins on a
-  // same-cycle conflict (and if the CPU writes a DIFFERENT register on the
-  // S_DONE cycle the stored-bit15 clear is lost — harmless: COMMAND reads
-  // compose bit15 from busy_r, never from storage).
-  wire        wr_en  = reg_we | (state == S_DONE);
-  wire [4:0]  wr_idx = reg_we ? regnum_w : DMA_COMMAND;
-  wire [15:0] wr_val = reg_we ? reg_wdata : {1'b0, cmd_lo15};
+  // dma_done clears stored COMMAND bit15 (:626). It is independent of a
+  // same-edge CPU write to another register. A CPU COMMAND write is ordered
+  // last and therefore wins when both updates target COMMAND. Keep the
+  // completion index variable for Icarus array-write portability.
+  wire        done_clear_w = (state == S_DONE) && dma_done_ready_w && fsm_step_w;
+  wire [4:0]  done_idx_w = DMA_COMMAND;
+  wire [15:0] done_val_w = {1'b0, cmd_lo15};
+
+  // ---- ordered local framebuffer-write FIFO + registered writer ---------
+  // Popping transfers an entry into the output registers; that entry is no
+  // longer in the FIFO but remains protected by fb_writer_active_r until ack.
+  // Since a pop can only occur while inactive, an ack edge can only deassert
+  // fb_we; the next assertion is at least one complete clock later.
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      fbq_wptr_r <= 2'd0;
+      fbq_rptr_r <= 2'd0;
+      fbq_count_r <= 3'd0;
+      fb_writer_active_r <= 1'b0;
+      fb_we <= 1'b0;
+      fb_addr <= '0;
+      fb_wdata <= 16'd0;
+    end else begin
+      if (fb_writer_active_r) begin
+        if (fb_ack) begin
+          fb_writer_active_r <= 1'b0;
+          fb_we <= 1'b0;
+        end
+      end else begin
+        fb_we <= 1'b0;
+        if (fbq_pop_w) begin
+          fb_writer_active_r <= 1'b1;
+          fb_we <= 1'b1;
+          fb_addr <= fbq_addr[fbq_rptr_r];
+          fb_wdata <= fbq_data[fbq_rptr_r];
+        end
+      end
+
+      if (fbq_discard_w) begin
+        fbq_rptr_r <= fbq_wptr_r;
+        fbq_count_r <= 3'd0;
+      end else begin
+        if (fbq_push_w) begin
+          fbq_addr[fbq_wptr_r] <= fb_addr_w;
+          fbq_data[fbq_wptr_r] <= pix_data_w;
+          fbq_wptr_r <= fbq_wptr_r + 2'd1;
+        end
+        if (fbq_pop_w)
+          fbq_rptr_r <= fbq_rptr_r + 2'd1;
+
+        case ({fbq_push_w, fbq_pop_w})
+          2'b10: fbq_count_r <= fbq_count_r + 3'd1;
+          2'b01: fbq_count_r <= fbq_count_r - 3'd1;
+          default: ;
+        endcase
+      end
+    end
+  end
 
   // ---- sequential unsigned divider (radix-2 restoring, MSB-first) ---------
   // dquo <- floor(div_num / div_den) over 32 steps, started by the div_go pulse
@@ -555,9 +686,20 @@ module wolf_dma
       state_q1 <= 5'd0;                        // S_IDLE
       drun <= 1'b0; dcnt <= 6'd0;
       dnum <= 32'd0; dden <= 32'd0; drem <= 32'd0; dquo <= 32'd0;
-    end else begin
+    end else if (kill_enter_w) begin
+      state_q1 <= 5'd0;
+      drun <= 1'b0; dcnt <= 6'd0;
+      dnum <= 32'd0; dden <= 32'd0; drem <= 32'd0; dquo <= 32'd0;
+    end else if (!paused_r && !walker_halted_r &&
+                 !stop_boundary_enter_w && !pause_enter_w) begin
       state_q1 <= state;
-      if (div_go) begin
+      if (fast_skdiv_w) begin
+        drun <= 1'b0; dcnt <= 6'd0;
+        dquo <= pre_fp_w >> 8;
+      end else if (fast_rpdiv_w) begin
+        drun <= 1'b0; dcnt <= 6'd0;
+        dquo <= ss_diff_w >> 8;
+      end else if (div_go) begin
         drun <= 1'b1; dcnt <= 6'd32;
         dnum <= div_num; dden <= div_den;
         drem <= 32'd0;   dquo <= 32'd0;
@@ -578,15 +720,30 @@ module wolf_dma
 
   // ---- registers -----------------------------------------------------------
   integer i;
+  integer j;
   always_ff @(posedge clk) begin
     if (rst) begin
       state    <= S_IDLE;
-      fb_we    <= 1'b0;
       blit_irq <= 1'b0;
       busy_r   <= 1'b0;
-      kill_cnt <= 2'd0;
-      abort_r  <= 1'b0;
-      for (i = 0; i < DMA_NREGS; i = i + 1) regf[i] <= 16'h0000;
+      halt_pending_r <= 1'b0;
+      walker_halted_r <= 1'b0;
+      paused_r       <= 1'b0;
+      kill_pending_r <= 1'b0;
+      restart_pending_r <= 1'b0;
+      setup_from_restart_r <= 1'b0;
+      normal_q_wptr <= '0;
+      normal_q_rptr <= '0;
+      normal_q_count <= '0;
+      setup_from_normal_q_r <= 1'b0;
+      for (i = 0; i < DMA_NREGS; i = i + 1) begin
+        regf[i] <= 16'h0000;
+        restart_regf[i] <= 16'h0000;
+        normal_launch_regf[i] <= 16'h0000;
+      end
+      for (j = 0; j < NORMAL_Q_DEPTH; j = j + 1)
+        for (i = 0; i < DMA_NREGS; i = i + 1)
+          normal_q_regf[j][i] <= 16'h0000;
       bpp_c <= 4'd0; zero_c <= OP_SKIP; nz_c <= OP_SKIP; need_px_c <= 1'b0;
       xflip_c <= 1'b0; yflip_c <= 1'b0; skip_c <= 1'b0; scale_c <= 1'b0;
       preskip_c <= 2'd0; postskip_c <= 2'd0;
@@ -606,12 +763,20 @@ module wolf_dma
       sa_cnt <= 32'd0; txm_r <= 32'd0;
       rowbits_r <= 14'd0; tyr_r <= 9'd0; w2p_r <= 11'd0; w3p_r <= 11'd0;
       radv_r <= 32'd0; w2adv_r <= 32'd0; w3adv_r <= 32'd0;
-      fb_addr <= '0; fb_wdata <= 16'd0;
     end else begin
       state <= state_n;
-      fb_we <= 1'b0;
 
-      case (state)
+      // Once the walker reaches a stop boundary, hold it before its next
+      // action. An acknowledged source request is consumed exactly once and
+      // freezes in its successor while the local writer drains independently.
+      if (paused_r || walker_halted_r) state <= state;
+      if (stop_boundary_enter_w)
+        state <= stop_source_advance_w ? state_n : state;
+      if (kill_enter_w)
+        state <= restart_pending_r ? S_TRIG : S_IDLE;
+
+      if (fsm_step_w) begin
+        case (state)
         // ---- latch the whole dma_state (dma_w:721-796) --------------------
         S_SETUP: begin
           bpp_c       <= bpp_w;
@@ -630,8 +795,8 @@ module wolf_dma
           rowbits_r   <= w_width10 * bpp_w;        // width*bpp, precomputed (:580,:590)
           height_c    <= w_height10;              // :728 (& 0x3ff)
           xpos_c      <= w_xpos10;                // :725 (& XPOSMASK)
-          pal16_c     <= r_pal & 16'h7f00;        // :729
-          color16_c   <= (r_pal & 16'h7f00) | {8'd0, w_color8}; // :730,:438
+          pal16_c     <= s_pal & 16'h7f00;        // :729
+          color16_c   <= (s_pal & 16'h7f00) | {8'd0, w_color8}; // :730,:438
           topclip_c   <= w_top9;                  // :740 (& 0x1ff)
           botclip_c   <= w_bot9;                  // :741
           leftclip_c  <= w_left10;                // :742 (& 0x3ff)
@@ -643,6 +808,7 @@ module wolf_dma
           iy          <= 32'sd0;                  // :440
           pre_r       <= 32'sd0;
           post_r      <= 32'sd0;
+          clip_gap    <= 1'b1;
         end
 
         // ---- outer loop head: while (iy < height) (:446) -------------------
@@ -658,6 +824,7 @@ module wolf_dma
         // ---- Skip: leading EXTRACTGEN(0xff) byte (:459-477) ----------------
         S_SKB0: if (src_ack) b0_r <= src_data;
         S_SKB1: if (src_ack) skipval_r <= byte_now;
+        S_SKDIV: if (xstep_unity_w) txm_r <= pre_fp_w;
         // dquo (=pre/xstep) ready after S_SKDIV; pre-multiply by xstep here so
         // S_SKAPP's ix advance is a plain add (keeps the mul off the hot path).
         S_SKMUL: txm_r <= dquo[18:0] * xstep_c;   // tx * xstep (:471), == dquo*xstep32
@@ -681,6 +848,7 @@ module wolf_dma
               width_fp <= we_lim <<< 8;           // :493
           end
         end
+        S_RPDIV: if (xstep_unity_w) txm_r <= ss_diff_w;
         S_RPMUL: txm_r <= dquo[18:0] * xstep_c;   // tx2 = (ss_diff/xstep)*xstep
         S_RPAPP: begin
           ix  <= ix + $signed(txm_r);             // :487
@@ -731,12 +899,7 @@ module wolf_dma
         S_PXB1: if (src_ack) px_r <= px_now;      // EXTRACTGEN(mask) (:519)
 
         S_WR: begin
-          if (do_write_w) begin
-            fb_we    <= 1'b1;                     // held while awaiting fb_ack
-            fb_addr  <= fb_addr_w;
-            fb_wdata <= pix_data_w;
-          end
-          if (!do_write_w || fb_ack) begin        // accepted (or nothing) -> advance
+          if (!do_write_w || !fbq_full_w) begin   // enqueued (or transparent) -> advance
             sx <= xflip_c ? (sx - 10'd1) : (sx + 10'd1); // :542-545
             clip_gap <= 1'b1;                     // bubble before a clip-advance consumes
                                                   // the ix written here (see S_PIX TIMING)
@@ -792,16 +955,17 @@ module wolf_dma
         end
 
         // ---- completion (dma_done :624-628) ---------------------------------
-        // GATED on the write path being drained: while wr_busy, hold busy_r=1 (COMMAND bit15
-        // stays set) and DON'T assert blit_irq, so the game's DMACTRL/dirqdraw wait blocks until
-        // VRAM is actually written. Fires exactly once when the FIFO drains (wr_busy falls).
-        S_DONE: if (!wr_busy) begin
+        // GATED on both local and downstream write paths: all local entries
+        // must be issued and acknowledged, fb_we must be low, and wr_busy must
+        // fall before the completion IRQ is emitted.
+        S_DONE: if (dma_done_ready_w) begin
           busy_r   <= 1'b0;   // COMMAND bit15 -> 0 (stored bit cleared below)
           blit_irq <= 1'b1;   // m_dma_irq_cb(ASSERT_LINE) (:627)
         end
 
-        default: ;
-      endcase
+          default: ;
+        endcase
+      end
 
       // W-THRU1 cache maintenance: every served src byte enters the 2-entry
       // cache (src_addr is this FSM's own request address, so it is exactly
@@ -814,30 +978,109 @@ module wolf_dma
         end
       end
 
-      // Register-file write port (CPU write or S_DONE bit15 clear); placed
-      // LAST so a same-cycle CPU write wins over the internal clear.
-      if (wr_en) regf[wr_idx] <= wr_val;
+      // Completion and a non-COMMAND CPU write both land. CPU is ordered last,
+      // so a same-cycle COMMAND write wins over the completion clear.
+      if (done_clear_w) regf[done_idx_w] <= done_val_w;
+      if (reg_we)       regf[regnum_w] <= reg_wdata;
+
+      // The second zero has already made the old transfer irrevocably dead.
+      // If its replacement GO arrives before the outstanding source/write
+      // handshake can retire, retain the exact command image at that edge.
+      // COMMAND itself must use reg_wdata because regf updates after this edge.
+      if (trig_w && kill_pending_r && !restart_pending_r) begin
+        for (i = 0; i < DMA_NREGS; i = i + 1)
+          restart_regf[i] <= regf[i];
+        restart_regf[DMA_COMMAND] <= reg_wdata;
+        restart_pending_r <= 1'b1;
+      end
+
+      // Preserve ordinary busy-time GOs in a small FIFO. MAME accepts each
+      // component command immediately; a one-entry snapshot still dropped
+      // later commands during the measured select-screen bursts.
+      if (trig_w && busy_r && !kill_pending_r && !paused_r &&
+          !walker_halted_r && !halt_pending_r &&
+          ((state != S_DONE) || (normal_q_count != 0)) &&
+          (normal_q_count < NORMAL_Q_DEPTH)) begin
+        for (i = 0; i < DMA_NREGS; i = i + 1)
+          normal_q_regf[normal_q_wptr][i] <= regf[i];
+        normal_q_regf[normal_q_wptr][DMA_COMMAND] <= reg_wdata;
+        normal_q_wptr <= normal_q_wptr + 1'b1;
+        normal_q_count <= normal_q_count + 1'b1;
+      end
 
       // Every write landing on DMA_COMMAND clears the DMA IRQ (:715), trigger
       // or not; a bit15 write from IDLE/DONE starts a blit (:713-717).
-      if (reg_we && (regnum_w == DMA_COMMAND)) begin
+      if (command_w) begin
         blit_irq <= 1'b0;
-        if (state == S_IDLE || state == S_DONE) busy_r <= wdata_trig;
+        if (state == S_IDLE) busy_r <= wdata_trig;
+        else if ((state == S_DONE) && trig_w && !paused_r &&
+                 !halt_pending_r && !walker_halted_r && !kill_pending_r)
+          busy_r <= 1'b1;
       end
 
-`ifndef WOLF_NO_STOPW2
-      // DMACTRL STOP (W*2) arm/track (see the state_n override above)
-      if (!busy_r) begin
-        kill_cnt <= 2'd0;                       // nothing in flight to kill
-        if (state == S_IDLE) abort_r <= 1'b0;   // abort completes when the FSM lands IDLE
-      end else if (reg_we && (regnum_w == DMA_COMMAND)) begin
-        if (!wdata_trig) begin
-          kill_cnt <= kill_cnt + 2'd1;
-          if (kill_cnt != 2'd0) abort_r <= 1'b1; // the SECOND consecutive 0-write arms
-        end else kill_cnt <= 2'd0;               // a trigger write resets the count
+      // A normal queued GO launches through a registered head image. The
+      // queue is popped only after the current blit has fully drained.
+      if ((state == S_DONE) && dma_done_ready_w && !trig_w &&
+          !restart_pending_r && (normal_q_count != 0)) begin
+        for (i = 0; i < DMA_NREGS; i = i + 1)
+          normal_launch_regf[i] <= normal_q_regf[normal_q_rptr][i];
+        normal_q_rptr <= normal_q_rptr + 1'b1;
+        normal_q_count <= normal_q_count - 1'b1;
+        setup_from_normal_q_r <= 1'b1;
+        busy_r <= 1'b1;
+        blit_irq <= 1'b0;
       end
-      if (abort_r && (state_n == S_IDLE)) busy_r <= 1'b0;  // abort landing: DMA idle, no irq
-`endif
+
+      // DGO control priority: one resumes a first-stop seek/drain or a paused
+      // transfer. Once a second zero is pending, it remains a kill because its
+      // unissued FIFO entries may already have been discarded.
+      if (trig_w && !kill_pending_r) begin
+        halt_pending_r <= 1'b0;
+        walker_halted_r <= 1'b0;
+        paused_r       <= 1'b0;
+        kill_pending_r <= 1'b0;
+      end else if (kill_enter_w) begin
+        halt_pending_r <= 1'b0;
+        walker_halted_r <= 1'b0;
+        paused_r       <= 1'b0;
+        kill_pending_r <= 1'b0;
+        restart_pending_r <= 1'b0;
+        setup_from_restart_r <= restart_pending_r;
+        normal_q_wptr <= '0;
+        normal_q_rptr <= '0;
+        normal_q_count <= '0;
+        setup_from_normal_q_r <= 1'b0;
+        busy_r         <= restart_pending_r;
+        blit_irq       <= 1'b0;
+      end else if (pause_enter_w) begin
+        halt_pending_r <= 1'b0;
+        walker_halted_r <= 1'b0;
+        paused_r       <= 1'b1;
+        kill_pending_r <= 1'b0;
+      end else begin
+        if (first_stop_w) halt_pending_r <= 1'b1;
+        if (second_stop_w) kill_pending_r <= 1'b1;
+        if (stop_boundary_enter_w) walker_halted_r <= 1'b1;
+        if (!busy_r && (state == S_IDLE)) begin
+          halt_pending_r <= 1'b0;
+          walker_halted_r <= 1'b0;
+          paused_r       <= 1'b0;
+          kill_pending_r <= 1'b0;
+          restart_pending_r <= 1'b0;
+          setup_from_restart_r <= 1'b0;
+          normal_q_wptr <= '0;
+          normal_q_rptr <= '0;
+          normal_q_count <= '0;
+          setup_from_normal_q_r <= 1'b0;
+        end
+      end
+
+      // The queued image is needed through the S_SETUP edge only; every
+      // per-blit field has been latched by then.
+      if (fsm_step_w && (state == S_SETUP))
+        setup_from_restart_r <= 1'b0;
+      if (fsm_step_w && (state == S_SETUP))
+        setup_from_normal_q_r <= 1'b0;
     end
   end
 

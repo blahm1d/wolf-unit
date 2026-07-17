@@ -24,6 +24,13 @@ run_test tb_wolf_video_pageflip_seam \
   "$ROOT/rtl/wolf/wolf_video_top.sv" \
   "$ROOT/sim/sdram_model.sv"
 
+run_test tb_wolf_video_blit_guard \
+  "$ROOT/rtl/pkg/wolf_pkg.sv" \
+  "$ROOT/rtl/wolf/wolf_dma.sv" \
+  "$ROOT/rtl/wolf/wolf_video.sv" \
+  "$ROOT/rtl/yunit/yunit_scanline.sv" \
+  "$ROOT/rtl/wolf/wolf_video_top.sv"
+
 run_test tb_wolf_video_flip_guard \
   "$ROOT/rtl/pkg/wolf_pkg.sv" \
   "$ROOT/rtl/wolf/wolf_video.sv"
@@ -80,6 +87,30 @@ run_video_mutant raster_unlocked \
   's/wire raster_sync_i = USE_TMS_RASTER_SYNC.*/wire raster_sync_i = 1\x27b0;/' \
   'FAIL: raster did not lock at TMS VSBLNK' tb_wolf_video_tms_lock
 
+echo "== Mutation: omit DMA generation from the publication barrier =="
+MUT_TOP="$OUTDIR/wolf_video_top_no_blit_busy.sv"
+MUT_TOP_LOG="$OUTDIR/tb_wolf_video_blit_guard_mutant.log"
+cp "$ROOT/rtl/wolf/wolf_video_top.sv" "$MUT_TOP"
+sed -i 's/wire render_busy = .*/wire render_busy = (wr_busy === 1\x27b1);/' "$MUT_TOP"
+grep -Fq "wire render_busy = (wr_busy === 1'b1);" "$MUT_TOP" || {
+  echo "FAIL: blit-busy mutation did not apply" >&2
+  exit 1
+}
+"$IVERILOG" -g2012 -s tb_wolf_video_blit_guard -o "$OUTDIR/tb_wolf_video_blit_guard_mutant.vvp" \
+  "$ROOT/rtl/pkg/wolf_pkg.sv" "$ROOT/rtl/wolf/wolf_dma.sv" \
+  "$ROOT/rtl/wolf/wolf_video.sv" "$ROOT/rtl/yunit/yunit_scanline.sv" \
+  "$MUT_TOP" "$ROOT/sim/tb_wolf_video_blit_guard.sv"
+set +e
+"$VVP" "$OUTDIR/tb_wolf_video_blit_guard_mutant.vvp" > "$MUT_TOP_LOG" 2>&1
+mut_status=$?
+set -e
+if [ "$mut_status" -eq 0 ] || ! grep -Fq 'FAIL: page published while blitter still busy' "$MUT_TOP_LOG"; then
+  cat "$MUT_TOP_LOG"
+  echo "FAIL: missing blit-busy barrier mutation survived or failed for the wrong reason" >&2
+  exit 1
+fi
+echo "PASS: missing blit-busy barrier mutant killed"
+
 echo "== Mutation: remove the automatic DPYADR load =="
 MUT_IO="$OUTDIR/tms34010_io_regs_no_dpyload.sv"
 MUT_IO_LOG="$OUTDIR/tb_tms_dpyadr_load_mutant.log"
@@ -113,6 +144,7 @@ run_test tb_wolf_video_ddr_pageflip \
   "$ROOT/sim/ddr3_avalon_model.sv"
 
 grep -Fq 'RESULT: PASS -- page-256 scanout seam matched' "$LOG"
+grep -Fq 'RESULT: PASS -- page publication waited for transparent blit completion' "$LOG"
 grep -Fq 'RESULT: PASS -- mid-blank page commit preserved prefetch margin' "$LOG"
 grep -Fq 'RESULT: PASS -- TMS DPYADR load and software override matched' "$LOG"
 grep -Fq 'RESULT: PASS -- scanout phase-locked to TMS DPYADR boundary' "$LOG"

@@ -24,6 +24,14 @@ VIDEO_DDR_LOG="$ROOT/sim/build/tb_wolf_video_ddr_pageflip.log"
 HIROW_LOG="$ROOT/sim/build/tb_wolf_vram_hirow.log"
 CONTENTION_LOG="$ROOT/sim/build/ddr3_contention/contention.log"
 CONTROL_LOG="$ROOT/sim/build/ddr3_contention/control.log"
+DMA_DGO_LOG="$ROOT/sim/build/tb_wolf_dma_dgo_semantics.release.log"
+DMA_RESTART_LOG="$ROOT/sim/build/tb_wolf_dma_dgo_queued_restart.release.log"
+DMA_MATRIX_LOG="$ROOT/sim/build/wolf_dma_matrix.release.log"
+DMA_REALGFX_LOG="$ROOT/sim/build/wolf_dma_ddr3_realgfx.release.log"
+DMA_FIGHT_LOG="$ROOT/sim/build/tb_wolf_peak_fight_budget.release.log"
+DMA_ATTRACT_LOG="$ROOT/sim/build/tb_wolf_peak_attract_budget.release.log"
+DMA_BIO_LOG="$ROOT/sim/build/tb_wolf_peak_bio_budget.release.log"
+VRAM_ABA_LOG="$ROOT/sim/build/wolf_vram_aba_partial.release.log"
 
 fail() {
   printf 'FAIL: %s\n' "$1" >&2
@@ -121,6 +129,56 @@ grep -Fq 'PASS wolf_dcs_stub:' "$DCS_LOG" || fail "DCS mailbox gate did not pass
 [ -s "$RATE_LOG" ] || fail "external-ROM CPU-rate gate log is missing or empty"
 grep -Fq 'PASS: tb_wolf_boot_extrom_rate' "$RATE_LOG" || \
   fail "external-ROM CPU-rate/MAME-PC gate did not pass cleanly"
+[ -s "$DMA_DGO_LOG" ] || fail "Wolf DMA DGO semantics log is missing or empty"
+grep -Fq 'PASS: tb_wolf_dma_dgo_semantics' "$DMA_DGO_LOG" || \
+  fail "Wolf DMA halt/resume/kill oracle did not pass"
+grep -Fq 'PASS: no_pause mutant killed by FAIL[halt]' "$DMA_DGO_LOG" || \
+  fail "Wolf DMA halt mutation survived"
+grep -Fq 'PASS: no_kill mutant killed by FAIL[kill]' "$DMA_DGO_LOG" || \
+  fail "Wolf DMA kill mutation survived"
+grep -Fq 'COVER[loaded-kill]: second zero preceded drain; 4 queued writes discarded' "$DMA_DGO_LOG" || \
+  fail "Wolf DMA loaded-kill gate did not reach and discard a full FIFO"
+grep -Fq 'PASS: no_loaded_discard mutant killed by FAIL[loaded-kill-discard]' "$DMA_DGO_LOG" || \
+  fail "Wolf DMA loaded-discard mutation survived"
+[ -s "$DMA_RESTART_LOG" ] || fail "Wolf DMA queued-restart log is missing or empty"
+grep -Fq 'PASS: tb_wolf_dma_dgo_queued_restart writes=4' "$DMA_RESTART_LOG" || \
+  fail "Wolf DMA dropped or corrupted a GO queued behind a pending kill"
+grep -Fq 'PASS: busy_readback mutant killed by COMMAND readback remained busy' "$DMA_RESTART_LOG" || \
+  fail "Wolf DMA queued-restart status-readback mutation survived"
+grep -Fq 'PASS: no_restart_capture mutant killed by GO written during the pending kill was dropped' "$DMA_RESTART_LOG" || \
+  fail "Wolf DMA queued-restart capture mutation survived"
+grep -Fq 'PASS: latest_go_wins mutant killed by queued transfer wrote 2 pixels, expected 4' "$DMA_RESTART_LOG" || \
+  fail "Wolf DMA queued-restart first-wins mutation survived"
+grep -Fq 'PASS: stale_command mutant killed by queued transfer wrote 3 pixels, expected 4' "$DMA_RESTART_LOG" || \
+  fail "Wolf DMA queued-restart COMMAND-edge mutation survived"
+grep -Fq 'PASS: lost_done_clear mutant killed by completion lost the stored DGO clear' "$DMA_RESTART_LOG" || \
+  fail "Wolf DMA completion/register-write collision mutation survived"
+[ -s "$DMA_MATRIX_LOG" ] || fail "Wolf DMA matrix log is missing or empty"
+grep -Eq '^TOTAL: [0-9]+  PASS: [1-9][0-9]*  FAIL: 0$' "$DMA_MATRIX_LOG" || \
+  fail "Wolf DMA exact-output matrix did not pass"
+[ -s "$DMA_REALGFX_LOG" ] || fail "Wolf DMA real-gfx DDR log is missing or empty"
+grep -Fq "RESULT: PASS -- bit-exact vs MAME's real captured post-blit VRAM" "$DMA_REALGFX_LOG" || \
+  fail "Wolf DMA DDR graphics replay diverged from MAME"
+for log in "$DMA_FIGHT_LOG" "$DMA_ATTRACT_LOG" "$DMA_BIO_LOG"; do
+  [ -s "$log" ] || fail "Wolf DMA workload budget log ${log#$ROOT/} is missing or empty"
+  grep -Fq 'PASS: live-fight frame retires inside the production frame budget' "$log" || \
+    fail "Wolf DMA workload missed its modeled cadence in ${log#$ROOT/}"
+done
+grep -Fq 'replayed trace sim/traces/umk3_peak_fight_regs.txt rank 1:' "$DMA_FIGHT_LOG" || \
+  fail "peak-fight DMA gate did not replay the intended trace"
+grep -Fq 'WRITE ORACLE: blits=163 writes=148678 fnv64=91b0c6cfb9fb159a' "$DMA_FIGHT_LOG" || \
+  fail "peak-fight ordered write oracle did not match"
+grep -Fq 'replayed trace sim/traces/umk3_peak_attract_regs.txt rank 1:' "$DMA_ATTRACT_LOG" || \
+  fail "peak-attract DMA gate did not replay the intended trace"
+grep -Fq 'WRITE ORACLE: blits=198 writes=150546 fnv64=0bc2983e86e3a0ea' "$DMA_ATTRACT_LOG" || \
+  fail "peak-attract ordered write oracle did not match"
+grep -Fq 'replayed trace sim/traces/umk3_peak_bio_regs.txt rank 4:' "$DMA_BIO_LOG" || \
+  fail "biography DMA gate did not replay the intended Kitana frame"
+grep -Fq 'WRITE ORACLE: blits=28 writes=122037 fnv64=d6dd9e257ca4d44b' "$DMA_BIO_LOG" || \
+  fail "biography ordered write oracle did not match"
+[ -s "$VRAM_ABA_LOG" ] || fail "framebuffer A/B/A hazard log is missing or empty"
+grep -Fq 'GATE: PASS -- forward and guard each cover the posted tail' "$VRAM_ABA_LOG" || \
+  fail "framebuffer posted-write A/B/A oracle did not pass"
 [ -s "$ADAPTER_LOG" ] || fail "SDRAM startup-adapter gate log is missing or empty"
 grep -Fq 'PASS: tb_yunit_sdram_adapter_startup' "$ADAPTER_LOG" || \
   fail "SDRAM startup-adapter gate did not pass cleanly"
@@ -132,6 +190,8 @@ grep -Fq 'RESULT: PASS -- DDR3 VRAM subsystem bit-exact' "$VRAM_LOG" || \
 [ -s "$VIDEO_DDR_LOG" ] || fail "Wolf DDR page-flip gate log is missing or empty"
 grep -Fq 'RESULT: PASS -- page-256 scanout seam matched' "$VIDEO_DDR_LOG" || \
   fail "page-256 line-prefetch seam gate did not pass cleanly"
+grep -Fq 'RESULT: PASS -- page publication waited for transparent blit completion' "$VIDEO_DDR_LOG" || \
+  fail "DMA-completion page-publication gate did not pass cleanly"
 grep -Fq 'RESULT: PASS -- mid-blank page commit preserved prefetch margin' "$VIDEO_DDR_LOG" || \
   fail "bounded vblank page commit gate did not pass cleanly"
 grep -Fq 'RESULT: PASS -- TMS DPYADR load and software override matched' "$VIDEO_DDR_LOG" || \
@@ -155,6 +215,14 @@ grep -Fq 'RESULT: PASS' "$CONTROL_LOG" || \
 [ "$E2E_PASS" -nt "$RELEASE_MARKER" ] || fail "focused gfx gate predates this release run"
 [ "$DCS_LOG" -nt "$RELEASE_MARKER" ] || fail "DCS mailbox gate predates this release run"
 [ "$RATE_LOG" -nt "$RELEASE_MARKER" ] || fail "CPU-rate gate predates this release run"
+[ "$DMA_DGO_LOG" -nt "$RELEASE_MARKER" ] || fail "DMA DGO gate predates this release run"
+[ "$DMA_RESTART_LOG" -nt "$RELEASE_MARKER" ] || fail "DMA queued-restart gate predates this release run"
+[ "$DMA_MATRIX_LOG" -nt "$RELEASE_MARKER" ] || fail "DMA matrix gate predates this release run"
+[ "$DMA_REALGFX_LOG" -nt "$RELEASE_MARKER" ] || fail "DMA real-gfx gate predates this release run"
+[ "$DMA_FIGHT_LOG" -nt "$RELEASE_MARKER" ] || fail "DMA fight budget predates this release run"
+[ "$DMA_ATTRACT_LOG" -nt "$RELEASE_MARKER" ] || fail "DMA attract budget predates this release run"
+[ "$DMA_BIO_LOG" -nt "$RELEASE_MARKER" ] || fail "DMA biography budget predates this release run"
+[ "$VRAM_ABA_LOG" -nt "$RELEASE_MARKER" ] || fail "framebuffer A/B/A gate predates this release run"
 [ "$ADAPTER_LOG" -nt "$RELEASE_MARKER" ] || fail "SDRAM startup gate predates this release run"
 [ "$VRAM_LOG" -nt "$RELEASE_MARKER" ] || fail "DDR3 VRAM gate predates this release run"
 [ "$VIDEO_DDR_LOG" -nt "$RELEASE_MARKER" ] || fail "Wolf DDR page-flip gate predates this release run"
@@ -169,6 +237,14 @@ bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH" || \
 [ "$RUN_MARKER" -nt "$E2E_PASS" ] || fail "hardware build did not follow the focused gfx gate"
 [ "$RUN_MARKER" -nt "$DCS_LOG" ] || fail "hardware build did not follow the DCS mailbox gate"
 [ "$RUN_MARKER" -nt "$RATE_LOG" ] || fail "hardware build did not follow the CPU-rate gate"
+[ "$RUN_MARKER" -nt "$DMA_DGO_LOG" ] || fail "hardware build did not follow the DMA DGO gate"
+[ "$RUN_MARKER" -nt "$DMA_RESTART_LOG" ] || fail "hardware build did not follow the DMA queued-restart gate"
+[ "$RUN_MARKER" -nt "$DMA_MATRIX_LOG" ] || fail "hardware build did not follow the DMA matrix gate"
+[ "$RUN_MARKER" -nt "$DMA_REALGFX_LOG" ] || fail "hardware build did not follow the DMA real-gfx gate"
+[ "$RUN_MARKER" -nt "$DMA_FIGHT_LOG" ] || fail "hardware build did not follow the DMA fight budget"
+[ "$RUN_MARKER" -nt "$DMA_ATTRACT_LOG" ] || fail "hardware build did not follow the DMA attract budget"
+[ "$RUN_MARKER" -nt "$DMA_BIO_LOG" ] || fail "hardware build did not follow the DMA biography budget"
+[ "$RUN_MARKER" -nt "$VRAM_ABA_LOG" ] || fail "hardware build did not follow the framebuffer A/B/A gate"
 [ "$RUN_MARKER" -nt "$ADAPTER_LOG" ] || fail "hardware build did not follow the SDRAM startup gate"
 [ "$RUN_MARKER" -nt "$VRAM_LOG" ] || fail "hardware build did not follow the DDR3 VRAM gate"
 [ "$RUN_MARKER" -nt "$VIDEO_DDR_LOG" ] || fail "hardware build did not follow the Wolf DDR page-flip gate"

@@ -136,6 +136,18 @@ generate
 	end
 endgenerate
 
+`ifdef UMK3_DISABLE_ARCADE_FX
+wire scandoubler_eff = 1'b0;
+wire [DWIDTH_SD:0] rt = R_gamma;
+wire [DWIDTH_SD:0] gt = G_gamma;
+wire [DWIDTH_SD:0] bt = B_gamma;
+wire hs_sd = 1'b0;
+wire vs_sd = 1'b0;
+wire hb_sd = 1'b0;
+wire vb_sd = 1'b0;
+wire ce_pix_sd = 1'b0;
+`else
+wire scandoubler_eff = scandoubler;
 wire [DWIDTH_SD:0] R_sd;
 wire [DWIDTH_SD:0] G_sd;
 wire [DWIDTH_SD:0] B_sd;
@@ -165,9 +177,10 @@ scandoubler #(.LENGTH(LINE_LENGTH), .HALF_DEPTH(HALF_DEPTH_SD)) sd
 	.b_out(B_sd)
 );
 
-wire [DWIDTH_SD:0] rt = (scandoubler ? R_sd : R_gamma);
-wire [DWIDTH_SD:0] gt = (scandoubler ? G_sd : G_gamma);
-wire [DWIDTH_SD:0] bt = (scandoubler ? B_sd : B_gamma);
+wire [DWIDTH_SD:0] rt = (scandoubler_eff ? R_sd : R_gamma);
+wire [DWIDTH_SD:0] gt = (scandoubler_eff ? G_sd : G_gamma);
+wire [DWIDTH_SD:0] bt = (scandoubler_eff ? B_sd : B_gamma);
+`endif
 
 always @(posedge CLK_VIDEO) begin
 	reg [7:0] r,g,b;
@@ -185,7 +198,7 @@ always @(posedge CLK_VIDEO) begin
 		ce_osc <= 0;
 	end
 
-	CE_PIXEL <= scandoubler ? ce_pix_sd : fs_osc ? (~old_ce & ce_pix) : ce_pix;
+	CE_PIXEL <= scandoubler_eff ? ce_pix_sd : fs_osc ? (~old_ce & ce_pix) : ce_pix;
 
 	if(!GAMMA && HALF_DEPTH) begin
 		r <= {rt,rt};
@@ -198,10 +211,10 @@ always @(posedge CLK_VIDEO) begin
 		b <= bt;
 	end
 
-	hde <= scandoubler ? ~hb_sd : ~hb_g;
-	vde <= scandoubler ? ~vb_sd : ~vb_g;
-	vs  <= scandoubler ?  vs_sd :  vs_g;
-	hs  <= scandoubler ?  hs_sd :  hs_g;
+	hde <= scandoubler_eff ? ~hb_sd : ~hb_g;
+	vde <= scandoubler_eff ? ~vb_sd : ~vb_g;
+	vs  <= scandoubler_eff ?  vs_sd :  vs_g;
+	hs  <= scandoubler_eff ?  hs_sd :  hs_g;
 
 	if(CE_PIXEL) begin
 		VGA_R <= r;

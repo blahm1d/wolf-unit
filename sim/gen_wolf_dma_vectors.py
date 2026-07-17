@@ -275,6 +275,21 @@ def main():
     cases.append(case("clip_top_skip", mode=3, bpp=4, skip=1,
                       x=50, y=25, w=40, h=4, offlo=0x0010,
                       top=27, bot=0x1FF, pal=0x1000))
+    # Cab-observed class: large moving pieces can begin outside the visible
+    # clip window. The blitter must still walk every clipped pixel/row so the
+    # visible remainder keeps the correct source alignment when it enters.
+    cases.append(case("clip_left_wrap_skip_visible", mode=3, bpp=4, skip=1,
+                      preskip=0, postskip=0,
+                      x=0x3F0, y=40, w=64, h=3, offlo=0x0010,
+                      left=0, right=399, pal=0x1200))
+    cases.append(case("clip_left_wrap_xflip_visible", mode=3, bpp=4, xflip=1,
+                      x=15, y=44, w=48, h=2, offlo=0x0400,
+                      left=0, right=399, pal=0x1300))
+    cases.append(case("clip_top_wrap_skipscale_visible", mode=3, bpp=4, skip=1,
+                      preskip=1, postskip=0,
+                      x=80, y=0x1F8, w=48, h=16, offlo=0x0010,
+                      scalex=0x100, scaley=0x180,
+                      top=0, bot=253, pal=0x1400))
 
     # =====================================================================
     # H. Position wraps (sx &0x3ff :543-545, sy &0x1ff :565-567; addresses

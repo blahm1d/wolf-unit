@@ -231,7 +231,8 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 );
 wire yt_ioctl_wait;
 wire gfxdl_wait;
-wire combined_ioctl_wait = yt_ioctl_wait | gfxdl_wait;
+wire dcsdl_wait;
+wire combined_ioctl_wait = yt_ioctl_wait | gfxdl_wait | dcsdl_wait;
 
 ////////////////////////////////////////////////////////////////////////////////
 // VIDEO
@@ -412,6 +413,22 @@ end
 // ---- DCS (ADSP-2105) sound: DEFERRED for the first flash — no sound ROMs in the MRA.
 //      wolf_top's snd_dl_* download port is tied off at the instance below.
 
+// ---- DCS1 sound ROM (MRA index 2): dense raw U2|U3|U4|U5 byte stream ---------
+// The DCS core addresses this packed 4 MB layout (chip select = address bits
+// 21:20). Reuse the proven HPS backpressure FIFO; the address width carries the
+// 22-bit DCS byte address.
+wire dcs_download = ioctl_download & (ioctl_index == 2);
+wire        dcsdl_dl_wr;
+wire [24:0] dcsdl_dl_addr;
+wire [7:0]  dcsdl_dl_data;
+wire        dcs_dl_ack;
+wolf_gfxdl_fifo u_dcsdlfifo (
+	.clk(clk_sys), .sdram_por(sdram_por),
+	.push(dcs_download & ioctl_wr), .push_addr({3'b000, ioctl_addr[21:0]}), .push_data(ioctl_dout[7:0]),
+	.wait_o(dcsdl_wait), .idle_o(),
+	.dl_wr(dcsdl_dl_wr), .dl_addr(dcsdl_dl_addr), .dl_data(dcsdl_dl_data), .dl_ack(dcs_dl_ack),
+	.dbg_pushes());
+
 ////////////////////////////////////////////////////////////////////////////////
 // CONTROLS -> Wolf-unit input word {DSW, IN2, IN1, IN0} (active-low). Gospel:
 // mame-gospel/midway/midwunit.cpp INPUT_PORTS_START(mk3):136-215 (umk3 shares the "mk3"
@@ -502,6 +519,11 @@ wolf_top #(.ROM_HEX("")) wolf_top
 	.snd_dl_wr(1'b0),
 	.snd_dl_addr(18'd0),
 	.snd_dl_data(8'd0),
+	.dcs_dl_active(dcs_download),
+	.dcs_dl_wr(dcsdl_dl_wr),
+	.dcs_dl_addr(dcsdl_dl_addr[21:0]),
+	.dcs_dl_data(dcsdl_dl_data),
+	.dcs_dl_ack(dcs_dl_ack),
 
 	.gfx_dl_wr(gfxdl_dl_wr),
 	.gfx_dl_addr(gfxdl_dl_addr),

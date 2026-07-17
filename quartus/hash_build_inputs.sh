@@ -20,6 +20,7 @@ list_source_inputs() {
     "$ROOT/sim/run_ddr3.sh" "$ROOT/sim/tb_vram_ddr_loopback.sv" \
     "$ROOT/sim/tb_vram_ddr_xdiff.sv" \
     "$ROOT/sim/run_wolf_video_ddr_pageflip.sh" \
+    "$ROOT/sim/tb_wolf_video_blit_guard.sv" \
     "$ROOT/sim/tb_wolf_video_pageflip_seam.sv" \
     "$ROOT/sim/tb_wolf_video_flip_guard.sv" \
     "$ROOT/sim/tb_tms_dpyadr_load.sv" \
@@ -35,7 +36,22 @@ list_source_inputs() {
     "$ROOT/sim/make_maindata_hex.py" "$ROOT/sim/build/umk3_maindata.hex" \
     "$ROOT/../mame-gospel/trace/umk3_main_pc.ref" \
     "$ROOT/sim/run_yunit_sdram_adapter_startup.sh" \
-    "$ROOT/sim/tb_yunit_sdram_adapter_startup.sv"
+    "$ROOT/sim/tb_yunit_sdram_adapter_startup.sv" \
+    "$ROOT/sim/run_wolf_dma_dgo_semantics.sh" "$ROOT/sim/tb_wolf_dma_dgo_semantics.sv" \
+    "$ROOT/sim/run_wolf_dma_dgo_queued_restart.sh" \
+    "$ROOT/sim/tb_wolf_dma_dgo_queued_restart.sv" \
+    "$ROOT/sim/run_wolf_dma_matrix.sh" "$ROOT/sim/tb_wolf_dma.sv" \
+    "$ROOT/sim/gen_wolf_dma_vectors.py" "$ROOT/sim/wolf_dma_model.py" \
+    "$ROOT/sim/wolf_dma_vectors.json" "$ROOT/sim/wolf_dma_realblits.json" \
+    "$ROOT/sim/run_wolf_dma_ddr3_realgfx.sh" "$ROOT/sim/tb_wolf_dma_ddr3_realgfx.sv" \
+    "$ROOT/sim/diff_dma_out_vs_mame.py" "$ROOT/sim/traces/wolf_dma_realblit1_stim.txt" \
+    "$ROOT/../mame-gospel/trace/nearblit/vram.hex" \
+    "$ROOT/../mame-gospel/trace/nearblit/vram_postblit.hex" \
+    "$ROOT/sim/run_wolf_peak_fight_budget.sh" "$ROOT/sim/tb_wolf_peak_fight_budget.sv" \
+    "$ROOT/sim/traces/umk3_peak_fight_regs.txt" \
+    "$ROOT/sim/traces/umk3_peak_attract_regs.txt" \
+    "$ROOT/sim/traces/umk3_peak_bio_regs.txt" \
+    "$ROOT/sim/run_wolf_vram_aba_partial.sh" "$ROOT/sim/tb_wolf_vram_aba_partial.sv"
 }
 
 list_inputs() {

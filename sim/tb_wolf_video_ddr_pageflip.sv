@@ -69,7 +69,8 @@ module tb_wolf_video_ddr_pageflip;
     .V_ACT(VA), .V_FP(VF), .V_SYNC(VS), .V_BP(VB), .NCOL(HA+56),
     .FLIP_SETTLE_CYCLES(8), .FLIP_PREFETCH_LINES(1)
   ) u_dut (
-    .clk(clk), .rst(rst), .ce_pix(ce), .disp_row0(target_row), .wr_busy(wr_busy),
+    .clk(clk), .rst(rst), .ce_pix(ce), .disp_row0(target_row),
+    .wr_busy(wr_busy), .blit_busy(1'b0),
     .pal_raddr(s_paddr), .pal_rdata(s_pdata),
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
     .vid_r(s_r), .vid_g(s_g), .vid_b(s_b),

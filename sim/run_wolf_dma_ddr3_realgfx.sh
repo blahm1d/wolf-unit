@@ -8,11 +8,16 @@ cd "$(dirname "$0")/.."
 IVERILOG=/c/iverilog/bin/iverilog
 VVP=/c/iverilog/bin/vvp
 T="${TMPDIR:-/tmp}"
+STIM=sim/traces/wolf_dma_realblit1_stim.txt
+OUT=sim/build/wolf_dma_realblit1_ddr3_out.txt
 
 if [ ! -f sim/build/umk3_gfx.hex ]; then
   echo "sim/build/umk3_gfx.hex missing -- run: python sim/make_wolf_gfx_hex.py"
   exit 1
 fi
+
+mkdir -p sim/build
+[ -f "$STIM" ] || { echo "missing exact MAME stimulus: $STIM"; exit 1; }
 
 echo "== compile (32MB gfx preload takes a few seconds) =="
 "$IVERILOG" -g2012 -o "$T/tb_dma_ddr3_realgfx.vvp" \
@@ -21,7 +26,7 @@ echo "== compile (32MB gfx preload takes a few seconds) =="
 
 echo "== run real captured blit through the full DDR3 gfx path =="
 "$VVP" "$T/tb_dma_ddr3_realgfx.vvp" \
-  +STIM=sim/build/wolf_dma_realblit1_stim.txt +OUT=sim/build/wolf_dma_realblit1_ddr3_out.txt
+  "+STIM=$STIM" "+OUT=$OUT"
 
 echo "== diff vs MAME real captured post-blit VRAM =="
-python sim/diff_dma_out_vs_mame.py sim/build/wolf_dma_realblit1_ddr3_out.txt
+python sim/diff_dma_out_vs_mame.py "$OUT"

@@ -73,7 +73,8 @@ module tb_wolf_video_pageflip_seam;
     .H_ACT(HA), .H_FP(HF), .H_SYNC(HS), .H_BP(HB),
     .V_ACT(VA), .V_FP(VF), .V_SYNC(VS), .V_BP(VB), .NCOL(HA+56), .FLIP_SETTLE_CYCLES(8)
   ) u_dut (
-    .clk(clk), .rst(rst), .ce_pix(ce), .disp_row0(base), .wr_busy(1'b0),
+    .clk(clk), .rst(rst), .ce_pix(ce), .disp_row0(base),
+    .wr_busy(1'b0), .blit_busy(1'b0),
     .pal_raddr(s_paddr), .pal_rdata(s_pdata),
     .scan_req(sc_req), .scan_addr(sc_addr), .scan_data(sc_data), .scan_ack(sc_ack),
     .vid_r(s_r), .vid_g(s_g), .vid_b(s_b),

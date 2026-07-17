@@ -119,6 +119,14 @@ module tb_wolf_top_replay;
   logic [31:0] a_seed [0:14];
   logic [31:0] b_seed [0:14];
   logic [31:0] sp_seed, st_seed, pc_seed;
+  // wolf_dma register-file warm-seed (gi~31600 COMMAND-readback divergence investigation): MAME's
+  // m_dma_register[18] (mame-gospel/midway/midtunit_v.h:120) is plain device state, zero-filled ONCE at
+  // device_start (midtunit_v.cpp:59) and persisted thereafter (save_item, :214) -- exactly the same
+  // "warm since boot, cold on our rst" shape as the PIC seed above. top_capture.lua now dumps raw
+  // dma_r(i) i=0..15 (top_seed_dma.txt) at the SAME seed instant as top_seed_regs.txt. index 0 is
+  // dma_r's offset-0->1 ALIAS (reads back COMMAND, not the true LRSKIP content -- unobservable via any
+  // bus read, midtunit_v.cpp:638-645) so it is loaded but deliberately NOT forced below.
+  logic [15:0] dma_seed [0:15];
   localparam int NG = 50200;
   logic [31:0] g_pc [0:NG-1];
   logic [31:0] g_st [0:NG-1];
@@ -153,12 +161,41 @@ module tb_wolf_top_replay;
         for (int k=0;k<15;k++) v = $fscanf(gf," %h", g_a[k][ngold]);
         for (int k=0;k<15;k++) v = $fscanf(gf," %h", g_b[k][ngold]);
         v = $fscanf(gf," %h", g_sp[ngold]);
-        if (g_pc[ngold] != 32'hFFFFFFD0) ngold++;   // drop the phantom X1 vector-hi 16b half (see nadv() too)
+        // MAME's core re-reads the current FILL/PIXBLT opcode while ST.PBX=1
+        // to model restartable pixel-block continuations. This RTL keeps the
+        // opcode internally and executes the same operation as one multi-cycle
+        // instruction, so those bus reads have no RTL counterpart and are not
+        // instruction-boundary states suitable for this differential replay.
+        if (g_pc[ngold] != 32'hFFFFFFD0 && !g_st[ngold][ST_PBX_BIT])
+          ngold++;   // also drop the phantom X1 vector-hi 16b half (see nadv() too)
       end
     end
     $fclose(gf);
     $display("loaded: seed PC-reg=%08h ST=%08h SP=%08h ; golden instrs=%0d first=%08h",
              pc_seed, st_seed, sp_seed, ngold, g_pc[0]);
+
+    // wolf_dma regf[] warm-seed: "REG<i> <hex4>" lines, i=0..15, plus '#'-prefixed comment lines
+    // (top_capture.lua's file header) that a fixed two-token %s/%h scan would mis-parse -- read whole
+    // lines via $fgets/string and skip anything not matching "REG%d %h" exactly.
+    for (int i=0;i<16;i++) dma_seed[i] = 16'h0000;
+    begin
+      integer dfh; string dline; int didx; int dval; int dn2;
+      dfh = $fopen("build/top_seed_dma.txt","r");
+      if (dfh==0) begin $display("FATAL: no top_seed_dma.txt"); $finish; end
+      dn2 = 0;
+      while (!$feof(dfh)) begin
+        if ($fgets(dline, dfh)) begin
+          if (dline.len() > 0 && dline.substr(0,0) != "#") begin
+            if ($sscanf(dline, "REG%d %h", didx, dval) == 2 && didx>=0 && didx<=15) begin
+              dma_seed[didx] = dval[15:0]; dn2++;
+            end
+          end
+        end
+      end
+      $fclose(dfh);
+      $display("loaded: wolf_dma regf seed (%0d entries) REG1(COMMAND)=%04h REG12=%04h REG13=%04h",
+               dn2, dma_seed[1], dma_seed[12], dma_seed[13]);
+    end
 
     // ---- backdoor-load the REAL wolf_mem arrays (hierarchical, AFTER wolf_mem's own zero-init /
     // ROM $readmemh, which run in its own `initial` at time 0 with no delay). The #0 yields once so
@@ -191,6 +228,9 @@ module tb_wolf_top_replay;
   `define FB(i) force u_core.u_regfile.b_regs[i] = b_seed[i]
   `define RA(i) release u_core.u_regfile.a_regs[i]
   `define RB(i) release u_core.u_regfile.b_regs[i]
+  // wolf_dma regf[] warm-seed force/release (index 0 deliberately excluded -- see dma_seed comment).
+  `define FD(i) force u_sys.u_dma.regf[i] = dma_seed[i]
+  `define RD(i) release u_sys.u_dma.regf[i]
   bit seeded = 0;
   initial begin
     wait (rst==1'b0);
@@ -214,15 +254,17 @@ module tb_wolf_top_replay;
     force u_sys.pic_gate    = 1'b1;
     `FA(0);`FA(1);`FA(2);`FA(3);`FA(4);`FA(5);`FA(6);`FA(7);`FA(8);`FA(9);`FA(10);`FA(11);`FA(12);`FA(13);`FA(14);
     `FB(0);`FB(1);`FB(2);`FB(3);`FB(4);`FB(5);`FB(6);`FB(7);`FB(8);`FB(9);`FB(10);`FB(11);`FB(12);`FB(13);`FB(14);
-    $display("SEED injected @ first FETCH (A0=%08h A9=%08h B11=%08h SP=%08h ST=%08h)",
-             a_seed[0], a_seed[9], b_seed[11], sp_seed, st_seed);
+    `FD(1);`FD(2);`FD(3);`FD(4);`FD(5);`FD(6);`FD(7);`FD(8);`FD(9);`FD(10);`FD(11);`FD(12);`FD(13);`FD(14);`FD(15);
+    $display("SEED injected @ first FETCH (A0=%08h A9=%08h B11=%08h SP=%08h ST=%08h dma_regf1(COMMAND)=%04h)",
+             a_seed[0], a_seed[9], b_seed[11], sp_seed, st_seed, dma_seed[1]);
     repeat (2) @(posedge clk);
     release u_core.u_status_reg.st_q; release u_core.u_regfile.sp_q;
     release u_core.u_io_regs.io_reg[IO_IDX_INTENB];
     release u_sys.u_pic.stat; release u_sys.pic_cold; release u_sys.pic_gate;
     `RA(0);`RA(1);`RA(2);`RA(3);`RA(4);`RA(5);`RA(6);`RA(7);`RA(8);`RA(9);`RA(10);`RA(11);`RA(12);`RA(13);`RA(14);
     `RB(0);`RB(1);`RB(2);`RB(3);`RB(4);`RB(5);`RB(6);`RB(7);`RB(8);`RB(9);`RB(10);`RB(11);`RB(12);`RB(13);`RB(14);
-    $display("SEED released; running vs golden (real wolf_memsys + wolf_dcs_stub, PIC warm-seeded)");
+    `RD(1);`RD(2);`RD(3);`RD(4);`RD(5);`RD(6);`RD(7);`RD(8);`RD(9);`RD(10);`RD(11);`RD(12);`RD(13);`RD(14);`RD(15);
+    $display("SEED released; running vs golden (real wolf_memsys + wolf_dcs_stub, PIC + wolf_dma regf warm-seeded)");
   end
 
   // ---- ack-edge detector on the REAL request-valid interface (no custom mem FSM needed — wolf_memsys
@@ -331,6 +373,21 @@ module tb_wolf_top_replay;
       gi, pc_w, state_w, snd_stat_w, u_sys.u_pic.stat, io_touched, mem_addr, mem_we, ack_now);
     itr <= itr + 1;
   end
+
+  // The gi~31604 A0=0x01A0 divergence was root-caused this session with a temporary bus-level trace
+  // (now removed): wolf_dma/wolf_mem/wolf_memsys's DMA decode is FAITHFUL — the DMA-FSM's reg_rdata is
+  // bit-exact vs MAME (0x6002) at the ack cycle. The bug is upstream in tms34010_core.sv: mv_load_data
+  // (~line 1344-1368, feeding INSTR_MOVE_FIELD_LOAD/MOVE_OFF_LOAD/MOVE_ABS_LOAD's rf_wr_data) is a pure
+  // `always_comb` off the LIVE mem_rdata_eff with no capture register, but rf_wr_en (line ~1513) only
+  // fires a cycle later at state_q==CORE_WRITEBACK -- one cycle AFTER the mem_ack pulse that
+  // docs/architecture.md:178 defines as the sole "data valid" cycle. By CORE_WRITEBACK the bus has
+  // already moved on to the next fetch, so the register file captures stale/wrong data. Every OTHER
+  // memory-consuming path in this core (imm_lo_q/imm_hi_q, move_data_q, popped_pc_q/popped_st_q,
+  // pix_dest_q, fill_dest_q, pblt_src_pix_q/pblt_dst_pix_q, line_dest_q, drav_dest_q) latches
+  // mem_rdata_eff into a dedicated `_q` register AT the ack cycle -- this iclass is the one exception.
+  // NOT a wolf_dma/wolf_mem/wolf_memsys bug, NOT a harness gap -- a genuine tms34010_core defect,
+  // out of scope to fix in this TB session (belongs to rtl/tms34010's own disciplined workflow +
+  // regression suite). See this session's report for the full evidence trail.
 
   integer rbad;
   logic [31:0] op_pc_q = 32'hFFFFFFFF;   // PC of the PREVIOUS opcode fetch = the CULPRIT of a state diff
@@ -454,7 +511,12 @@ module tb_wolf_top_replay;
     if (n_real==0 && !diverged)
       $display("RESULT: PASS — the REAL wolf_memsys (wolf_mem decode + wolf_dma + wolf_pic) + wolf_dcs_stub are FAITHFUL to MAME across the whole window, incl. the FFB5A310 DCS poll and the X1-interrupt dispatch transition — remaining diffs are ALL io/video harness gaps.");
     else if (diverged)
-      $display("RESULT: stopped at an unrealigned PC split @read#%0d (real control-flow bug in the memsys/peripheral glue).", gi);
+      // gi~31604 root-caused this session (see file header + the A0=0x01A0 comment above the resync
+      // logic): wolf_mem/wolf_dma/wolf_memsys's DMA decode is bit-exact vs MAME at the ack cycle --
+      // the actual bug is a tms34010_core.sv writeback-timing defect (mv_load_data, ~line 1344-1368),
+      // NOT the memsys/peripheral glue. Left generic below since a DIFFERENT unrelated split could
+      // still land here in a future run; check the culprit PC before assuming it's the same bug.
+      $display("RESULT: stopped at an unrealigned PC split @read#%0d (real control-flow bug -- root-cause it, don't assume memsys/peripheral glue).", gi);
     else
       $display("RESULT: %0d REAL divergences remain (culprit PCs above) + %0d io-gaps.", n_real, n_io);
     $display("=====================================================================");

@@ -39,13 +39,18 @@ module wolf_pic (
 );
 
     // --- §3 response ROM: the 16 m_data[] entries (F6..2B), % 16 ------------
-    logic [7:0] pic_rom [0:15];
-    initial begin
-        pic_rom[ 0] = 8'hF6; pic_rom[ 1] = 8'h9A; pic_rom[ 2] = 8'h01; pic_rom[ 3] = 8'hDB;
-        pic_rom[ 4] = 8'h09; pic_rom[ 5] = 8'h25; pic_rom[ 6] = 8'h08; pic_rom[ 7] = 8'hB4;
-        pic_rom[ 8] = 8'h60; pic_rom[ 9] = 8'h6C; pic_rom[10] = 8'h17; pic_rom[11] = 8'h02;
-        pic_rom[12] = 8'h0E; pic_rom[13] = 8'h4A; pic_rom[14] = 8'h1E; pic_rom[15] = 8'h2B;
-    end
+    function automatic logic [7:0] pic_byte(input logic [3:0] a);
+        case (a)
+            4'h0: pic_byte = 8'hF6; 4'h1: pic_byte = 8'h9A;
+            4'h2: pic_byte = 8'h01; 4'h3: pic_byte = 8'hDB;
+            4'h4: pic_byte = 8'h09; 4'h5: pic_byte = 8'h25;
+            4'h6: pic_byte = 8'h08; 4'h7: pic_byte = 8'hB4;
+            4'h8: pic_byte = 8'h60; 4'h9: pic_byte = 8'h6C;
+            4'hA: pic_byte = 8'h17; 4'hB: pic_byte = 8'h02;
+            4'hC: pic_byte = 8'h0E; 4'hD: pic_byte = 8'h4A;
+            4'hE: pic_byte = 8'h1E; default: pic_byte = 8'h2B;
+        endcase
+    endfunction
 
     logic [7:0] buff;   // m_buff  (response latch)
     logic [3:0] idx;    // m_idx   (mod 16 -> 4 bits wraps naturally)
@@ -71,7 +76,7 @@ module wolf_pic (
                     if (cmd_data[3:0] != 4'd0)
                         buff <= {4'h0, cmd_data[3:0]};        // self-test echo (1F/0F -> 0F)
                     else begin
-                        buff <= pic_rom[idx];                 // clock out next response byte
+                        buff <= pic_byte(idx);                // clock out next response byte
                         idx  <= idx + 4'd1;                   // m_idx++ % 16 (4-bit wrap)
                     end
                 end

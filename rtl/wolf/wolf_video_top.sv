@@ -34,7 +34,8 @@ module wolf_video_top
   input  logic        ce_pix,
   input  logic        raster_vblank_start, // TMS34010 VSBLNK edge; phase-locks hardware scanout
   input  logic [FB_ADDR_W-1:0] disp_row0,   // 34010 DPYADR-derived display base row
-  input  logic        wr_busy,              // VRAM write path draining -> gate the double-buffer flip
+  input  logic        wr_busy,              // VRAM write path draining
+  input  logic        blit_busy,            // DMA is still producing the page, including write-free gaps
   // palette read (15-bit index -> xRGB1555, to the emu's palette BRAM; 1-clk registered)
   output logic [14:0] pal_raddr,
   input  logic [15:0] pal_rdata,
@@ -51,6 +52,9 @@ module wolf_video_top
   // wolf_video <-> yunit_scanline per-pixel VRAM read
   logic [FB_ADDR_W-1:0] vram_raddr, active_row0; logic [15:0] vram_rdata;
   logic vblank_i;
+  // The write queue can drain between transparent/skipped spans while wolf_dma
+  // is still painting the page. Publication is safe only after both are idle.
+  wire render_busy = (wr_busy === 1'b1) || (blit_busy === 1'b1);
 
   wolf_video #(
     .H_ACT(H_ACT), .H_FP(H_FP), .H_SYNC(H_SYNC), .H_BP(H_BP),
@@ -59,7 +63,7 @@ module wolf_video_top
     .FLIP_PREFETCH_LINES(FLIP_PREFETCH_LINES), .USE_TMS_RASTER_SYNC(USE_TMS_RASTER_SYNC)
   ) u_video (
     .clk(clk), .rst(rst), .ce_pix(ce_pix), .raster_vblank_start(raster_vblank_start),
-    .disp_row0(disp_row0), .wr_busy(wr_busy),
+    .disp_row0(disp_row0), .wr_busy(render_busy),
     .active_row0(active_row0), .vram_raddr(vram_raddr), .vram_rdata(vram_rdata),
     .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
     .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),

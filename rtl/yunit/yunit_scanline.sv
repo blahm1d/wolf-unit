@@ -28,8 +28,7 @@ module yunit_scanline #(
   wire [ROWW-1:0] req_row = vram_raddr[FB_ADDR_W-1:9];
   wire [8:0]      req_col = vram_raddr[8:0];
 
-  (* ramstyle = "no_rw_check" *) logic [15:0] lb0 [0:511];
-  (* ramstyle = "no_rw_check" *) logic [15:0] lb1 [0:511];
+  (* ramstyle = "no_rw_check, M10K" *) logic [15:0] lb [0:1023];
   logic disp_sel;
   logic [ROWW-1:0] disp_row;   // (declared before sel_now: Questa/Quartus need decl-before-use)
   // Select the buffer COMBINATIONALLY: if the raster row has already advanced past disp_row
@@ -39,7 +38,7 @@ module yunit_scanline #(
   // ce_pix-gated read: advance the readout once per pixel, exactly like the BRAM model that
   // yunit_video's 3-stage (vram_rdata -> pal_rdata -> vid) pipeline was validated against.
   // An every-clk read collapses the pipeline and shifts color vs de by ~2 pixels.
-  always_ff @(posedge clk) if (ce_pix) vram_rdata <= sel_now ? lb1[req_col] : lb0[req_col];
+  always_ff @(posedge clk) if (ce_pix) vram_rdata <= lb[{sel_now, req_col}];
 
   // which row each buffer currently holds (+ valid)
   logic [ROWW-1:0] buf_row [0:1]; logic buf_valid [0:1];
@@ -80,7 +79,7 @@ module yunit_scanline #(
           else if (load_stale) begin tgt_sel<=~disp_sel; tgt_row<=next_row; li<=9'd0; loading<=1'b1; end
         end else begin
           if (scan_req && scan_ack) begin
-            if (tgt_sel) lb1[li] <= scan_data; else lb0[li] <= scan_data;
+            lb[{tgt_sel, li}] <= scan_data;
             scan_req <= 1'b0;
             if (li == NCOL-1) begin loading<=1'b0; buf_row[tgt_sel]<=tgt_row; buf_valid[tgt_sel]<=1'b1; end
             else li <= li + 9'd1;

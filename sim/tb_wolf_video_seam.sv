@@ -44,7 +44,8 @@ module tb_wolf_video_seam;
   // NCOL must cover [COL_TAP, COL_TAP+HA) -- default COL_TAP=56 (both u_ref/u_dut use the
   // module default), so 16 alone (pre-COL_TAP bandwidth choice) undershoots the prefetch.
   wolf_video_top #(.H_ACT(HA),.H_FP(HF),.H_SYNC(HS),.H_BP(HB),.V_ACT(VA),.V_FP(VF),.V_SYNC(VS),.V_BP(VB),.NCOL(HA+56)) u_dut (
-    .clk(clk),.rst(rst),.ce_pix(ce),.disp_row0(base),.pal_raddr(s_paddr),.pal_rdata(s_pdata),
+    .clk(clk),.rst(rst),.ce_pix(ce),.disp_row0(base),.wr_busy(1'b0),.blit_busy(1'b0),
+    .pal_raddr(s_paddr),.pal_rdata(s_pdata),
     .scan_req(sc_req),.scan_addr(sc_addr),.scan_data(sc_data),.scan_ack(sc_ack),
     .vid_r(sR),.vid_g(sG),.vid_b(sB),.hsync(s_hs),.vsync(s_vs),.hblank(s_hb),.vblank(s_vb),.de(s_de),.vblank_irq(s_vi));
   sdram_model #(.AW(18),.LATENCY(2)) u_vram (
