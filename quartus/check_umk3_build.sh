@@ -2,10 +2,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-MRA="$ROOT/releases/Ultimate Mortal Kombat 3.mra"
+OUTNAME="${OUTNAME:-Arcade-UMK3_Q256_SCANFIX}"
+QOUT="${QOUT:-output_files/q256_scanfix}"
+MRA="${MRA:-$ROOT/releases/Arcade-UMK3_Q256_SCANFIX.mra}"
 CORE="$ROOT/build_syn/smashtv_core.v"
-RBF="$ROOT/releases/Arcade-UMK3.rbf"
-RAW_RBF="$ROOT/output_files/Arcade-SmashTV.rbf"
+RBF="$ROOT/releases/$OUTNAME.rbf"
+RAW_RBF="$ROOT/$QOUT/Arcade-SmashTV.rbf"
 MAP_LOG="$ROOT/build_syn/hw_map.log"
 FIT_LOG="$ROOT/build_syn/hw_fit.log"
 STA_LOG="$ROOT/build_syn/hw_sta.log"
@@ -57,11 +59,11 @@ except Exception as exc:
     raise SystemExit(1)
 
 indexes = sorted(int(node.attrib["index"]) for node in root.findall("rom"))
-if indexes != [0, 1]:
-    print(f"FAIL: expected MRA ROM indexes [0, 1], found {indexes}", file=sys.stderr)
+if indexes != [0, 1, 2]:
+    print(f"FAIL: expected MRA ROM indexes [0, 1, 2], found {indexes}", file=sys.stderr)
     raise SystemExit(1)
-if root.findtext("rbf") != "Arcade-UMK3":
-    print("FAIL: MRA rbf name must be Arcade-UMK3", file=sys.stderr)
+if root.findtext("rbf") != "Arcade-UMK3_Q256_SCANFIX":
+    print("FAIL: MRA rbf name must be Arcade-UMK3_Q256_SCANFIX", file=sys.stderr)
     raise SystemExit(1)
 
 expected = {
@@ -91,6 +93,12 @@ expected = {
         ("umk-u111.bin", "a87523c8"),
         ("umk-u110.bin", "0038f205"),
     ],
+    2: [
+        ("l2.0_mortal_kombat_3_u2_ultimate.u2", "3838cfe5"),
+        ("l1_mortal_kombat_3_u3_music_spch.u3", "856fe411"),
+        ("l1_mortal_kombat_3_u4_music_spch.u4", "428a406f"),
+        ("l1_mortal_kombat_3_u5_music_spch.u5", "3b98a09f"),
+    ],
 }
 for rom in root.findall("rom"):
     index = int(rom.attrib["index"])
@@ -118,7 +126,7 @@ if grep -Eq "^[[:space:]]*assign[[:space:]]+gfx_dl_ack[[:space:]]*=[[:space:]]*1
   fail "generated core contains tied-low gfx_dl_ack fallback"
 fi
 
-[ -s "$RBF" ] || fail "expected releases/Arcade-UMK3.rbf is missing or empty"
+[ -s "$RBF" ] || fail "expected releases/$OUTNAME.rbf is missing or empty"
 [ -s "$RAW_RBF" ] || fail "Quartus assembler RBF is missing or empty"
 cmp -s "$RBF" "$RAW_RBF" || fail "release RBF does not match Quartus assembler output"
 

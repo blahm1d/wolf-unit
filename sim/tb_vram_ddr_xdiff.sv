@@ -10,7 +10,7 @@
 `timescale 1ns/1ps
 `default_nettype none
 module tb_vram_ddr_xdiff;
-    localparam int VRAMW = 32'h40000;
+    localparam int VRAMW = 32'h80000;
     localparam [28:0] DDRB = 29'h6400000;
 
     reg clk = 0; always #5 clk = ~clk;
@@ -25,15 +25,16 @@ module tb_vram_ddr_xdiff;
     reg         videobank = 0;
     reg  [15:0] dma_palette = 0;
     reg         fb_we = 0;
-    reg  [17:0] fb_addr = 0;
+    reg  [18:0] fb_addr = 0;
     reg  [15:0] fb_wdata = 0;
     reg         erase_start = 0;
     reg  [8:0]  erase_row0 = 0;
     reg  [9:0]  erase_lines = 0;
-    reg  [7:0]  cfg_busy = 8'd2, cfg_rlat = 8'd3;
+    reg  [11:0] cfg_busy = 12'd2;
+    reg  [7:0]  cfg_rlat = 8'd3;
     reg  [7:0]  cfg_maxburst = 8'd0, cfg_gapevery = 8'd0;   // 0/0 = gapless (old); set to model real f2sdram
     reg         cfg_ignore_be = 1'b0;                       // 1 = model silicon that drops per-byte BE on 1-beat writes
-    reg  [7:0]  cfg_write_lat = 8'd0;                        // >0 = model POSTED writes (accepted before committed)
+    reg  [11:0] cfg_write_lat = 12'd0;                       // >0 = model POSTED writes (accepted before committed)
 
     // ---- SDRAM golden: vram_sdram_top <-> sdram_model ----
     wire [31:0] s_rdata; wire s_done, s_fb_ack, s_erase_busy;
@@ -45,7 +46,7 @@ module tb_vram_ddr_xdiff;
         .videobank(videobank), .dma_palette(dma_palette), .rdata(s_rdata), .done(s_done),
         .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(s_fb_ack),
         .erase_start(erase_start), .erase_row0(erase_row0), .erase_lines(erase_lines), .erase_busy(s_erase_busy),
-        .scan_req(1'b0), .scan_addr(18'd0), .scan_data(s_scan_data), .scan_ack(s_scan_ack),
+        .scan_req(1'b0), .scan_addr(19'd0), .scan_data(s_scan_data), .scan_ack(s_scan_ack),
         .sd_addr(s_sd_addr), .sd_din(s_sd_din), .sd_be(s_sd_be), .sd_rd(s_sd_rd), .sd_wr(s_sd_wr),
         .sd_dout(s_sd_dout), .sd_ack(s_sd_ack) );
     sdram_model #(.AW(21), .LATENCY(3)) u_sdr (
@@ -55,7 +56,7 @@ module tb_vram_ddr_xdiff;
     // ---- DDR3: stv_vram_ddr_top <-> ddr3_avalon_model ----
     wire [31:0] d_rdata; wire d_done, d_fb_ack, d_wr_busy, d_erase_busy;
     wire [15:0] d_scan_data; wire d_scan_ack;
-    reg  d_scan_req = 0; reg [17:0] d_scan_addr = 0;
+    reg  d_scan_req = 0; reg [18:0] d_scan_addr = 0;
     wire [28:0] d_addr; wire [7:0] d_burst; wire d_rd, d_we; wire [63:0] d_din; wire [7:0] d_be;
     wire d_busy; wire [63:0] d_dout; wire d_dout_ready; wire [31:0] d_err;
     stv_vram_ddr_top #(.VRAMW(VRAMW), .VRAM_DDR_BASE(DDRB)) u_ddr (
@@ -68,7 +69,7 @@ module tb_vram_ddr_xdiff;
         .ddram_addr(d_addr), .ddram_burstcnt(d_burst), .ddram_rd(d_rd), .ddram_we(d_we),
         .ddram_din(d_din), .ddram_be(d_be),
         .ddram_busy(d_busy), .ddram_dout(d_dout), .ddram_dout_ready(d_dout_ready) );
-    ddr3_avalon_model #(.BASE(DDRB), .SW(18)) u_ddrm (
+    ddr3_avalon_model #(.BASE(DDRB), .SW(18), .CFG_W(12)) u_ddrm (
         .clk(clk), .rst(sdram_por), .addr(d_addr), .burstcnt(d_burst), .rd(d_rd), .we(d_we),
         .din(d_din), .be(d_be), .busy(d_busy), .dout(d_dout), .dout_ready(d_dout_ready),
         .cfg_busy(cfg_busy), .cfg_rlat(cfg_rlat),
@@ -77,6 +78,7 @@ module tb_vram_ddr_xdiff;
 
     integer tb_err = 0;
     integer c_burst_count = 0, burst_before = 0, burst_guard_block_cycles = 0;
+    integer scan_wait = 0, burst_mark = 0, hidden_writes = 0;
     reg c_burst_q = 0;
     always @(posedge clk) begin
         c_burst_q <= u_ddr.c_is_burst;
@@ -116,7 +118,7 @@ module tb_vram_ddr_xdiff;
         end
     endtask
 
-    task fb_write(input [17:0] a, input [15:0] d);
+    task fb_write(input [18:0] a, input [15:0] d);
         begin
             @(negedge clk); fb_addr=a; fb_wdata=d; fb_we=1;
             @(negedge clk); fb_we=0;
@@ -146,11 +148,11 @@ module tb_vram_ddr_xdiff;
     endtask
 
     // direct backing-memory cross-diff for one entry (packing-aware)
-    task chk_entry(input [17:0] e);
+    task chk_entry(input [18:0] e);
         reg [15:0] sv, dv; reg [63:0] beat;
         begin
             sv   = u_sdr.mem[e];
-            beat = u_ddrm.mem[e[17:2]];         // beat = entry>>2 (window-local index == entry>>2 since offset math matches)
+            beat = u_ddrm.mem[e[18:2]];         // beat = entry>>2 (window-local index == entry>>2 since offset math matches)
             case (e[1:0])
                 2'd0: dv = beat[15:0];
                 2'd1: dv = beat[31:16];
@@ -166,10 +168,10 @@ module tb_vram_ddr_xdiff;
 
     // DDR3-direct entry check against an EXPLICIT expected value (golden-independent — used after a
     // core-rst pulse, which resets the golden's SDRAM model but NOT the DDR3 agent/mem on sdram_por).
-    task chk_entry_val(input [17:0] e, input [15:0] expv);
+    task chk_entry_val(input [18:0] e, input [15:0] expv);
         reg [15:0] dv; reg [63:0] beat;
         begin
-            beat = u_ddrm.mem[e[17:2]];
+            beat = u_ddrm.mem[e[18:2]];
             case (e[1:0])
                 2'd0: dv = beat[15:0];  2'd1: dv = beat[31:16];
                 2'd2: dv = beat[47:32]; default: dv = beat[63:48];
@@ -214,8 +216,8 @@ module tb_vram_ddr_xdiff;
 
     // scanout read via the DDR3 burst-cache; compare to the golden VRAM (u_sdr.mem[entry])
     integer sc; reg scan_wedged;
-    task scan_row(input [8:0] row, input integer ncol);
-        reg [17:0] e; reg [15:0] got, exp; integer g;
+    task scan_row(input [9:0] row, input integer ncol);
+        reg [18:0] e; reg [15:0] got, exp; integer g;
         begin
             for (sc=0; sc<ncol && !scan_wedged; sc=sc+1) begin
                 e = {row, sc[8:0]};
@@ -269,6 +271,68 @@ module tb_vram_ddr_xdiff;
             end
             @(negedge clk); d_scan_req=1'b0;
             repeat (4) @(negedge clk);
+        end
+    endtask
+
+    task scan_one_timed(input [9:0] row, input [8:0] col,
+                        input integer max_cycles, output integer cycles);
+        reg [18:0] e; reg [15:0] got, exp;
+        begin
+            e = {row, col};
+            @(negedge clk); d_scan_addr = e; d_scan_req = 1;
+            cycles = 0;
+            while (!d_scan_ack && cycles < max_cycles) begin
+                @(posedge clk); cycles = cycles + 1;
+            end
+            if (!d_scan_ack) begin
+                tb_err=tb_err+1;
+                $display("[xdiff] TIMED SCAN WEDGE row=%0d col=%0d after %0d cycles",
+                         row, col, cycles);
+            end else begin
+                got = d_scan_data; exp = u_sdr.mem[e];
+                if (got !== exp) begin
+                    tb_err=tb_err+1;
+                    $display("[xdiff] TIMED SCAN MISMATCH row=%0d col=%0d: golden=%h ddr-scan=%h wait=%0d",
+                             row, col, exp, got, cycles);
+                end
+            end
+            @(negedge clk); d_scan_req = 0;
+        end
+    endtask
+
+    // Force a two-beat C burst across a 256-row boundary and verify that both endpoint
+    // regions are guarded. A 32-beat hardware burst cannot cross more than one boundary.
+    task boundary_burst_guard(input [18:0] first_entry,
+                              input [1:0] page_lo, input [1:0] page_hi,
+                              input [18:0] blocker_entry);
+        integer n, mark, wait_cycles;
+        reg [18:0] second_entry;
+        begin
+            repeat (2100) @(negedge clk);              // start with all four guards expired
+            cfg_write_lat=12'd1800; cfg_busy=8'd200; mark=c_burst_count;
+            second_entry=first_entry+19'd4;
+            // Occupy C with a singleton while the boundary pair accumulates in its FIFO.
+            for (n=0;n<4;n=n+1) fb_write(blocker_entry+n[18:0],16'hA900+n[15:0]);
+            for (n=0;n<8;n=n+1) fb_write(first_entry+n[18:0],16'hC000+n[15:0]);
+            fb_drain(); cfg_busy=8'd2;
+            if (c_burst_count <= mark) begin
+                tb_err=tb_err+1;
+                $display("[xdiff] BOUNDARY-PAGE BURST SETUP ERROR: entry=%h did not produce C_BURST",first_entry);
+            end
+            if (!(|u_ddr.scan_page_guard[page_lo]) || !(|u_ddr.scan_page_guard[page_hi])) begin
+                tb_err=tb_err+1;
+                $display("[xdiff] BOUNDARY-PAGE GUARD ERROR: entry=%h guards=%h/%h pages=%0d/%0d",
+                         first_entry,u_ddr.scan_page_guard[page_lo],u_ddr.scan_page_guard[page_hi],
+                         page_lo,page_hi);
+            end
+            // The burst tail is the first beat in the second region and remains posted. Read it
+            // through scanout so an omitted endpoint guard returns an actual stale pixel.
+            scan_one_timed(second_entry[18:9],second_entry[8:0],3500,wait_cycles);
+            if (wait_cycles < 1900) begin
+                tb_err=tb_err+1;
+                $display("[xdiff] BOUNDARY-PAGE SCAN ERROR: second region waited only %0d cycles",wait_cycles);
+            end
+            cfg_write_lat=12'd0;
         end
     endtask
 
@@ -463,10 +527,190 @@ module tb_vram_ddr_xdiff;
         $display("[xdiff] warm-row write invalidation: checked (errors so far=%0d)",tb_err);
         cfg_write_lat=8'd0;
 
+        // ---- POSTED WRITE VS COLD ROW FILL ---------------------------------------------------
+        // A write-start invalidation is not sufficient when the bridge accepts C's write before
+        // it lands in DDR.  A cold scan fill launched inside that posting window must not cache
+        // the old row and then remain valid after the write eventually lands.
+        for (i=0;i<128;i=i+1) begin
+            u_ddrm.mem[(13<<7)+i]={4{16'h7200+i[15:0]}};
+            u_sdr.mem[(13<<9)+(i<<2)+0]=16'h7200+i[15:0];
+            u_sdr.mem[(13<<9)+(i<<2)+1]=16'h7200+i[15:0];
+            u_sdr.mem[(13<<9)+(i<<2)+2]=16'h7200+i[15:0];
+            u_sdr.mem[(13<<9)+(i<<2)+3]=16'h7200+i[15:0];
+        end
+        cfg_write_lat=12'd1800; cfg_rlat=8'd6; cfg_maxburst=8'd32; cfg_gapevery=8'd0;
+        fb_write({9'd13,9'd1},16'h7E13); fb_drain();
+        if (!u_ddrm.pw_v) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] POSTED-SCAN GATE ERROR: write landed before the overlap probe");
+        end
+        scan_one_timed(9'd13,9'd1,3500,scan_wait);
+        if (scan_wait < 1900) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] POSTED-SCAN GUARD ERROR: partial-C row fill waited only %0d cycles",scan_wait);
+        end
+        $display("[xdiff] posted-write cold-row coherence: checked (errors so far=%0d)",tb_err);
+        cfg_write_lat=8'd0; cfg_rlat=8'd6;
+
+        // A-side CPU writes use the same posted bridge but bypass C's framebuffer FIFO. Prove
+        // that their accepted full-beat RMW write also protects a cold scan fill of that page.
+        for (i=0;i<128;i=i+1) begin
+            u_ddrm.mem[(15<<7)+i]={4{16'h7300+i[15:0]}};
+            u_sdr.mem[(15<<9)+(i<<2)+0]=16'h7300+i[15:0];
+            u_sdr.mem[(15<<9)+(i<<2)+1]=16'h7300+i[15:0];
+            u_sdr.mem[(15<<9)+(i<<2)+2]=16'h7300+i[15:0];
+            u_sdr.mem[(15<<9)+(i<<2)+3]=16'h7300+i[15:0];
+        end
+        cfg_write_lat=8'd255;
+        cpu_op(1'b1,28'h00F00,4'd8,6'd8,32'h000000A5,1'b0,16'h0000);
+        if (!u_ddrm.pw_v) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] POSTED-SCAN A-SIDE SETUP ERROR: write landed before the overlap probe");
+        end
+        scan_one_timed(9'd15,9'd1,3500,scan_wait);
+        if (scan_wait < 1900) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] POSTED-SCAN A-SIDE ERROR: row fill waited only %0d cycles",scan_wait);
+        end
+        $display("[xdiff] A-side posted-write scan coherence: checked (errors so far=%0d)",tb_err);
+        cfg_write_lat=8'd0;
+
+        // Full consecutive framebuffer beats take C's Avalon burst path. The last beat remains
+        // posted in the oracle, so scan col 8 specifically probes data from that burst tail.
+        cfg_write_lat=8'd255; cfg_busy=8'd200; burst_mark=c_burst_count;
+        // Occupy C with a singleton while the three-beat row-16 run accumulates behind it.
+        for (i=0;i<4;i=i+1) fb_write(18'h2200+i[17:0],16'hA800+i[15:0]);
+        for (i=0;i<12;i=i+1) fb_write({9'd16,i[8:0]},16'hB000+i[15:0]);
+        fb_drain();
+        cfg_busy=8'd2;
+        if (c_burst_count <= burst_mark) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] POSTED-SCAN BURST SETUP ERROR: stimulus did not produce C_BURST");
+        end
+        scan_one_timed(9'd16,9'd8,3500,scan_wait);
+        if (scan_wait < 1900) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] POSTED-SCAN BURST ERROR: row fill waited only %0d cycles",scan_wait);
+        end
+        $display("[xdiff] C-burst posted-write scan coherence: checked (errors so far=%0d)",tb_err);
+        cfg_write_lat=8'd0;
+
+        // Wolf's 19-bit framebuffer exposes four 256-row regions. Exercise every boundary so
+        // bit 16 can neither alias upper workspace rows onto the display pages nor drop a page.
+        boundary_burst_guard(19'h1FFFC,2'd0,2'd1,19'h70000); // rows 255 -> 256
+        boundary_burst_guard(19'h3FFFC,2'd1,2'd2,19'h02000); // rows 511 -> 512
+        boundary_burst_guard(19'h5FFFC,2'd2,2'd3,19'h03000); // rows 767 -> 768
+        $display("[xdiff] four-region boundary decode: checked (errors so far=%0d)",tb_err);
+
+        // Alternating-page traffic is the reason this is not one global timer. Let page 0's
+        // timer expire while every hidden-page write refreshes page 1, then prove page 0 scans
+        // immediately. A global OR guard starves this request and is killed by the mutation gate.
+        u_ddrm.mem[(14<<7)]={4{16'h7400}};
+        u_sdr.mem[(14<<9)+0]=16'h7400; u_sdr.mem[(14<<9)+1]=16'h7400;
+        u_sdr.mem[(14<<9)+2]=16'h7400; u_sdr.mem[(14<<9)+3]=16'h7400;
+        cfg_write_lat=8'd255;
+        fb_write({9'd14,9'd1},16'h74E1); fb_drain();
+        hidden_writes=0;
+        while ((|u_ddr.scan_page_guard[0]) && hidden_writes < 512) begin
+            fb_write({9'd270,hidden_writes[8:0]},16'h7600+hidden_writes[15:0]);
+            fb_drain();
+            hidden_writes=hidden_writes+1;
+        end
+        if (|u_ddr.scan_page_guard[0]) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] CROSS-PAGE SCAN ERROR: visible-page guard did not expire after %0d hidden writes",hidden_writes);
+        end
+        if (!(|u_ddr.scan_page_guard[1])) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] CROSS-PAGE SCAN ERROR: hidden-page traffic did not retain its own guard");
+        end
+        scan_one_timed(9'd14,9'd1,1000,scan_wait);
+        if (scan_wait >= 1000) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] CROSS-PAGE SCAN STARVATION: visible page waited %0d cycles",scan_wait);
+        end
+        $display("[xdiff] independent framebuffer-page scan guards: checked (errors so far=%0d)",tb_err);
+        cfg_write_lat=8'd0;
+
+        // Upper-half workspace traffic must also be independent of the displayed pages. These
+        // cases catch the old one-bit decode that aliased region 2->0 and region 3->1.
+        cfg_write_lat=8'd255;
+        fb_write({10'd14,9'd1},16'h74E2); fb_drain();
+        hidden_writes=0;
+        while ((|u_ddr.scan_page_guard[0]) && hidden_writes < 512) begin
+            fb_write({10'd526,hidden_writes[8:0]},16'h7700+hidden_writes[15:0]);
+            fb_drain(); hidden_writes=hidden_writes+1;
+        end
+        if ((|u_ddr.scan_page_guard[0]) || !(|u_ddr.scan_page_guard[2])) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] UPPER-PAGE ALIAS ERROR: region2 traffic guards p0=%h p2=%h",
+                     u_ddr.scan_page_guard[0],u_ddr.scan_page_guard[2]);
+        end
+        scan_one_timed(10'd14,9'd1,1000,scan_wait);
+        if (scan_wait >= 1000) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] UPPER-PAGE SCAN STARVATION: region2 held display page 0");
+        end
+
+        for (i=0;i<128;i=i+1) begin
+            u_ddrm.mem[(300<<7)+i]={4{16'h7800+i[15:0]}};
+            u_sdr.mem[(300<<9)+(i<<2)+0]=16'h7800+i[15:0];
+            u_sdr.mem[(300<<9)+(i<<2)+1]=16'h7800+i[15:0];
+            u_sdr.mem[(300<<9)+(i<<2)+2]=16'h7800+i[15:0];
+            u_sdr.mem[(300<<9)+(i<<2)+3]=16'h7800+i[15:0];
+        end
+        fb_write({10'd300,9'd1},16'h78E1); fb_drain();
+        hidden_writes=0;
+        while ((|u_ddr.scan_page_guard[1]) && hidden_writes < 512) begin
+            fb_write({10'd782,hidden_writes[8:0]},16'h7900+hidden_writes[15:0]);
+            fb_drain(); hidden_writes=hidden_writes+1;
+        end
+        if ((|u_ddr.scan_page_guard[1]) || !(|u_ddr.scan_page_guard[3])) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] UPPER-PAGE ALIAS ERROR: region3 traffic guards p1=%h p3=%h",
+                     u_ddr.scan_page_guard[1],u_ddr.scan_page_guard[3]);
+        end
+        scan_one_timed(10'd300,9'd1,1000,scan_wait);
+        if (scan_wait >= 1000) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] UPPER-PAGE SCAN STARVATION: region3 held display page 1");
+        end
+        $display("[xdiff] upper-workspace page isolation: checked (errors so far=%0d)",tb_err);
+        cfg_write_lat=8'd0;
+
         // ---- PAGE-FLIP RETARGET: a row fill may span the vblank request reset ------------------
         cfg_maxburst = 8'd32; cfg_gapevery = 8'd7;
         scan_retarget_mid_fill;
         $display("[xdiff] scan retarget coherence: checked (errors so far=%0d)", tb_err);
+
+        // The DDR agent survives a core reset. Arm both scan guards on reset so an accepted write
+        // still pending in the agent cannot leak stale data into the first post-reset cold fill.
+        for (i=0;i<128;i=i+1) begin
+            u_ddrm.mem[(17<<7)+i]={4{16'h7500+i[15:0]}};
+            u_sdr.mem[(17<<9)+(i<<2)+0]=16'h7500+i[15:0];
+            u_sdr.mem[(17<<9)+(i<<2)+1]=16'h7500+i[15:0];
+            u_sdr.mem[(17<<9)+(i<<2)+2]=16'h7500+i[15:0];
+            u_sdr.mem[(17<<9)+(i<<2)+3]=16'h7500+i[15:0];
+        end
+        cfg_write_lat=12'd1800; cfg_busy=12'd2500; cfg_gapevery=8'd0;
+        // A full beat takes C's direct write path. Reset L2 while the persistent agent is still
+        // holding that write against bridge backpressure, before it has been accepted or posted.
+        fb_write({10'd17,9'd0},16'h7500); fb_write({10'd17,9'd1},16'h75E1);
+        fb_write({10'd17,9'd2},16'h7502); fb_write({10'd17,9'd3},16'h7503);
+        wait (u_ddr.c_start && u_ddr.c_wr && u_ddr.tst_busy);
+        @(negedge clk); rst=1'b1; @(negedge clk); @(negedge clk); rst=1'b0;
+        wait (!u_ddr.tst_busy); cfg_busy=12'd2;
+        if (!u_ddrm.pw_v) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] RESET-POSTED-SCAN SETUP ERROR: orphaned write was not posted");
+        end
+        scan_one_timed(9'd17,9'd1,3500,scan_wait);
+        if (scan_wait < 1900) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] RESET-ORPHAN GUARD ERROR: post-reset row fill waited only %0d cycles",scan_wait);
+        end
+        $display("[xdiff] reset-overlap posted-write scan coherence: checked (errors so far=%0d)",tb_err);
+        cfg_write_lat=8'd0;
 
         // ---- RESET-MID-RMW: core rst pulse while the agent (sdram_por) drains a scanout burst ----
         // Must be LAST: the rst pulse resets the golden's SDRAM model, so only DDR3-direct checks

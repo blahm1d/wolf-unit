@@ -24,7 +24,8 @@
 module ddr3_avalon_model #(
     parameter [28:0] BASE = 29'h6400000,   // VRAM DDR window base (must match the agent), byte 0x32000000
     parameter integer SW  = 18,            // window size = 2^SW beats (256K beats = 2 MB)
-    parameter integer INIT_MEM = 1         // disable when a testbench supplies its own pattern
+    parameter integer INIT_MEM = 1,        // disable when a testbench supplies its own pattern
+    parameter integer CFG_W = 8            // widen in focused tests that outlast production guards
 )(
     input             clk,
     input             rst,             // models f2sdram_safe_terminator draining/reset on sdram_por
@@ -39,7 +40,7 @@ module ddr3_avalon_model #(
     output reg [63:0] dout,
     output reg        dout_ready,
     // ---- runtime config + violation counter ----
-    input      [ 7:0] cfg_busy,             // backpressure cycles per transaction (>=1)
+    input      [CFG_W-1:0] cfg_busy,         // backpressure cycles per transaction (>=1)
     input      [ 7:0] cfg_rlat,             // read first-word latency
     // FAITHFULNESS: the real HPS f2sdram is NOT a gapless full-length-burst slave. cfg_maxburst
     // models a controller that only returns min(burstcnt,maxburst) beats per read (NS used 32-
@@ -61,7 +62,7 @@ module ddr3_avalon_model #(
     // accepts (flush) or N cycles elapse (backstop) — a read in between sees the pre-write value. This
     // is the exact hazard that failed the cab VRAM self-test: a per-entry read-modify-write re-reads
     // the beat for the next entry and gets the neighbor's stale value. Default 0 = commit-on-accept.
-    input      [ 7:0] cfg_write_lat,
+    input      [CFG_W-1:0] cfg_write_lat,
     output reg [31:0] err_count
 );
     localparam integer WORDS = (1<<SW);
@@ -69,12 +70,13 @@ module ddr3_avalon_model #(
 
     localparam M_IDLE=0, M_WBP=1, M_WACC=2, M_RBP=3, M_RACC=4, M_RLAT=5, M_RSTREAM=6, M_WSTREAM=7;
     reg [3:0]     ms;
-    reg [7:0]     bp, lat, rem, gapcnt;
+    reg [CFG_W-1:0] bp;
+    reg [7:0]     lat, rem, gapcnt;
     reg [SW-1:0]  aidx;
     reg [7:0]     wbeat, wlim;   // write-burst: current beat, commit limit = min(cB,maxburst)
     reg [SW-1:0]  wa;            // write-burst base word index
     reg [28:0]    cA;  reg [7:0] cB;  reg [7:0] cBE;  reg [63:0] cD;   // captured command
-    reg           pw_v;  reg [SW-1:0] pw_i;  reg [63:0] pw_d;  reg [7:0] pw_be;  reg [7:0] pw_c;  // posted write in flight
+    reg           pw_v;  reg [SW-1:0] pw_i;  reg [63:0] pw_d;  reg [7:0] pw_be;  reg [CFG_W-1:0] pw_c;  // posted write in flight
     integer i, k, j;
 
     task region_check(input [28:0] a);

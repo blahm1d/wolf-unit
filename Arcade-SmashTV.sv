@@ -133,11 +133,12 @@ assign DDRAM_CLK = clk_sys;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 assign {UART_RTS, UART_TXD, UART_DTR} = 0;
 assign USER_OUT = '1;
-// Queue-pressure telemetry for cabinet stress tests: disk LED 0 means the
-// component queue reached 128 entries; disk LED 1 is sticky true overflow.
-assign LED_DISK  = {dbg_dma_q_overflow, (dbg_dma_q_highwater >= 9'd128)};
+// Queue-pressure telemetry for cabinet stress tests. MiSTer's LED_DISK bus is
+// {override, state} for one physical LED, so keep overflow on LED_USER where it
+// remains independently visible after the ROM-download indication clears.
+assign LED_DISK  = {1'b1, (dbg_dma_q_highwater >= 9'd128)};
 assign LED_POWER = 0;
-assign LED_USER  = ioctl_download;
+assign LED_USER  = ioctl_download | dbg_dma_q_overflow;
 assign BUTTONS   = 0;
 
 // Smash T.V. is a horizontal 4:3 game.

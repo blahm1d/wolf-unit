@@ -11,9 +11,15 @@ QBIN=/c/intelFPGA_lite/17.0/quartus/bin64
 REV=Arcade-SmashTV
 MACRO="${1:-}"
 OUTNAME="${2:-Arcade-SmashTV}"
-QOUT="${QOUT:-output_files/q256}"
+QOUT="${QOUT:-output_files/q256_scanfix}"
 RUN_MARKER="$ROOT/build_syn/hw_build.start"
 INPUT_HASH="$ROOT/build_syn/hw_inputs.sha256"
+QSF_QOUT="$(sed -n -E 's/^set_global_assignment -name PROJECT_OUTPUT_DIRECTORY[[:space:]]+//p' "$ROOT/$REV.qsf" | tail -1)"
+
+if [[ "$QOUT" != "$QSF_QOUT" ]]; then
+  echo "FAIL: QOUT=$QOUT but Quartus project writes to $QSF_QOUT" >&2
+  exit 2
+fi
 
 # Remove prior success evidence before this run. A failed stage must not leave an
 # older raw/release RBF or log set that a later preflight could mistake for current.

@@ -23,7 +23,8 @@
 module stv_vram_ddr_top #(
     parameter int VRAMW = 32'h40000,
     parameter [28:0] VRAM_DDR_BASE = 29'h6400000,
-    parameter int POSTED_WRITE_GUARD = 255
+    parameter int POSTED_WRITE_GUARD = 255,
+    parameter int SCAN_POSTED_GUARD = 2047
 )(
     input  logic         clk,
     input  logic         rst,
@@ -546,24 +547,66 @@ module stv_vram_ddr_top #(
     logic       l_write, l_burst_write;
     logic [7:0] posted_guard;
     logic [16:0] posted_base, posted_last;
+    localparam int SCAN_GW = $clog2(SCAN_POSTED_GUARD + 1);
+    localparam [SCAN_GW-1:0] SCAN_GUARD_RELOAD = SCAN_POSTED_GUARD;
+    logic [SCAN_GW-1:0] scan_page_guard [0:3];
     wire  [16:0] completed_burst_base = c_burst_addr[16:0];
     wire  [16:0] completed_burst_last = c_burst_addr[16:0] + {{9{1'b0}}, c_blen} - 17'd1;
+    // tst_addr/burstcnt are the transaction actually issued to the persistent agent; use those
+    // latched values here rather than live C-lane state, which may already be preparing its next run.
+    wire  [16:0] completed_write_base = tst_addr[16:0];
+    wire  [16:0] completed_write_last = tst_addr[16:0] + {{9{1'b0}},tst_burstcnt} - 17'd1;
+    wire  [ 1:0] completed_page_first = completed_write_base[16:15];
+    wire  [ 1:0] completed_page_last  = completed_write_last[16:15];
+    wire  [ 3:0] completed_page_mask  = (4'b0001 << completed_page_first) |
+                                         (4'b0001 << completed_page_last);
     wire a_posted_hazard = (posted_guard != 8'd0) &&
                            (a_addr[16:0] >= posted_base) && (a_addr[16:0] <= posted_last);
     wire c_posted_hazard = (posted_guard != 8'd0) &&
                            (c_addr[16:0] >= posted_base) && (c_addr[16:0] <= posted_last);
+    // Scan fills are DDR reads too.  A write-start invalidates a warm row, but the bridge can
+    // accept that write before it lands.  Refilling the same page inside that posting window
+    // can cache pre-write pixels after the invalidation event has already passed. Track all four
+    // 256-row regions independently: Wolf exposes 1024 VRAM rows even though DPYADR normally scans
+    // regions 0/1. Upper workspace writes must never alias back and starve a displayed page.
+    wire b_posted_hazard = |scan_page_guard[b_fill_row[9:8]];
+    wire completed_write_evt = (ls == L_RUN) && !tst_busy && l_write;
+    // Core rst does not reset the DDR agent. If rst interrupted an accepted transaction, L2 is
+    // IDLE while the old agent remains busy; hold every guard armed until that orphan drains.
+    wire orphan_agent_busy = (ls == L_IDLE) && tst_busy;
     assign tst_wdata    = (l_gnt==2'd2 && c_is_burst) ? c_burst_data : tst_wdata_lat;
     assign c_burst_next = (l_gnt==2'd2 && c_is_burst && ls==L_RUN) && tst_wnext;
     always_ff @(posedge clk) begin
         if (rst) begin
             ls<=L_IDLE; l_gnt<=2'd0; l_write<=1'b0; l_burst_write<=1'b0;
             posted_guard<=8'd0; posted_base<=17'd0; posted_last<=17'd0;
+            // The DDR agent survives core reset. Arm every region so an orphaned posted write
+            // cannot be exposed by an immediate cold scan after reset release.
+            scan_page_guard[0]<=SCAN_GUARD_RELOAD;
+            scan_page_guard[1]<=SCAN_GUARD_RELOAD;
+            scan_page_guard[2]<=SCAN_GUARD_RELOAD;
+            scan_page_guard[3]<=SCAN_GUARD_RELOAD;
             tst_rd_req<=1'b0; tst_wr_req<=1'b0;
             tst_addr<=26'd0; tst_wdata_lat<=64'd0; tst_be<=8'd0; tst_burstcnt<=8'd1;
             a_done<=1'b0; b_done<=1'b0;
         end else begin
             tst_rd_req<=1'b0; tst_wr_req<=1'b0; a_done<=1'b0; b_done<=1'b0; c_done<=1'b0;
             if (posted_guard != 8'd0) posted_guard <= posted_guard - 8'd1;
+            if (orphan_agent_busy) begin
+                scan_page_guard[0] <= SCAN_GUARD_RELOAD;
+                scan_page_guard[1] <= SCAN_GUARD_RELOAD;
+                scan_page_guard[2] <= SCAN_GUARD_RELOAD;
+                scan_page_guard[3] <= SCAN_GUARD_RELOAD;
+            end else begin
+                if (completed_write_evt && completed_page_mask[0]) scan_page_guard[0] <= SCAN_GUARD_RELOAD;
+                else if (|scan_page_guard[0]) scan_page_guard[0] <= scan_page_guard[0] - 1'b1;
+                if (completed_write_evt && completed_page_mask[1]) scan_page_guard[1] <= SCAN_GUARD_RELOAD;
+                else if (|scan_page_guard[1]) scan_page_guard[1] <= scan_page_guard[1] - 1'b1;
+                if (completed_write_evt && completed_page_mask[2]) scan_page_guard[2] <= SCAN_GUARD_RELOAD;
+                else if (|scan_page_guard[2]) scan_page_guard[2] <= scan_page_guard[2] - 1'b1;
+                if (completed_write_evt && completed_page_mask[3]) scan_page_guard[3] <= SCAN_GUARD_RELOAD;
+                else if (|scan_page_guard[3]) scan_page_guard[3] <= scan_page_guard[3] - 1'b1;
+            end
             case (ls)
                 // Gate acceptance on the agent actually being IDLE. The agent runs on sdram_por while
                 // A/B/C/L2 run on core rst (P0022 split): a core_rst pulse mid-burst snaps L2 to L_IDLE
@@ -574,7 +617,7 @@ module stv_vram_ddr_top #(
                 // for !tst_busy makes the orphaned burst drain (its beats are dropped: a_rd_valid/
                 // b_rd_valid are gated on ls==L_RUN) before any fresh command is issued.
                 L_IDLE: if (!tst_busy) begin
-                    if (b_start) begin                       // scanout sub-burst = priority (deadline)
+                    if (b_start && !b_posted_hazard) begin   // scanout sub-burst = priority once coherent
                         l_gnt<=2'd1; l_write<=1'b0; l_burst_write<=1'b0;
                         tst_addr<=b_addr; tst_burstcnt<=b_burstlen; tst_rd_req<=1'b1; ls<=L_ACCEPT;
                     end else if (a_rmw_lock) begin            // ATOMIC RMW: only A may issue; C locked out

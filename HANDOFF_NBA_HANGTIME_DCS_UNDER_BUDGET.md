@@ -2,18 +2,62 @@
 
 ## Current State
 
-The authoritative integrated UMK3 candidate is now `SPRITE_Q256`. It combines the proven DCS reset/streaming path with a 256-entry block-RAM component queue, demand-first graphics reads, and cabinet-visible queue telemetry.
+The authoritative integrated UMK3 candidate is now `Q256_SCANFIX`. It combines the proven DCS reset/streaming path, the 256-entry block-RAM component queue, demand-first graphics reads, cabinet-visible queue telemetry, and the four-region posted-write scanout guard described below.
 
-- `D:\deck\fpga\umk3\_codex_sprite_diag\releases\Arcade-UMK3_SPRITE_Q256.rbf`
-- `D:\deck\fpga\umk3\_codex_sprite_diag\releases\Arcade-UMK3_SPRITE_Q256.mra`
-- RBF SHA256: `0B3154C50413FBEE867F39309E8640BC4AF74A88CEA9F124635F75734C2C1024`
-- MRA SHA256: `1F64C458310C267C928B175B6544D6EA72FCF55FC21B44F6FAEADCCBBE47633C`
+- `D:\deck\fpga\umk3\_codex_sprite_diag\releases\Arcade-UMK3_Q256_SCANFIX.rbf`
+- `D:\deck\fpga\umk3\_codex_sprite_diag\releases\Arcade-UMK3_Q256_SCANFIX.mra`
+- RBF SHA256: `338F6AB725720F1FC7FB7BE1CE9179A4DBDE8F153C8165B26B958CDA1FC8296E`
+- MRA SHA256: `09CD517FE4A6A7D0A80B7FE69A699CCFDC9E13724B8D9C6724F82A88FB933EA5`
 
-Quartus fitter, all-corner TimeQuest, and assembler completed with zero errors on 2026-07-18. Placement seed 4 passed the deliberate guard with worst-case setup slack `+0.323 ns` and worst-case hold slack `+0.107 ns`. The final fit uses 29,973/41,910 ALMs (72%), 411/553 RAM blocks (74%), and 49/112 DSP blocks (44%). The compiled netlist retains `wolf_dcs_board`, `wolf_dcs_ddr_top`, `PCM_STREAM=1`, HQ2x, normal DDR graphics, and normal DDR VRAM.
+Quartus fitter, all-corner TimeQuest, and assembler completed with zero errors on 2026-07-18. Placement seed 4 passed the deliberate guard with worst-case setup slack `+0.345 ns`, hold slack `+0.115 ns`, recovery slack `+4.379 ns`, removal slack `+0.410 ns`, and minimum-pulse-width slack `+1.122 ns`. The fit uses 29,919/41,910 ALMs (71%), 27,954 registers, 3,153,521/5,662,720 memory bits (56%), 411/553 RAM blocks (74%), and 49/112 DSP blocks (44%). The compiled netlist retains `wolf_dcs_board`, `wolf_dcs_ddr_top`, `PCM_STREAM=1`, HQ2x, normal DDR graphics, and normal DDR VRAM. Assembly was run only after the competing Quartus process exited; the post-assembly input manifest passed and the raw/release RBFs are byte-identical.
 
-The parent DCS build was confirmed on MiSTer hardware on 2026-07-17: the normal game produces audible music and effects without scratchiness. The current source corrects the earlier low/slow cadence: `clk_sys=80 MHz`, `DCS_CORE_HZ=32 MHz`, and `DAC_DIV=2560`, producing exactly 31.25 kHz. This exact Q256 RBF still needs its cabinet test.
+The parent DCS build was confirmed on MiSTer hardware on 2026-07-17: the normal game produces audible music and effects without scratchiness. The current source corrects the earlier low/slow cadence: `clk_sys=80 MHz`, `DCS_CORE_HZ=32 MHz`, and `DAC_DIV=2560`, producing exactly 31.25 kHz. This exact `Q256_SCANFIX` RBF still needs its cabinet test.
 
-Do not describe Q256 as a proven visual fix before that test. The preceding queue build was visually indistinguishable on the cabinet and the long-standing bio, idle, animated-background, and parallax holes remained. Q256 is both a stronger implementation and a decisive measurement build: disk LED 0 means queue high-water reached 128; disk LED 1 is a sticky true-overflow indicator.
+Do not describe `Q256_SCANFIX` as a proven visual fix before that test. The preceding Q256 queue build was visually indistinguishable on the cabinet and the long-standing bio, idle, animated-background, and parallax holes remained. The physical disk LED means queue high-water reached 128; the user LED remaining lit after ROM download is a sticky true-overflow indicator.
+
+Historical cabinet result from the 09:15 Q256 RBF: Jade's bio rendered completely on the first attract cycle, while later randomized attract runs again showed missing components. Kitana could also be incomplete when selected first. This proves the complete image is renderable from the current ROM/path but does not establish a deterministic Jade/montage sequence. It argues against a static bad ROM label, permanently wrong rotation/alpha rule, or an absolute inability to draw that component.
+
+## NBA Hangtime Isolated Q256 Build
+
+An NBA Hangtime hardware image has now been built from a byte-matched snapshot
+of this authoritative Q256 source. Its Quartus project is isolated under
+`nbahangt_build/project`, including separate `build_syn`, `db`,
+`incremental_db`, and `output_files/nbahangt` trees. It does not touch UMK3's
+reserved `output_files/q256` database.
+
+The exact map defines are:
+
+```text
+NBA_HANGTIME=1
+USE_DDR3_GFX=1
+USE_DDR3_VRAM=1
+```
+
+The map report proves the normal sprite queue is a 256 x 187-bit M10K RAM.
+Seed 4 completed fit, all-corner TimeQuest, and assembly with zero errors:
+
+- Map estimate: `29,798` ALMs
+- Fitted logic: `29,744 / 41,910` ALMs (`71%`)
+- Fitted headroom: `12,166` ALMs
+- Registers: `27,967`
+- Block memory: `3,153,521 / 5,662,720` bits (`56%`)
+- RAM blocks: `411 / 553` (`74%`)
+- DSP blocks: `49 / 112` (`44%`)
+- Worst all-corner setup slack: `+0.527 ns`
+- Worst all-corner hold slack: `+0.055 ns`
+
+Accepted pair:
+
+- `D:\deck\fpga\umk3\_codex_sprite_diag\releases\Arcade-NBAHangtime.rbf`
+  - SHA256: `1F558591EA3F83E984F1A9EED746F49B95FD0BF77B98B350F936E9F40AE9D504`
+- `D:\deck\fpga\umk3\_codex_sprite_diag\releases\Arcade-NBAHangtime.mra`
+  - SHA256: `85E447EC986F49DB10E138A8844A01C2ACAFD7D9BD1CF76EF91279AB2740CC18`
+
+This is a real fitted, timing-clean, assembled RBF, but it is not yet cabinet
+proof of Hangtime gameplay/audio. The local Hangtime graphics and DCS files
+used for program-only MAME work are zero-filled placeholders and fail the
+published checksums. The MRA therefore requires a valid user-supplied
+`nbahangt.zip`; no ROM data is included.
 
 ## Known Good Video Baseline
 
@@ -109,16 +153,16 @@ This moved scanline storage out of general logic into block RAM. The exact map e
 
 The final successful seed-4 fitter result for `SPRITE_Q256` is:
 
-- `Fitter Status: Successful - Sat Jul 18 09:12:54 2026`
-- `Logic utilization (in ALMs): 29,973 / 41,910 (72%)`
-- `Total registers: 27,909`
+- `Fitter Status: Successful - Sat Jul 18 09:39:28 2026`
+- `Logic utilization (in ALMs): 30,560 / 41,910 (73%)`
+- `Total registers: 28,147`
 - `Total block memory bits: 3,153,521 / 5,662,720 (56%)`
 - `Total RAM blocks: 411 / 553 (74%)`
 - `Total DSP Blocks: 49 / 112 (44%)`
 - `Total PLLs: 3 / 6 (50%)`
-- ALM headroom: `11,937` (about `28%` of the device)
-- Worst all-corner setup slack: `+0.323 ns`
-- Worst all-corner hold slack: `+0.107 ns`
+- ALM headroom: `11,350` (about `27%` of the device)
+- Worst all-corner setup slack: `+0.244 ns`
+- Worst all-corner hold slack: `+0.080 ns`
 
 That is the key lesson for Hangtime: look for video/frame/scanline FIFOs or buffers that synthesize as logic arrays instead of block RAM before making the DCS core stranger.
 
@@ -155,6 +199,39 @@ USE_DDR3_VRAM=1
 ```
 
 The build does not add the older `UMK3_DISABLE_ARCADE_FX` or MiSTer feature-cut macros. HQ2x is present in the mapped netlist. Treat the CE proof-build configuration as historical only.
+
+## Posted-Write Scanout Coherency Fix
+
+The persistent UMK3 holes/smears were not explained by missing DMA commands: the Kitana biography trace reaches all 28 setups and emits all 122,037 expected framebuffer writes with the exact MAME-derived hash. The remaining unverified boundary was the DDR3 scan-row cache.
+
+The HPS DDR bridge accepts a framebuffer write before it lands in DDR. The old cache invalidated a row when the write transaction started, but an immediate cold scan fill could then read and cache the pre-write DDR row after that one invalidation event had passed. Stable scenery hid the stale values; moving fighters and animated/parallax layers exposed them as holes and smears.
+
+`sim/tb_vram_ddr_xdiff.sv` now forces that exact overlap with an 1800-cycle cold-scan posting tail. Before the fix, the blitter/golden value was `0x7E13` while scanout returned the old `0x7200`. The fix in `rtl/sdram/stv_vram_ddr_top.sv`:
+
+- tracks every accepted A/C write with four independent 256-row guards, matching Wolf's full 1024-row, 19-bit VRAM contract;
+- derives the touched regions from the address and burst count actually latched into the DDR agent, reloading both endpoints when a burst crosses a region boundary;
+- delays only a scan-row fill for its exact 256-row region, so continuous writes to the hidden page or upper VRAM workspace cannot starve the visible page;
+- holds all four guards armed if core reset leaves the persistent DDR agent draining an orphaned transaction;
+- uses a 2047-clock scan-only posting window while leaving the blitter's existing 255-clock A/C forwarding/range guard unchanged;
+- invalidates/refills the row normally after the posting window closes.
+
+The 2047-clock value is about 25.6 microseconds at the 80 MHz core clock. It exceeds the existing approximately 16-microsecond page-publication settle while remaining below one hardware scanline. It is a conservative hardware hypothesis, not an Avalon write-response proof, so cabinet validation remains mandatory.
+
+`sim/run_ddr3.sh` now proves partial-C writes, A-side CPU writes, C bursts, all three 256-row boundaries, sustained cross-region traffic, and reset before bridge acceptance. Boundary tests retain an 1800-cycle posted tail and scan the first beat in the second region; omitting the endpoint guard therefore returns an actual stale pixel on rows 256, 512, or 768. The reset test holds bridge acceptance off for 2500 cycles and then applies the 1800-cycle posted tail; removing the orphan-agent hold likewise returns an actual stale pixel rather than merely exposing an internal counter mismatch. Its mutations require all of these failures to return for the intended reason:
+
+- removing the scan interlock returns stale `0x7200` pixels;
+- replacing independent guards with a global guard starves visible scanout;
+- recording only the first page of a boundary burst leaves the second page unguarded;
+- removing the reset-orphan hold lets the guard decay while the persistent agent is still busy.
+
+Do not remove these gates when porting the Wolf Unit VRAM path to Hangtime.
+
+Additional sprite-forensic facts worth preserving:
+
+- UMK3's attract-mode biography choice is randomized. Jade happened to render completely when selected first on one cabinet run, but first-position Kitana remained incomplete; do not encode a deterministic montage-to-Jade premise into tests.
+- Kitana's portrait is six distinct compressed blits with different source ranges, dimensions, placements, and bit depths. They may be pipelined as an ordered batch, but cannot be replaced by one literal blit without changing game-specific semantics.
+- A MAME capture from boot through the Kitana bio recorded 192,928 GO writes. Double-zero DMA kills occurred only during startup (frames 0, 3, and 171), not near the biography, which demotes a scene-transition kill/purge as the primary explanation for this case.
+- `sim/capture_umk3_bio_transition_timed.lua` records every COMMAND write, including zero, plus every 18-register GO snapshot and frame timestamp. Keep zero writes in future captures; older peak-frame tooling discarded them.
 
 ## Validation Already Run
 
@@ -206,49 +283,56 @@ The following targeted checks passed after the area changes:
   - `sim/run_wolf_peak_fight_dcs_contention.sh`
   - MAME attract rank 1: 198 triggers, 198 trigger states, 198 setups
   - 150,546 framebuffer writes; hash `0bc2983e86e3a0ea`
-  - 945 DCS reads, about four times the measured real-ROM DCS miss rate
-  - maximum normal-queue occupancy 125 of 256; sticky overflow remains 0
+  - 927 DCS reads, about four times the measured real-ROM DCS miss rate
+  - maximum normal-queue occupancy 119 of 256; sticky overflow remains 0
   - zero setup mismatches and zero DDR protocol errors
   - real graphics DDR, framebuffer DDR, scanout, and nested DCS arbitration active
-  - render leaves 11,206 cycles of physical-frame margin under the 4x DCS load
+  - render leaves 39,754 cycles of physical-frame margin under the 4x DCS load
   - the setup count is exact, so missing or extra command launches fail the test
+- Kitana biography replay:
+  - MAME biography rank 4: 28 blits and 122,037 framebuffer writes
+  - exact final hash `d6dd9e257ca4d44b`
+  - render completes in 520,828 clocks with 941,512 clocks of physical-frame margin
 - VRAM/video regressions:
   - `sim/run_wolf_vram_aba_partial.sh`
   - `sim/run_wolf_video_ddr_pageflip.sh`
+  - `sim/run_ddr3.sh`, including the posted-write/cold-scan overlap and its mutation kill
+  - `sim/run_wolf_video_matrix.sh`: 51/51 cases pass
   - normal tests and page-flip/raster/DPYADR/blit-barrier mutation kills pass
 
-## Build And Timing Sweep For UMK3 Q256 RBF
+## Build And Timing Sweep For UMK3 Q256 Scan-Fix RBF
 
 Use Git Bash with Quartus and sv2v in PATH:
 
 ```bash
 export PATH="/usr/bin:/bin:/c/intelFPGA_lite/17.0/quartus/bin64:/c/tools/sv2v/sv2v-Windows:$PATH"
 cd /d/deck/fpga/umk3/_codex_sprite_diag
-bash quartus/build_hw.sh USE_DDR3_GFX=1,USE_DDR3_VRAM=1 Arcade-UMK3_SPRITE_Q256
+QOUT=output_files/q256_scanfix \
+  bash quartus/build_hw.sh USE_DDR3_GFX=1,USE_DDR3_VRAM=1 Arcade-UMK3_Q256_SCANFIX
 ```
 
 After map, the accepted physical build was selected with:
 
 ```bash
-OUTNAME=Arcade-UMK3_SPRITE_Q256 QOUT=output_files/q256 \
+OUTNAME=Arcade-UMK3_Q256_SCANFIX QOUT=output_files/q256_scanfix \
 TARGET_SETUP=0.20 TARGET_HOLD=0.00 \
 SEEDS=4 FIT_PARALLEL=4 bash quartus/seed_sweep.sh
 ```
 
-The sweep reuses the mapped database, runs fit and all-corner STA, rejects candidates below the timing guard, and assembles only an accepted seed. The first all-CPU fit exhausted host memory at 9.5 GB. `FIT_PARALLEL=4` changed only Quartus host concurrency; the same seed-4 netlist then fit, passed every timing corner, and assembled successfully.
+The sweep reuses the mapped database, runs fit and all-corner STA, rejects candidates below the timing guard, and assembles only an accepted seed. The first all-CPU fit exhausted host memory at 9.5 GB. `FIT_PARALLEL=4` changes only Quartus host concurrency. For this candidate, seed 4 fit and passed every timing corner; assembly was held after the sweep detected raw QSF line-ending churn in its input hash. The QSF was verified semantically unchanged and the hashing flow now normalizes CRLF. After the competing Quartus fit exited, the input manifest was recaptured for the final non-netlist release-gate/test changes, checked before and after assembly, and the already-fitted database assembled with zero errors and zero warnings.
 
-The successful 2026-07-18 flow emitted:
+The final 2026-07-18 flow emits this matched pair:
 
-- `releases/Arcade-UMK3_SPRITE_Q256.rbf`
-- `releases/Arcade-UMK3_SPRITE_Q256.mra`
+- `releases/Arcade-UMK3_Q256_SCANFIX.rbf`
+- `releases/Arcade-UMK3_Q256_SCANFIX.mra`
 
 The matching MRA has:
 
 ```xml
-<rbf>Arcade-UMK3_SPRITE_Q256</rbf>
+<rbf>Arcade-UMK3_Q256_SCANFIX</rbf>
 ```
 
-Keep the RBF and MRA as the `SPRITE_Q256` pair during hardware validation; do not pair this MRA with an older queue, CE, STREAMFIX, or RESETFIX RBF.
+Keep the RBF and MRA as the `Q256_SCANFIX` pair during hardware validation; do not pair this MRA with an older queue, CE, STREAMFIX, RESETFIX, or historical `SPRITE_Q256` RBF.
 
 ## How To Apply This To NBA Hangtime
 
@@ -301,4 +385,4 @@ Recommended method:
 
 DCS initially looked impossible because the combined design was over budget. The ADSP cleanup helped, but the big missing piece was that video storage was wasting logic. Once the scanline buffers were reshaped into true M10K RAM, the whole DCS-plus-video design fit with normal video enabled. Q256 then showed that a much deeper command queue could also live in M10K with negligible logic cost.
 
-For Hangtime, preserve the working Wolf Unit behavior, integrate DCS as a board-level module, keep big storage in DDR3/block RAM, and use map reports to hunt anything Quartus accidentally expands into general logic. For UMK3 sprites, command loss and prefetch priority are now instrumented and contained in simulation, but the persistent cabinet holes remain an open silicon question until Q256 is tested.
+For Hangtime, preserve the working Wolf Unit behavior, integrate DCS as a board-level module, keep big storage in DDR3/block RAM, and use map reports to hunt anything Quartus accidentally expands into general logic. For UMK3 sprites, command loss and prefetch priority are instrumented and contained, and the remaining motion-dependent holes now have a reproduced scan-cache coherency failure plus a mutation-proven RTL fix. Cabinet validation of the fitted `Q256_SCANFIX` build is still required.
