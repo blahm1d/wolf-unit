@@ -23,7 +23,13 @@
 
 `default_nettype none
 
-module wolf_pic (
+module wolf_pic #(
+    // Host-visible response bytes, packed with byte 0 in bits [7:0].  Keep the
+    // captured UMK3 table as the hardware default; other Wolf games select a
+    // response profile at elaboration without changing the shift protocol.
+    parameter logic [127:0] RESPONSE_BYTES =
+        128'h2B1E_4A0E_0217_6C60_B408_2509_DB01_9AF6
+) (
     input  logic       clk,
     input  logic       rst,          // synchronous reset (device power-on)
 
@@ -38,17 +44,25 @@ module wolf_pic (
     output logic       status        // -> io_r case4 bit12 (pic.status_r())
 );
 
-    // --- §3 response ROM: the 16 m_data[] entries (F6..2B), % 16 ------------
+    // --- §3 response ROM: the 16 m_data[] entries, % 16 -------------------
     function automatic logic [7:0] pic_byte(input logic [3:0] a);
         case (a)
-            4'h0: pic_byte = 8'hF6; 4'h1: pic_byte = 8'h9A;
-            4'h2: pic_byte = 8'h01; 4'h3: pic_byte = 8'hDB;
-            4'h4: pic_byte = 8'h09; 4'h5: pic_byte = 8'h25;
-            4'h6: pic_byte = 8'h08; 4'h7: pic_byte = 8'hB4;
-            4'h8: pic_byte = 8'h60; 4'h9: pic_byte = 8'h6C;
-            4'hA: pic_byte = 8'h17; 4'hB: pic_byte = 8'h02;
-            4'hC: pic_byte = 8'h0E; 4'hD: pic_byte = 8'h4A;
-            4'hE: pic_byte = 8'h1E; default: pic_byte = 8'h2B;
+            4'h0: pic_byte = RESPONSE_BYTES[  7:  0];
+            4'h1: pic_byte = RESPONSE_BYTES[ 15:  8];
+            4'h2: pic_byte = RESPONSE_BYTES[ 23: 16];
+            4'h3: pic_byte = RESPONSE_BYTES[ 31: 24];
+            4'h4: pic_byte = RESPONSE_BYTES[ 39: 32];
+            4'h5: pic_byte = RESPONSE_BYTES[ 47: 40];
+            4'h6: pic_byte = RESPONSE_BYTES[ 55: 48];
+            4'h7: pic_byte = RESPONSE_BYTES[ 63: 56];
+            4'h8: pic_byte = RESPONSE_BYTES[ 71: 64];
+            4'h9: pic_byte = RESPONSE_BYTES[ 79: 72];
+            4'hA: pic_byte = RESPONSE_BYTES[ 87: 80];
+            4'hB: pic_byte = RESPONSE_BYTES[ 95: 88];
+            4'hC: pic_byte = RESPONSE_BYTES[103: 96];
+            4'hD: pic_byte = RESPONSE_BYTES[111:104];
+            4'hE: pic_byte = RESPONSE_BYTES[119:112];
+            default: pic_byte = RESPONSE_BYTES[127:120];
         endcase
     endfunction
 

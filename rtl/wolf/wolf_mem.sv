@@ -132,12 +132,12 @@ module wolf_mem
   // ---- Sound: DCS byte latch (0x01680000 sound_r/w, midwunit_m.cpp:364/379) ----
   // sound_w -> m_dcs->data_w(data & 0xff); io_w case1 bit4 resets the DCS. sound_r
   // -> m_dcs->data_r() & 0xff (snd_rdata). io_r case4 status = m_dcs->control_r()
-  // (snd_stat). The DCS core is not integrated yet (Track A) -> these are the glue
-  // taps; wolf_memsys ties the inputs to sane constants during CMOS-gated bring-up.
+  // (snd_stat). These are the host-side DCS glue signals; wolf_dcs_board consumes
+  // the same byte-latch/reset contract in the integrated core.
   output logic                  snd_data_wr,   // 1-clk strobe: data_w(snd_data_o)
   output logic [7:0]            snd_data_o,    // sound command byte (D[7:0])
   output logic                  snd_data_rd,   // 1-clk strobe: host read dcs.data_r()
-  output logic                  snd_reset,     // DCS reset  (io_w case1: reset_w(~D[4]))
+  output logic                  snd_reset,     // active-HIGH DCS reset (io_w case1: D[4])
   input  logic [7:0]            snd_rdata,     // dcs.data_r()    -> R_SOUND read
   input  logic [15:0]           snd_stat,      // dcs.control_r() -> io_r case4 low bits
 
@@ -949,7 +949,9 @@ module wolf_mem
       snd_data_wr   <= 1'b0;
       snd_data_o    <= 8'h00;
       snd_data_rd   <= 1'b0;
-      snd_reset     <= 1'b1;   // DCS held in reset until an io_w case1 with bit4=1
+      // MAME power-on finishes with reset_w(1), which releases the DCS. snd_reset
+      // is our active-HIGH held-reset level, hence the reset value is low.
+      snd_reset     <= 1'b0;
       pic_wr        <= 1'b0;
       pic_wdata     <= 8'h00;
       pic_reset     <= 1'b0;
@@ -1247,10 +1249,12 @@ module wolf_mem
             end
 
             // IO (0x01800000, io_w midwunit_m.cpp:61): s = (off & 7). case 1 -> DCS
-            // reset (~bit4) + PIC reset (raw bit5); case 3 -> watchdog strobe (no-op).
+            // reset (D[4], active-HIGH in this RTL) + PIC reset (raw bit5); case 3 ->
+            // watchdog strobe (no-op). MAME passes ~D[4] into its active-LOW DCS
+            // reset_w input, so its observable held-reset level is D[4].
             if (region == R_IO) begin
               unique case ((widx - WB_IO) & 28'd7)
-                28'd1: begin snd_reset <= ~wd_q[4]; pic_reset <= wd_q[5]; end
+                28'd1: begin snd_reset <= wd_q[4]; pic_reset <= wd_q[5]; end
                 28'd3: watchdog_kick <= 1'b1;            // 1-clk pulse
                 default: ;
               endcase

@@ -87,7 +87,11 @@ module wolf_dma
 #(
   // Wolf-unit: m_gfx_rom_large = true (midtunit_v.cpp:70). 0 = small (T-unit
   // MK1 etc.), enables the 0x2000000 fixup at midtunit_v.cpp:753-754.
-  parameter bit GFX_ROM_LARGE = 1'b1
+  parameter bit GFX_ROM_LARGE = 1'b1,
+  // Realistic f2h DDR latency can accumulate more than 96 component GOs in
+  // the measured attract burst. Keep the full captured frame inside this
+  // power-of-two M10K queue, with room for DCS contention and latency jitter.
+  parameter integer NORMAL_Q_DEPTH = 256
 )
 (
   input  logic        clk,
@@ -126,8 +130,10 @@ module wolf_dma
   output logic        busy,          // live COMMAND bit15 as seen by the CPU
   output logic        blit_irq,      // set on completion (dma_done :627),
                                      // cleared on any COMMAND write (:715)
-  output logic [15:0] dma_palette    // DMA_PALETTE reg -> wolf_mem vram_w
+  output logic [15:0] dma_palette,   // DMA_PALETTE reg -> wolf_mem vram_w
                                      // byte-lane fold (midtunit_v.cpp:265/283)
+  output logic        dbg_q_overflow,
+  output logic [8:0]  dbg_q_highwater
 `ifdef DIAG_FLIP
   ,
   // BLIT-COMMAND CAPTURE (2026-07-12): raw taps at the blit trigger so wolf_top can track the
@@ -164,15 +170,34 @@ module wolf_dma
   logic        restart_pending_r;
   logic        setup_from_restart_r;
   // MAME's fight/attract bursts can stack mirrored background components
-  // deeply; the timed attract replay can fill 32 entries before the drain.
-  localparam integer NORMAL_Q_DEPTH = 96;
+  // deeply. At the measured silicon-shaped DDR latency, a 96-entry queue
+  // overflowed and discarded 15 commands even though the frame met deadline.
   localparam integer NORMAL_Q_PTR_W = $clog2(NORMAL_Q_DEPTH);
   localparam integer NORMAL_Q_CNT_W = $clog2(NORMAL_Q_DEPTH + 1);
-  logic [15:0] normal_q_regf [0:NORMAL_Q_DEPTH-1][DMA_NREGS];
+  localparam integer NORMAL_Q_WORD_W = DMA_NREGS * 16;
+  (* ramstyle = "M10K, no_rw_check" *)
+  logic [NORMAL_Q_WORD_W-1:0] normal_q_mem [0:NORMAL_Q_DEPTH-1];
+  logic [NORMAL_Q_WORD_W-1:0] normal_q_push_word;
+  logic [NORMAL_Q_WORD_W-1:0] normal_launch_word;
   logic [NORMAL_Q_PTR_W-1:0] normal_q_wptr, normal_q_rptr;
   logic [NORMAL_Q_CNT_W-1:0] normal_q_count;
-  logic [15:0] normal_launch_regf [DMA_NREGS];
+  // Retained for SignalTap/post-fit inspection. Overflow is sticky until core
+  // reset; high-water covers the complete run rather than one queued burst.
+  (* preserve *) logic normal_q_overflow_r;
+  (* preserve *) logic [NORMAL_Q_CNT_W-1:0] normal_q_highwater_r;
   logic        setup_from_normal_q_r;
+  // Explicit wrap keeps non-power-of-two parameter overrides safe too.
+  wire normal_q_wptr_last = (normal_q_wptr == NORMAL_Q_DEPTH-1);
+  wire normal_q_rptr_last = (normal_q_rptr == NORMAL_Q_DEPTH-1);
+
+  integer qi;
+  always_comb begin
+    for (qi = 0; qi < DMA_NREGS; qi = qi + 1)
+      normal_q_push_word[qi*16 +: 16] = regf[qi];
+    // COMMAND is the write that triggers this snapshot, so its new value is
+    // not visible in regf until after the same clock edge.
+    normal_q_push_word[DMA_COMMAND*16 +: 16] = reg_wdata;
+  end
 
   // Constant-select helpers (continuous assigns; safe on Icarus).
   wire [15:0] cmd_reg  = regf[DMA_COMMAND];
@@ -214,6 +239,8 @@ module wolf_dma
 
   assign busy        = busy_r;
   assign dma_palette = r_pal;
+  assign dbg_q_overflow  = normal_q_overflow_r;
+  assign dbg_q_highwater = normal_q_highwater_r;
 
   // dma_r: offset 0 reads as register 1 (midtunit_v.cpp:638-645); reads do
   // NOT use register_map and return the stored register verbatim. In
@@ -357,22 +384,22 @@ module wolf_dma
   // irrevocable kill consumes the frozen image captured on that GO instead.
   // Keep these as explicit muxes: Icarus does not reliably synthesize a
   // variable-index unpacked-array read from an automatic function here.
-  wire [15:0] s_cmd     = setup_from_normal_q_r ? normal_launch_regf[DMA_COMMAND] : setup_from_restart_r ? restart_regf[DMA_COMMAND] : cmd_reg;
-  wire [15:0] s_lrskip  = setup_from_normal_q_r ? normal_launch_regf[DMA_LRSKIP]  : setup_from_restart_r ? restart_regf[DMA_LRSKIP]  : r_lrskip;
-  wire [15:0] s_offlo   = setup_from_normal_q_r ? normal_launch_regf[DMA_OFFSETLO] : setup_from_restart_r ? restart_regf[DMA_OFFSETLO] : r_offlo;
-  wire [15:0] s_offhi   = setup_from_normal_q_r ? normal_launch_regf[DMA_OFFSETHI] : setup_from_restart_r ? restart_regf[DMA_OFFSETHI] : r_offhi;
-  wire [15:0] s_xstart  = setup_from_normal_q_r ? normal_launch_regf[DMA_XSTART] : setup_from_restart_r ? restart_regf[DMA_XSTART] : r_xstart;
-  wire [15:0] s_ystart  = setup_from_normal_q_r ? normal_launch_regf[DMA_YSTART] : setup_from_restart_r ? restart_regf[DMA_YSTART] : r_ystart;
-  wire [15:0] s_width   = setup_from_normal_q_r ? normal_launch_regf[DMA_WIDTH] : setup_from_restart_r ? restart_regf[DMA_WIDTH] : r_width;
-  wire [15:0] s_height  = setup_from_normal_q_r ? normal_launch_regf[DMA_HEIGHT] : setup_from_restart_r ? restart_regf[DMA_HEIGHT] : r_height;
-  wire [15:0] s_pal     = setup_from_normal_q_r ? normal_launch_regf[DMA_PALETTE] : setup_from_restart_r ? restart_regf[DMA_PALETTE] : r_pal;
-  wire [15:0] s_color   = setup_from_normal_q_r ? normal_launch_regf[DMA_COLOR] : setup_from_restart_r ? restart_regf[DMA_COLOR] : r_color;
-  wire [15:0] s_scalex  = setup_from_normal_q_r ? normal_launch_regf[DMA_SCALE_X] : setup_from_restart_r ? restart_regf[DMA_SCALE_X] : r_scalex;
-  wire [15:0] s_scaley  = setup_from_normal_q_r ? normal_launch_regf[DMA_SCALE_Y] : setup_from_restart_r ? restart_regf[DMA_SCALE_Y] : r_scaley;
-  wire [15:0] s_top     = setup_from_normal_q_r ? normal_launch_regf[DMA_TOPCLIP] : setup_from_restart_r ? restart_regf[DMA_TOPCLIP] : r_top;
-  wire [15:0] s_bot     = setup_from_normal_q_r ? normal_launch_regf[DMA_BOTCLIP] : setup_from_restart_r ? restart_regf[DMA_BOTCLIP] : r_bot;
-  wire [15:0] s_left    = setup_from_normal_q_r ? normal_launch_regf[DMA_LEFTCLIP] : setup_from_restart_r ? restart_regf[DMA_LEFTCLIP] : r_left;
-  wire [15:0] s_right   = setup_from_normal_q_r ? normal_launch_regf[DMA_RIGHTCLIP] : setup_from_restart_r ? restart_regf[DMA_RIGHTCLIP] : r_right;
+  wire [15:0] s_cmd     = setup_from_normal_q_r ? normal_launch_word[DMA_COMMAND*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_COMMAND] : cmd_reg;
+  wire [15:0] s_lrskip  = setup_from_normal_q_r ? normal_launch_word[DMA_LRSKIP*16 +: 16]  : setup_from_restart_r ? restart_regf[DMA_LRSKIP]  : r_lrskip;
+  wire [15:0] s_offlo   = setup_from_normal_q_r ? normal_launch_word[DMA_OFFSETLO*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_OFFSETLO] : r_offlo;
+  wire [15:0] s_offhi   = setup_from_normal_q_r ? normal_launch_word[DMA_OFFSETHI*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_OFFSETHI] : r_offhi;
+  wire [15:0] s_xstart  = setup_from_normal_q_r ? normal_launch_word[DMA_XSTART*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_XSTART] : r_xstart;
+  wire [15:0] s_ystart  = setup_from_normal_q_r ? normal_launch_word[DMA_YSTART*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_YSTART] : r_ystart;
+  wire [15:0] s_width   = setup_from_normal_q_r ? normal_launch_word[DMA_WIDTH*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_WIDTH] : r_width;
+  wire [15:0] s_height  = setup_from_normal_q_r ? normal_launch_word[DMA_HEIGHT*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_HEIGHT] : r_height;
+  wire [15:0] s_pal     = setup_from_normal_q_r ? normal_launch_word[DMA_PALETTE*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_PALETTE] : r_pal;
+  wire [15:0] s_color   = setup_from_normal_q_r ? normal_launch_word[DMA_COLOR*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_COLOR] : r_color;
+  wire [15:0] s_scalex  = setup_from_normal_q_r ? normal_launch_word[DMA_SCALE_X*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_SCALE_X] : r_scalex;
+  wire [15:0] s_scaley  = setup_from_normal_q_r ? normal_launch_word[DMA_SCALE_Y*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_SCALE_Y] : r_scaley;
+  wire [15:0] s_top     = setup_from_normal_q_r ? normal_launch_word[DMA_TOPCLIP*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_TOPCLIP] : r_top;
+  wire [15:0] s_bot     = setup_from_normal_q_r ? normal_launch_word[DMA_BOTCLIP*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_BOTCLIP] : r_bot;
+  wire [15:0] s_left    = setup_from_normal_q_r ? normal_launch_word[DMA_LEFTCLIP*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_LEFTCLIP] : r_left;
+  wire [15:0] s_right   = setup_from_normal_q_r ? normal_launch_word[DMA_RIGHTCLIP*16 +: 16] : setup_from_restart_r ? restart_regf[DMA_RIGHTCLIP] : r_right;
 
   wire [3:0]  mode_w     = s_cmd[3:0];
   wire        xflip_w    = s_cmd[4];         // XFlip enters the dispatch as
@@ -525,6 +552,21 @@ module wolf_dma
   wire fbq_pop_w = !fb_writer_active_r && !fbq_empty_w && !kill_request_w;
   wire fbq_backpressure_w = (state == S_WR) && do_write_w && fbq_full_w;
   wire dma_done_ready_w = local_writes_drained_w && !wr_busy;
+  // Retiring one serialized command is distinct from completing the entire
+  // queued burst. Internal handoffs keep COMMAND[15], busy, and IRQ state
+  // intact; software-visible completion occurs only after the final image.
+  wire blit_retire_w = (state == S_DONE) && dma_done_ready_w && fsm_step_w;
+  wire normal_pop_w = blit_retire_w && !trig_w && !restart_pending_r &&
+                      (normal_q_count != 0);
+  wire final_done_w = blit_retire_w && !trig_w && !restart_pending_r &&
+                      (normal_q_count == 0);
+  wire normal_push_eligible_w = trig_w && busy_r && !kill_pending_r &&
+                                !paused_r && !walker_halted_r &&
+                                !halt_pending_r;
+  wire normal_push_w = normal_push_eligible_w &&
+                       (normal_q_count < NORMAL_Q_DEPTH);
+  wire normal_overflow_w = normal_push_eligible_w &&
+                           (normal_q_count == NORMAL_Q_DEPTH);
 
   // S_ROWADV: row advance (:562-608)
   wire [31:0] iy_u = $unsigned(iy);
@@ -598,10 +640,12 @@ module wolf_dma
       S_SAMUL1:  state_n = S_SAAPP;                // reg w3adv_r
       S_SAAPP:   state_n = S_SACHK;
       S_DONE:    if (!dma_done_ready_w) state_n = S_DONE;
-                  // An older queued component must retire before a new GO
-                  // arriving on this completion edge; otherwise the newest
-                  // layer can overtake the queued layer during motion.
-                  else if ((normal_q_count != 0) && trig_w) state_n = S_DONE;
+                  // Every GO accepted in S_DONE is snapshotted into the normal
+                  // queue. Stay here on that edge, even when the old blit has
+                  // drained, then launch the oldest queued image next cycle.
+                  // Besides preserving ordering, this keeps downstream
+                  // wr_busy out of the wide queue-register write-enable cone.
+                  else if (trig_w) state_n = S_DONE;
                   else if (trig_w || restart_pending_r || (normal_q_count != 0)) state_n = S_TRIG;
                   else             state_n = S_IDLE;      // hazard as S_IDLE; route through S_TRIG too
       default:   state_n = S_IDLE;
@@ -617,11 +661,11 @@ module wolf_dma
   assign src_addr = ((state == S_SKB1) || (state == S_PXB1) || (state == S_SAB1))
                     ? o_byte1 : o_byte0;
 
-  // dma_done clears stored COMMAND bit15 (:626). It is independent of a
+  // Final dma_done clears stored COMMAND bit15 (:626). It is independent of a
   // same-edge CPU write to another register. A CPU COMMAND write is ordered
   // last and therefore wins when both updates target COMMAND. Keep the
   // completion index variable for Icarus array-write portability.
-  wire        done_clear_w = (state == S_DONE) && dma_done_ready_w && fsm_step_w;
+  wire        done_clear_w = final_done_w;
   wire [4:0]  done_idx_w = DMA_COMMAND;
   wire [15:0] done_val_w = {1'b0, cmd_lo15};
 
@@ -720,7 +764,6 @@ module wolf_dma
 
   // ---- registers -----------------------------------------------------------
   integer i;
-  integer j;
   always_ff @(posedge clk) begin
     if (rst) begin
       state    <= S_IDLE;
@@ -735,15 +778,14 @@ module wolf_dma
       normal_q_wptr <= '0;
       normal_q_rptr <= '0;
       normal_q_count <= '0;
+      normal_q_overflow_r <= 1'b0;
+      normal_q_highwater_r <= '0;
+      normal_launch_word <= '0;
       setup_from_normal_q_r <= 1'b0;
       for (i = 0; i < DMA_NREGS; i = i + 1) begin
         regf[i] <= 16'h0000;
         restart_regf[i] <= 16'h0000;
-        normal_launch_regf[i] <= 16'h0000;
       end
-      for (j = 0; j < NORMAL_Q_DEPTH; j = j + 1)
-        for (i = 0; i < DMA_NREGS; i = i + 1)
-          normal_q_regf[j][i] <= 16'h0000;
       bpp_c <= 4'd0; zero_c <= OP_SKIP; nz_c <= OP_SKIP; need_px_c <= 1'b0;
       xflip_c <= 1'b0; yflip_c <= 1'b0; skip_c <= 1'b0; scale_c <= 1'b0;
       preskip_c <= 2'd0; postskip_c <= 2'd0;
@@ -958,7 +1000,7 @@ module wolf_dma
         // GATED on both local and downstream write paths: all local entries
         // must be issued and acknowledged, fb_we must be low, and wr_busy must
         // fall before the completion IRQ is emitted.
-        S_DONE: if (dma_done_ready_w) begin
+        S_DONE: if (final_done_w) begin
           busy_r   <= 1'b0;   // COMMAND bit15 -> 0 (stored bit cleared below)
           blit_irq <= 1'b1;   // m_dma_irq_cb(ASSERT_LINE) (:627)
         end
@@ -996,17 +1038,17 @@ module wolf_dma
 
       // Preserve ordinary busy-time GOs in a small FIFO. MAME accepts each
       // component command immediately; a one-entry snapshot still dropped
-      // later commands during the measured select-screen bursts.
-      if (trig_w && busy_r && !kill_pending_r && !paused_r &&
-          !walker_halted_r && !halt_pending_r &&
-          ((state != S_DONE) || (normal_q_count != 0)) &&
-          (normal_q_count < NORMAL_Q_DEPTH)) begin
-        for (i = 0; i < DMA_NREGS; i = i + 1)
-          normal_q_regf[normal_q_wptr][i] <= regf[i];
-        normal_q_regf[normal_q_wptr][DMA_COMMAND] <= reg_wdata;
-        normal_q_wptr <= normal_q_wptr + 1'b1;
+      // later commands during the measured select-screen bursts. S_DONE GOs
+      // always take this path, including the exact downstream-drain edge, so
+      // the queue enable depends only on local registered control.
+      if (normal_push_w) begin
+        normal_q_mem[normal_q_wptr] <= normal_q_push_word;
+        normal_q_wptr <= normal_q_wptr_last ? '0 : (normal_q_wptr + 1'b1);
         normal_q_count <= normal_q_count + 1'b1;
+        if ((normal_q_count + 1'b1) > normal_q_highwater_r)
+          normal_q_highwater_r <= normal_q_count + 1'b1;
       end
+      if (normal_overflow_w) normal_q_overflow_r <= 1'b1;
 
       // Every write landing on DMA_COMMAND clears the DMA IRQ (:715), trigger
       // or not; a bit15 write from IDLE/DONE starts a blit (:713-717).
@@ -1020,11 +1062,9 @@ module wolf_dma
 
       // A normal queued GO launches through a registered head image. The
       // queue is popped only after the current blit has fully drained.
-      if ((state == S_DONE) && dma_done_ready_w && !trig_w &&
-          !restart_pending_r && (normal_q_count != 0)) begin
-        for (i = 0; i < DMA_NREGS; i = i + 1)
-          normal_launch_regf[i] <= normal_q_regf[normal_q_rptr][i];
-        normal_q_rptr <= normal_q_rptr + 1'b1;
+      if (normal_pop_w) begin
+        normal_launch_word <= normal_q_mem[normal_q_rptr];
+        normal_q_rptr <= normal_q_rptr_last ? '0 : (normal_q_rptr + 1'b1);
         normal_q_count <= normal_q_count - 1'b1;
         setup_from_normal_q_r <= 1'b1;
         busy_r <= 1'b1;

@@ -18,6 +18,8 @@ module wolf_top
   import tms34010_pkg::*;
 #(
   parameter ROM_HEX = "umk3_maindata.hex",
+  parameter logic [127:0] PIC_RESPONSE_BYTES =
+      128'h2B1E_4A0E_0217_6C60_B408_2509_DB01_9AF6,
   // video geometry — WOLF (UMK3): 400x254, 34010-programmed raster (wolf_video)
   parameter int H_ACT=400, H_FP=5, H_SYNC=43, H_BP=58,
   parameter int V_ACT=254, V_FP=15, V_SYNC=3, V_BP=17,
@@ -39,7 +41,7 @@ module wolf_top
   parameter [24:0] SCRATCH_WBASE = 25'h120000,   // (unused: wolf 1st flash defers the gfx unpack)
   parameter [23:0] PLANE_WORDS   = 24'h30000     // (unused, as above)
 )(
-  input  logic        clk,        // core clock (memory + SDRAM + video logic), ~96 MHz
+  input  logic        clk,        // core clock (memory + SDRAM + video logic), fitted 80 MHz
   input  logic        clk_cpu,    // UNUSED since P0019: the CPU now runs on `clk` gated by a
                                    // 1-in-4 clock-enable (cpu_ce) instead of this async /4 tap.
                                    // Port kept so the emu wiring is unchanged (easy revert).
@@ -145,7 +147,9 @@ module wolf_top
   // gfx-DDR3 pipeline audit (DIAG_GFX overlay; constants 0 unless USE_DDR3_GFX)
   output logic [25:0] dbg_gfx_wbeats,      // DDR3 byte-writes committed (full download = 0x1400000)
   output logic [15:0] dbg_gfx_srd,         // blitter gfx reads served (>0 = sprites are being fetched)
-  output logic [15:0] dbg_gfx_cgrd         // CPU gfx-window reads served (>0 = checksum path live)
+  output logic [15:0] dbg_gfx_cgrd,        // CPU gfx-window reads served (>0 = checksum path live)
+  output logic        dbg_dma_q_overflow,  // sticky: a component GO arrived while the queue was full
+  output logic [8:0]  dbg_dma_q_highwater  // maximum queued component GOs since reset
 );
   // Hold the CPU / memory / video in reset until the SDRAM controller has finished
   // its power-up init (the real MiSTer pattern: the core waits for SDRAM ready +
@@ -333,7 +337,10 @@ module wolf_top
   wire [18:0] dbg_fb_addr;
   wire [15:0] dbg_fb_wdata;
 `endif
-  wolf_memsys #(.ROM_HEX(ROM_HEX), .RAM_WORDS(32'h40000)) u_sys (
+  wolf_memsys #(
+    .ROM_HEX(ROM_HEX), .RAM_WORDS(32'h40000),
+    .PIC_RESPONSE_BYTES(PIC_RESPONSE_BYTES)
+  ) u_sys (
     .clk(clk), .rst(core_rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size),
     .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
@@ -367,6 +374,7 @@ module wolf_top
     .erase_start(1'b0), .erase_row0(9'd0), .erase_lines(10'd0),
     .erase_busy(erase_busy), .blit_busy(blit_busy), .vram_wr_busy(vram_wr_busy),
     .dbg_vram_cst(dbg_vram_cst),
+    .dbg_dma_q_overflow(dbg_dma_q_overflow), .dbg_dma_q_highwater(dbg_dma_q_highwater),
 `ifdef DIAG_FLIP
     .dbg_blit_trig(dbg_blit_trig), .dbg_blit_src(dbg_blit_src),
     .dbg_blit_wh(dbg_blit_wh), .dbg_blit_cmd(dbg_blit_cmd),

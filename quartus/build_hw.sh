@@ -11,6 +11,7 @@ QBIN=/c/intelFPGA_lite/17.0/quartus/bin64
 REV=Arcade-SmashTV
 MACRO="${1:-}"
 OUTNAME="${2:-Arcade-SmashTV}"
+QOUT="${QOUT:-output_files/q256}"
 RUN_MARKER="$ROOT/build_syn/hw_build.start"
 INPUT_HASH="$ROOT/build_syn/hw_inputs.sha256"
 
@@ -18,7 +19,7 @@ INPUT_HASH="$ROOT/build_syn/hw_inputs.sha256"
 # older raw/release RBF or log set that a later preflight could mistake for current.
 rm -f "$ROOT/build_syn/hw_map.log" "$ROOT/build_syn/hw_fit.log" \
       "$ROOT/build_syn/hw_sta.log" "$ROOT/build_syn/hw_asm.log" \
-      "$INPUT_HASH" "$ROOT/output_files/$REV.rbf" "$ROOT/releases/$OUTNAME.rbf"
+      "$INPUT_HASH" "$ROOT/$QOUT/$REV.rbf" "$ROOT/releases/$OUTNAME.rbf"
 mkdir -p "$ROOT/build_syn"
 : > "$RUN_MARKER"
 
@@ -58,5 +59,5 @@ echo "=== quartus_asm ==="
 "$QBIN/quartus_asm" $REV -c $REV 2>&1 | tee build_syn/hw_asm.log | grep -iE "error|successful" | tail -2
 
 mkdir -p releases
-cp -v "output_files/$REV.rbf" "releases/$OUTNAME.rbf"
+cp -v "$QOUT/$REV.rbf" "releases/$OUTNAME.rbf"
 echo "=== done: releases/$OUTNAME.rbf ==="

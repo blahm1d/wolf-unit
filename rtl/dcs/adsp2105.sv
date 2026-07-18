@@ -31,7 +31,8 @@ module adsp2105 #(
     parameter PF_LINES    = 512,         // Phase 5: prefetch-cache lines (8 B each; 512 =
                                          // one full 4 KB bank page). See dcs_mem.
     parameter EXT_ROM     = 0,           // 1 exposes real packed sound-ROM beat traffic
-    parameter CORE_CE_EN  = 0            // 1 advances architectural state on core_ce only
+    parameter CORE_CE_EN  = 0,           // 1 advances architectural state on core_ce only
+    parameter PCM_STREAM  = 0            // 1 strobes every captured PCM sample for hardware
 ) (
     // ---- CLOCKING SHAPE (Phase 8a item 3) -----------------------------------
     //  `clk` is a FREE-RUNNING core clock. This is an instruction-atomic
@@ -274,30 +275,30 @@ module adsp2105 #(
     // ---- Phase 6 (SYNTH-REFACTOR-PLAN §3): explicit instruction FSM ---------
     // Replaces the Phase-2 implicit fetch_ready/mem_stage priority chain with
     // named states. One instruction = S_FETCH -> S_DECODE -> [S_DRAIN ->]
-    // [S_DIV ->] [S_ROM ->] [S_MEM ->] [S_SHIFT ->] S_EXEC (stall states only when owed,
+    // [S_DIV ->] [S_ROM ->] [S_MEM ->] S_EXEC (stall states only when owed,
     // dispatched in the baseline priority order). S_BOOT = the Phase-3/5
     // streaming boot DMA (CPU held). IRQ/reset/reboot entry is an FSM branch
     // out of the check states (S_DECODE + every stall state -- the same clock
     // positions the Phase-2 chain evaluated them) back to S_FETCH/S_BOOT.
-    localparam [3:0] S_BOOT   = 4'd0,  // boot DMA streaming (boot_active)
-                     S_FETCH  = 4'd1,  // present PC to the PM fetch port
-                     S_DECODE = 4'd2,  // fetch_q valid: latch op + EA, dispatch
-                     S_DRAIN  = 4'd3,  // N19 autobuffer drain stream
-                     S_DIV    = 4'd4,  // N20 TX1-arm restoring divider
-                     S_ROM    = 4'd5,  // Phase-5 bank-window DDR3 stall
-                     S_MEM    = 4'd6,  // clocked-BRAM data-read issue
-                     S_SHIFT  = 4'd7,  // sequential ADSP shifter worker
-                     S_EXEC   = 4'd8;  // verbatim one-clock instruction commit
-    reg [3:0] state;
+    localparam [2:0] S_BOOT   = 3'd0,  // boot DMA streaming (boot_active)
+                     S_FETCH  = 3'd1,  // present PC to the PM fetch port
+                     S_DECODE = 3'd2,  // fetch_q valid: latch op + EA, dispatch
+                     S_DRAIN  = 3'd3,  // N19 autobuffer drain stream
+                     S_DIV    = 3'd4,  // N20 TX1-arm restoring divider
+                     S_ROM    = 3'd5,  // Phase-5 bank-window DDR3 stall
+                     S_MEM    = 3'd6,  // clocked-BRAM data-read issue
+                     S_EXEC   = 3'd7;  // verbatim one-clock instruction commit
+    reg [2:0] state;
     // loop stack
-    reg [17:0] loop_stack [0:3];  // {end_pc, cond}
-    reg [2:0]  loop_sp;
+    reg [13:0] loop_end  [0:3];
+    reg [3:0]  loop_cond [0:3];
+    integer    loop_sp;
     // pc stack (for DO-UNTIL top + CALL return)
     reg [13:0] pc_stack [0:15];
-    reg [4:0]  pc_sp;
+    integer    pc_sp;
     // cntr stack
     reg [13:0] cntr_stack [0:3];
-    reg [2:0]  cntr_sp;
+    integer    cntr_sp;
     // ---- Phase 7 (§4.2): board-reset input register ------------------------
     // One flop between the async board line and the FSM's boundary check (the
     // standard input synchronizer; also gives the TB's one-clock pulse the same
@@ -330,8 +331,10 @@ module adsp2105 #(
     // (Phase 7: the captured-IRQ replay arrays irq_at[]/irq_vec[] are GONE --
     //  the GENERATED-interrupt path below is the only source; the TB re-phrases
     //  the captured host IRQ2s as host-port pin writes at the same counts.)
-    reg [47:0] stat_stack [0:15]; // {mstat, imask, astat}
-    reg [4:0]  stat_sp;
+    reg [15:0] stat_mstat [0:15];
+    reg [15:0] stat_imask [0:15];
+    reg [15:0] stat_astat [0:15];
+    integer    stat_sp;
 
     // ---- Phase 7 (§4.1): on-chip TIMER --------------------------------------
     // Control regs are memory-mapped at DM 0x3FE0-0x3FFF (dcs.cpp control-reg
@@ -393,9 +396,7 @@ module adsp2105 #(
     reg [15:0] dac_slot_ctr;            // sample slots remaining until the next drain
     reg        dac_slot_go;             // set when a buffer-half of slots has elapsed
     reg [15:0] ab_cfg;                  // scratch: S1_AUTOBUF snapshot
-    reg [2:0]  ab_ir, ab_mr, ab_lr; // scratch
-    reg [15:0] ab_cnt;
-    reg [17:0] ab_reg;
+    integer    ab_ir, ab_mr, ab_lr, ab_cnt, ab_reg; // scratch
     // ---- host input latch + IRQ2 / IRQ1 state ------------------------------
     // dcs.cpp:1503-1520 dcs_delayed_data_w: a host byte write sets the ADSP IRQ2
     // line (level) + latches m_input_data. dcs.cpp:789: DCS1 auto-acks, so the
@@ -535,7 +536,6 @@ module adsp2105 #(
     reg        pm_rd_r;     // PM-data read (port B) this instruction
     reg        bank_rd_r;   // banked-ROM window read this instruction
     reg        tx1_r;       // TX1 write (divider owed) this instruction
-    reg        shift_r;     // shift unit owed this instruction
     reg [1:0]  mem_need_r;  // latched S_MEM requirement
 
     // ---- N20: TX1-arm pre-decode + sequenced restoring divider ---------------
@@ -560,7 +560,6 @@ module adsp2105 #(
          fetch_q[19:18] == 2'd3  && fetch_q[3:0] == 4'hB) ||  // 0x30-3F load reg imm
         (fetch_q[23:21] == 3'b100 && !fetch_q[20] &&
          fetch_q[19:18] == 2'd3  && fetch_q[3:0] == 4'hB);    // 0x80-8F reg = DM(imm)
-    wire pre_shift_op = (fetch_q[23:16] >= 8'h0E) && (fetch_q[23:16] <= 8'h13);
     // divider operands, decoded from the live S1_AUTOBUF shadow exactly as the
     // arm does (ireg = cfg[11:9]; mreg = {cfg[11], cfg[8:7]}; lreg = ireg) --
     // stable across the stall clocks (nothing executes, nothing writes ctl/DAG)
@@ -582,29 +581,16 @@ module adsp2105 #(
     // are EXACTLY the old one-clock burst's; the architectural COMMIT stays in
     // the retiring instruction's EXEC clock (see the drain block there).
     reg        dr_done;        // stream complete; EXEC may commit
-    reg [15:0] dr_idx;         // cycle j: capture sample j-1, issue read j
-    reg [17:0] dr_acc;         // address accumulator (baseline ab_reg semantics)
-    reg [15:0] dr_cnt;         // sample count latched at stream start
+    integer    dr_idx;         // cycle j: capture sample j-1, issue read j
+    integer    dr_acc;         // address accumulator (baseline ab_reg semantics)
+    integer    dr_cnt;         // sample count latched at stream start
     reg [1:0]  dr_region;      // region of the in-flight read
     reg [21:0] dr_rom_a;       // (unreachable) bank-window fallback address
     reg [15:0] dr_smp;         // captured sample
     wire        drain_pend  = ab_active && dac_slot_go;
     // (N20: the old drain_cnt_w runtime division is gone -- S_DRAIN reuses the
     //  arm-time quotient ab_drain_cnt; sim cross-check at the latch site.)
-    wire [17:0] dr_cur      = (dr_idx == 0) ? {2'b0, iR[ab_ireg]} : dr_acc;
-
-    // ---- S_SHIFT stream state: one-bit-per-clock ADSP shifter --------------
-    // This replaces the wide variable-shift barrel network in the hot execute
-    // cone. S_SHIFT has no architectural side effects; S_EXEC still performs
-    // shift_wb in the original lexical order, preserving every move/memory
-    // last-write-wins hazard.
-    reg [3:0]         sh_mode;
-    reg signed [7:0]  sh_sc;
-    reg [15:0]        sh_xr;
-    reg signed [31:0] sh_xs;
-    reg [31:0]        sh_xu;
-    reg signed [15:0] sh_e;
-    reg signed [15:0] sh_sev;
+    wire [31:0] dr_cur      = (dr_idx == 0) ? {16'h0, iR[ab_ireg]} : dr_acc;
 
     // ---- data-port address muxes ---------------------------------------------
     // Phase 6: S_DRAIN owns the ports while streaming; otherwise the S_DECODE
@@ -640,11 +626,11 @@ module adsp2105 #(
     assign rom_req  = boot_active
                     | (state == S_DECODE && pre_bank_rd)
                     | ((state == S_DRAIN || state == S_DIV || state == S_ROM ||
-                        state == S_MEM   || state == S_SHIFT || state == S_EXEC) && bank_rd_r);
+                        state == S_MEM   || state == S_EXEC) && bank_rd_r);
 
     // ---- ASTAT flag bits (adsp2100.h:459-466): SS=0x80 MV=0x40 Q=0x20 AS=0x10
     //      AC=0x08 AV=0x04 AN=0x02 AZ=0x01 ------------------------------------
-    function automatic logic cond_true(input [3:0] c);
+    function automatic integer cond_true(input [3:0] c);
         reg az, an, av, ac, as, mv;
         begin
             az = astat[0]; an = astat[1]; av = astat[2];
@@ -670,44 +656,6 @@ module adsp2105 #(
         end
     endfunction
 
-    task automatic pc_push(input [13:0] val);
-        integer si;
-        begin
-            for (si = 15; si > 0; si = si - 1)
-                pc_stack[si] <= pc_stack[si-1];
-            pc_stack[0] <= val;
-            pc_sp <= pc_sp + 1'b1;
-        end
-    endtask
-
-    task automatic pc_pop;
-        integer si;
-        begin
-            for (si = 0; si < 15; si = si + 1)
-                pc_stack[si] <= pc_stack[si+1];
-            pc_sp <= pc_sp - 1'b1;
-        end
-    endtask
-
-    task automatic cntr_push(input [13:0] val);
-        integer si;
-        begin
-            for (si = 3; si > 0; si = si - 1)
-                cntr_stack[si] <= cntr_stack[si-1];
-            cntr_stack[0] <= val;
-            cntr_sp <= cntr_sp + 1'b1;
-        end
-    endtask
-
-    task automatic cntr_pop;
-        integer si;
-        begin
-            for (si = 0; si < 3; si = si + 1)
-                cntr_stack[si] <= cntr_stack[si+1];
-            cntr_sp <= cntr_sp - 1'b1;
-        end
-    endtask
-
     // full condition evaluation incl. the CE side effect (2100ops.hxx:304
     // condition(): c==14 -> slow_condition() 316-325: pre-decrement CNTR, >0 =>
     // true, else pop the CNTR stack => false)
@@ -718,7 +666,7 @@ module adsp2105 #(
                 if ($signed({1'b0,cntr}) - 1 > 0) begin
                     cntr <= cntr - 1'b1;                          ct = 1'b1;
                 end else begin
-                    cntr <= cntr_stack[0]; cntr_pop(); ct = 1'b0;
+                    cntr <= cntr_stack[cntr_sp-1]; cntr_sp <= cntr_sp - 1; ct = 1'b0;
                 end
             end else ct = cond_true(c) ? 1'b1 : 1'b0;
         end
@@ -818,7 +766,7 @@ module adsp2105 #(
                       4'd3: imask <= val;
                       4'd4: icntl <= val;
                       4'd5: begin // CNTR write: push cntr stack, then load (wr_cntr)
-                              cntr_push(cntr);
+                              cntr_stack[cntr_sp] <= cntr; cntr_sp <= cntr_sp + 1;
                               cntr <= val[13:0];
                             end
                       4'd6: `SBR <= val;
@@ -828,7 +776,7 @@ module adsp2105 #(
                                                 // the decoder's run-length path uses it:
                                                 // 099C-099E AY0=CNTR / AR=AY0-1 / OWRCNTR=AR)
                       4'hF: begin               // TOPPCSTACK write (write_reg3 case 0x0f)
-                              pc_push(val[13:0]);
+                              pc_stack[pc_sp] <= val[13:0]; pc_sp <= pc_sp + 1;
                             end
                       4'hB: begin // TX1 (SPORT1 transmit): arm autobuffer (dcs.cpp sound_tx_callback)
                               // Phase 2: read the live control-reg SHADOWS (same values as
@@ -1426,7 +1374,6 @@ module adsp2105 #(
         // Phase 2/6: FSM state + drain-stream progress + ctl shadows
         state = S_FETCH; dr_done = 1'b0; dr_idx = 0; dr_acc = 0; dr_cnt = 0;
         div_done = 1'b0; div_i = 5'd0; div_q = 16'h0; ab_drain_cnt = 16'h0;  // N20
-        shift_done = 1'b0; shift_busy = 1'b0; shift_cnt = 6'd0; shift_work = 32'h0;
         dr_region = RG_DM; dr_rom_a = 22'h0; dr_smp = 16'h0;
         ctl_s1_autobuf = 16'h0; ctl_syscontrol = 16'h0;  // == cleared DM array
     end
@@ -1447,9 +1394,7 @@ module adsp2105 #(
     reg        [31:0] shift_res_v;   // SR1:SR0 result (OR-merged) for modes < 0xC
     reg        [15:0] shift_se_v, shift_sbr_v;
     reg               shift_ss_v, shift_se_we, shift_ss_we, shift_sbr_we;
-    reg               shift_done, shift_busy, shift_dir_right, shift_arith;
-    reg [5:0]         shift_cnt;
-    reg [31:0]        shift_work;
+    integer    li;
 
     // ======================================================================
     // Phase 6 (SYNTH-REFACTOR-PLAN §3 + §6 Phase 6): the multicycle-FSM cut.
@@ -1502,7 +1447,6 @@ module adsp2105 #(
         pm_we  = 1'b0;    // Phase 8c: default no PM write; the write sites set it (blocking)
         if (rst) begin
             dr_done <= 1'b0; dr_idx <= 0; div_done <= 1'b0; div_i <= 5'd0;   // Phase-2 progress clear
-            shift_done <= 1'b0; shift_busy <= 1'b0; shift_cnt <= 6'd0;
             pc <= 14'h0000; o_valid <= 1'b0; o_unimpl <= 1'b0; o_ppc <= 14'h0;
             dac_sample <= 16'h0;
             loop_sp <= 0; pc_sp <= 0; cntr_sp <= 0; cntr <= 14'h0;
@@ -1510,7 +1454,7 @@ module adsp2105 #(
             afb[0]<=0; afb[1]<=0; mfb[0]<=0; mfb[1]<=0; sbb[0]<=0; sbb[1]<=0; mrzb[0]<=0; mrzb[1]<=0;
             for (k=0;k<8;k=k+1) begin iR[k]<=0; mR[k]<=0; lR[k]<=0; baseR[k]<=0; lmask[k]<=14'h3fff; end
             for (k=0;k<32;k=k+1) gr[k]<=0;   // both banks (N14)
-            for (k=0;k<4;k=k+1)  loop_stack[k]<={NO_LOOP, 4'hF};
+            for (k=0;k<4;k=k+1)  loop_end[k]<=NO_LOOP;
             stat_sp <= 0;
             data_bank <= 11'h0; reboot_pending <= 1'b0; launch_boot(11'h0); // power-on boot, bank 0
             latch_control <= 16'h0C00; output_data <= 16'h0; // dcs_reset: both latches EMPTY (dcs.cpp:585-586)
@@ -1578,10 +1522,10 @@ module adsp2105 #(
           // bubble, never during boot). S_EXEC commits unconditionally; a
           // pending event is taken at the next boundary's S_DECODE, which is
           // the same instruction boundary the baseline took it at.
-          S_DECODE, S_DRAIN, S_DIV, S_ROM, S_MEM, S_SHIFT: begin
+          S_DECODE, S_DRAIN, S_DIV, S_ROM, S_MEM: begin
             o_valid <= 1'b0;
             if (reboot_pending) begin
-            dr_done <= 1'b0; dr_idx <= 0; div_done <= 1'b0; div_i <= 5'd0; shift_done <= 1'b0; shift_busy <= 1'b0;   // discard in-flight Phase-2 progress
+            dr_done <= 1'b0; dr_idx <= 0; div_done <= 1'b0; div_i <= 5'd0;   // discard in-flight Phase-2 progress
             // ---- SYSCONTROL soft-reboot: reset CPU, reload PM from CURRENT bank ----
             pc <= 14'h0000; o_valid <= 1'b0; o_unimpl <= 1'b0;
             loop_sp <= 0; pc_sp <= 0; cntr_sp <= 0; cntr <= 14'h0; stat_sp <= 0;
@@ -1589,7 +1533,7 @@ module adsp2105 #(
             afb[0]<=0; afb[1]<=0; mfb[0]<=0; mfb[1]<=0; sbb[0]<=0; sbb[1]<=0; mrzb[0]<=0; mrzb[1]<=0;
             for (k=0;k<8;k=k+1) begin iR[k]<=0; mR[k]<=0; lR[k]<=0; baseR[k]<=0; lmask[k]<=14'h3fff; end
             for (k=0;k<32;k=k+1) gr[k]<=0;   // both banks (N14)
-            for (k=0;k<4;k=k+1)  loop_stack[k]<={NO_LOOP, 4'hF};
+            for (k=0;k<4;k=k+1)  loop_end[k]<=NO_LOOP;
             launch_boot(reboot_bank);      // reload from the bank selected before the write
             reboot_pending <= 1'b0;
             irq2_line <= 1'b0; irq2_latch <= 1'b0; irq1_pulse <= 1'b0; // CPU reset clears irq
@@ -1600,7 +1544,7 @@ module adsp2105 #(
                 // dcs.cpp:1872-1879 = pulse CPU reset + dcs_boot only), so
                 // tim_scale/count/period persist; enable dies with MSTAT<=0.
             end else if (host_rst_r) begin
-            dr_done <= 1'b0; dr_idx <= 0; div_done <= 1'b0; div_i <= 5'd0; shift_done <= 1'b0; shift_busy <= 1'b0;   // discard in-flight Phase-2 progress
+            dr_done <= 1'b0; dr_idx <= 0; div_done <= 1'b0; div_i <= 5'd0;   // discard in-flight Phase-2 progress
             // ---- BOARD async reset (Phase 7 §4.2, dcs.cpp:1456 reset_w ->
             //      dcs_reset): reset bank to 0 + reload bank 0 (dcs.cpp:551-553
             //      + dcs_boot 593). Replaces the reset_ats[] replay; the pin is
@@ -1615,7 +1559,7 @@ module adsp2105 #(
             afb[0]<=0; afb[1]<=0; mfb[0]<=0; mfb[1]<=0; sbb[0]<=0; sbb[1]<=0; mrzb[0]<=0; mrzb[1]<=0;
             for (k=0;k<8;k=k+1) begin iR[k]<=0; mR[k]<=0; lR[k]<=0; baseR[k]<=0; lmask[k]<=14'h3fff; end
             for (k=0;k<32;k=k+1) gr[k]<=0;   // both banks (N14)
-            for (k=0;k<4;k=k+1)  loop_stack[k]<={NO_LOOP, 4'hF};
+            for (k=0;k<4;k=k+1)  loop_end[k]<=NO_LOOP;
             data_bank <= 11'h0; launch_boot(11'h0);
             latch_control <= 16'h0C00; // board reset_w -> dcs_reset SETs both latches EMPTY
                 // (dcs.cpp:585-586); output_data persists (dcs_reset does not clear it)
@@ -1635,7 +1579,7 @@ module adsp2105 #(
             // S_MEM is safe because those states are side-effect-free reads --
             // after the vector the boundary restarts and re-reads identical
             // values (memory is untouched; the drain commit never happened).
-            dr_done <= 1'b0; dr_idx <= 0; div_done <= 1'b0; div_i <= 5'd0; shift_done <= 1'b0; shift_busy <= 1'b0;
+            dr_done <= 1'b0; dr_idx <= 0; div_done <= 1'b0; div_i <= 5'd0;
             // ---- GENERATED interrupt (Phase 7: the ONLY interrupt source) ----
             // adsp2101_device::check_irqs (adsp2100.cpp:966-999): IRQ2 checked
             // first (level or latch per ICNTL bit2), then IRQ1 (autobuffer-wrap
@@ -1644,8 +1588,10 @@ module adsp2105 #(
             // mask check m_imask & (0x20 >> indx) -> IRQ2 indx=0 = bit5, IRQ1
             // indx=3 = bit2, TIMER indx=5 = bit0; push PC + status; vector =
             // 0x04 + indx*4; IMASK &= nesting? ~(0x3f>>indx) : ~0x3f (ICNTL bit4).
-            pc_push(pc);
-            stat_stack[stat_sp] <= {mstat, imask, astat}; stat_sp <= stat_sp + 1'b1;
+            pc_stack[pc_sp]     <= pc;      pc_sp   <= pc_sp + 1;
+            stat_mstat[stat_sp] <= mstat;
+            stat_imask[stat_sp] <= imask;
+            stat_astat[stat_sp] <= astat;   stat_sp <= stat_sp + 1;
             if ((icntl[2] ? irq2_latch : irq2_line) && imask[5]) begin
                 imask <= icntl[4] ? (imask & ~(16'h003F >> 0)) : (imask & ~16'h003F);
                 pc <= 14'h0004;                 // 0x04 + 0*4
@@ -1682,13 +1628,11 @@ module adsp2105 #(
                     pm_rd_r    <= pre_pm_rd;
                     bank_rd_r  <= pre_bank_rd;
                     tx1_r      <= pre_tx1_wr;
-                    shift_r    <= pre_shift_op;
                     mem_need_r <= mem_need;
                     if      (drain_pend && !dr_done)  state <= S_DRAIN;
                     else if (pre_tx1_wr && !div_done) state <= S_DIV;
                     else if (pre_bank_rd && !rom_rdy) state <= S_ROM;
                     else if (mem_need != 2'd0)        state <= S_MEM;
-                    else if (pre_shift_op && !shift_done) state <= S_SHIFT;
                     else                              state <= S_EXEC;
                 end
 
@@ -1732,22 +1676,27 @@ module adsp2105 #(
                   default : dr_smp = dm_q;
                 endcase
                 dac_emit_burst[dr_idx-1] <= dr_smp;
-                dac_sample <= dr_smp;    // last capture leaves the final sample on the port
+                dac_sample <= dr_smp;
+                // Hardware needs every sample, not merely the final sample of
+                // a DCS half-buffer. Keep the legacy end-of-burst strobe for
+                // the bit-exact F19 harness, and stream one sample per drain
+                // cycle only when the board wrapper explicitly selects it.
+                if (PCM_STREAM)
+                    dac_ce <= 1'b1;
             end
             if (dr_idx < dr_cnt) begin
                 // issue read dr_idx this clock (port address = dr_cur via the muxes)
                 dr_region <= dm_region(dr_cur[15:0]);
                 dr_rom_a  <= ({data_bank, 12'h0} + {10'h0, dr_cur[11:0]});
-                dr_acc    <= dr_cur + {2'b0, ab_incs};         // dcs.cpp:1975 reg += m_incs
+                dr_acc    <= dr_cur + {16'h0, ab_incs};        // dcs.cpp:1975 reg += m_incs
                 dr_idx    <= dr_idx + 1;
             end else begin
                 dr_done   <= 1'b1;       // all captured; EXEC commits next
                 // dispatch on: the baseline chain's next-priority stall
-                state     <= (tx1_r && !div_done)       ? S_DIV
-                           : (bank_rd_r && !rom_rdy)    ? S_ROM
-                           : (mem_need_r != 2'd0)       ? S_MEM
-                           : (shift_r && !shift_done)   ? S_SHIFT
-                           :                              S_EXEC;
+                state     <= (tx1_r && !div_done)    ? S_DIV
+                           : (bank_rd_r && !rom_rdy) ? S_ROM
+                           : (mem_need_r != 2'd0)    ? S_MEM
+                           :                           S_EXEC;
             end
                 end
 
@@ -1778,10 +1727,9 @@ module adsp2105 #(
                 div_nd <= {div_nd[14:0], 1'b0};
                 if (div_i == 5'd16) begin
                     div_done <= 1'b1;
-                    state    <= (bank_rd_r && !rom_rdy)    ? S_ROM
-                              : (mem_need_r != 2'd0)       ? S_MEM
-                              : (shift_r && !shift_done)   ? S_SHIFT
-                              :                              S_EXEC;
+                    state    <= (bank_rd_r && !rom_rdy) ? S_ROM
+                              : (mem_need_r != 2'd0)    ? S_MEM
+                              :                           S_EXEC;
                 end else
                     div_i    <= div_i + 5'd1;
             end
@@ -1798,9 +1746,7 @@ module adsp2105 #(
             //      into the cache (ROM is constant) and re-serves the address
             //      re-issued after the vector.
                     if (rom_rdy)
-                        state <= (mem_need_r != 2'd0)     ? S_MEM
-                               : (shift_r && !shift_done) ? S_SHIFT
-                               :                            S_EXEC;
+                        state <= (mem_need_r != 2'd0) ? S_MEM : S_EXEC;
                 end
 
                 S_MEM: begin
@@ -1809,53 +1755,10 @@ module adsp2105 #(
             //      valid next clock, consumed by S_EXEC). One clock; no
             //      architectural state changes; no retire (Gate-1 untouched;
             //      per the §0 crux the added clocks cannot move the PCM).
-                    state <= (shift_r && !shift_done) ? S_SHIFT : S_EXEC;
+                    state <= S_EXEC;
                 end
 
-                S_SHIFT: begin
-                    if (!shift_busy) begin
-                        sh_mode = op_r[14:11];
-                        sh_sc   = (op_r[23:16] == 8'h0F) ? op_r[7:0] : `G0(9)[7:0];
-                        sh_xr   = shift_xreg(op_r[10:8]);
-                        shift_res_v  <= 32'h0;
-                        shift_se_v   <= 16'h0;
-                        shift_ss_v   <= 1'b0;
-                        shift_sbr_v  <= 16'h0;
-                        shift_se_we  <= 1'b0;
-                        shift_ss_we  <= 1'b0;
-                        shift_sbr_we <= 1'b0;
-                        if (sh_mode < 4'hC) begin
-                            shift_dir_right = 1'b0; shift_arith = 1'b0; shift_cnt = 6'd0; shift_work = 32'h0;
-                            case (sh_mode)
-                              4'h0, 4'h1: begin shift_work = {sh_xr, 16'h0}; if (sh_sc > 0) begin shift_dir_right = 1'b0; if (sh_sc >= 8'sd32) shift_work = 32'h0; else shift_cnt = sh_sc; end else begin shift_dir_right = 1'b1; if (sh_sc <= -8'sd32) shift_work = 32'h0; else shift_cnt = -sh_sc; end end
-                              4'h2, 4'h3: begin shift_work = {16'h0, sh_xr}; if (sh_sc > 0) begin shift_dir_right = 1'b0; if (sh_sc >= 8'sd32) shift_work = 32'h0; else shift_cnt = sh_sc; end else begin shift_dir_right = 1'b1; if (sh_sc <= -8'sd32) shift_work = 32'h0; else shift_cnt = -sh_sc; end end
-                              4'h4, 4'h5: begin shift_work = {sh_xr, 16'h0}; if (sh_sc > 0) begin shift_dir_right = 1'b0; if (sh_sc >= 8'sd32) shift_work = 32'h0; else shift_cnt = sh_sc; end else begin shift_dir_right = 1'b1; shift_arith = 1'b1; if (sh_sc <= -8'sd32) shift_work = sh_xr[15] ? 32'hFFFF_FFFF : 32'h0; else shift_cnt = -sh_sc; end end
-                              4'h6, 4'h7: begin shift_work = {{16{sh_xr[15]}}, sh_xr}; if (sh_sc > 0) begin shift_dir_right = 1'b0; if (sh_sc >= 8'sd32) shift_work = 32'h0; else shift_cnt = sh_sc; end else begin shift_dir_right = 1'b1; shift_arith = 1'b1; if (sh_sc <= -8'sd32) shift_work = sh_xr[15] ? 32'hFFFF_FFFF : 32'h0; else shift_cnt = -sh_sc; end end
-                              4'h8, 4'h9: begin sh_xs = $signed({sh_xr, 16'h0}); if (sh_sc > 0) begin shift_work = {astat[3], sh_xs[31:1]}; shift_dir_right = 1'b1; shift_cnt = sh_sc - 8'sd1; end else begin shift_work = sh_xs; shift_dir_right = 1'b0; if (sh_sc <= -8'sd32) shift_work = 32'h0; else shift_cnt = -sh_sc; end end
-                              default: begin shift_work = {16'h0, sh_xr}; if (sh_sc > 0) begin shift_dir_right = 1'b1; if (sh_sc >= 8'sd32) shift_work = 32'h0; else shift_cnt = sh_sc; end else begin shift_dir_right = 1'b0; if (sh_sc <= -8'sd32) shift_work = 32'h0; else shift_cnt = -sh_sc; end end
-                            endcase
-                            if (shift_cnt == 6'd0) begin shift_res_v <= sh_mode[0] ? ({`G0(15), `G0(14)} | shift_work) : shift_work; shift_done <= 1'b1; state <= S_EXEC; end
-                            else shift_busy <= 1'b1;
-                        end else begin
-                            sh_xs = $signed({{16{sh_xr[15]}}, sh_xr});
-                            case (sh_mode)
-                              4'hC: begin if (sh_xs < 0) begin shift_ss_v <= 1'b1; shift_ss_we <= 1'b1; sh_e = clz32(~sh_xs) - 16 - 1; end else begin shift_ss_v <= 1'b0; shift_ss_we <= 1'b1; sh_e = clz32(sh_xs) - 16 - 1; end sh_sev = -sh_e; shift_se_v <= sh_sev; shift_se_we <= 1'b1; end
-                              4'hD: begin if (astat[2]) begin sh_sev = 16'sd1; shift_se_v <= sh_sev; shift_se_we <= 1'b1; shift_ss_v <= (sh_xs < 0) ? 1'b0 : 1'b1; shift_ss_we <= 1'b1; end else begin if (sh_xs < 0) begin shift_ss_v <= 1'b1; shift_ss_we <= 1'b1; sh_e = clz32(~sh_xs) - 16 - 1; end else begin shift_ss_v <= 1'b0; shift_ss_we <= 1'b1; sh_e = clz32(sh_xs) - 16 - 1; end sh_sev = -sh_e; shift_se_v <= sh_sev; shift_se_we <= 1'b1; end end
-                              4'hE: begin if ($signed(`G0(9)[7:0]) == -8'sd15) begin sh_e = clz32((astat[7] ? ~sh_xs : sh_xs) & 32'h0000ffff) - 1; sh_sev = -sh_e; shift_se_v <= sh_sev; shift_se_we <= 1'b1; end end
-                              4'hF: begin sh_e = clz32((sh_xs < 0) ? ~sh_xs : sh_xs) - 16 - 1; if (sh_e < -$signed(`SBR)) begin sh_sev = -sh_e; shift_sbr_v <= sh_sev; shift_sbr_we <= 1'b1; end end
-                            endcase
-                            shift_done <= 1'b1; state <= S_EXEC;
-                        end
-                    end else begin
-                        if (shift_dir_right) sh_xu = shift_arith ? {shift_work[31], shift_work[31:1]} : {1'b0, shift_work[31:1]};
-                        else sh_xu = {shift_work[30:0], 1'b0};
-                        shift_work <= sh_xu;
-                        if (shift_cnt <= 6'd1) begin shift_res_v <= sh_mode[0] ? ({`G0(15), `G0(14)} | sh_xu) : sh_xu; shift_done <= 1'b1; shift_busy <= 1'b0; shift_cnt <= 6'd0; state <= S_EXEC; end
-                        else shift_cnt <= shift_cnt - 6'd1;
-                    end
-                end
-
-                default: ;   // unreachable (outer case covers these stall states)
+                default: ;   // unreachable (outer case covers these five)
               endcase
             end
           end
@@ -1902,7 +1805,7 @@ module adsp2105 #(
           // ================================================================
           S_EXEC: begin
             state <= S_FETCH;                 // consume; next clock re-fetches new PC
-            dr_done <= 1'b0; dr_idx <= 0; div_done <= 1'b0; div_i <= 5'd0; shift_done <= 1'b0; shift_busy <= 1'b0;  // fresh progress for the next boundary
+            dr_done <= 1'b0; dr_idx <= 0; div_done <= 1'b0; div_i <= 5'd0;  // fresh progress for the next boundary
             // -------- fetch --------
             o_ppc   <= pc;
             o_valid <= 1'b1;
@@ -1968,12 +1871,13 @@ module adsp2105 #(
                     ab_cnt = dr_cnt;    // latched at stream start (= ab_size/(2*incs))
                     ab_reg = dr_cur;    // final pointer after cnt increments (cnt==0 -> iR unchanged)
                     dac_burst_len = ab_cnt;                      // #samples in this burst
-                    dac_ce <= 1'b1;                              // strobe: burst valid this clock
+                    if (!PCM_STREAM)
+                        dac_ce <= 1'b1;                          // legacy F19 burst strobe
                     // wrap check vs the LIVE DAG base (dcs.cpp:1983 m_ireg_base =
                     // m_cpu->get_ibase(m_ireg), i.e. m_base[ireg], not an armed-time
                     // snapshot)
-                    if (ab_reg >= ({4'b0, baseR[ab_ireg]} + {2'b0, ab_size})) begin
-                        ab_reg = {4'b0, baseR[ab_ireg]};  // reset to base (dcs.cpp:1984-1987)
+                    if (ab_reg >= ({16'h0, baseR[ab_ireg]} + ab_size)) begin
+                        ab_reg = {16'h0, baseR[ab_ireg]};  // reset to base (dcs.cpp:1984-1987)
                         irq1_pulse <= 1'b1;         // pulse IRQ1 on wrap (dcs.cpp:1990-1991)
                     end
                     iR[ab_ireg]  <= ab_reg & 16'h3FFF;
@@ -1998,50 +1902,36 @@ module adsp2105 #(
 `endif
             hi = op[23:16];
 
-            // -------- Phase 8c: shared datapath.  Gate each unit by opcode class
-            //          so synthesis can prune the non-participating mux/fanout
-            //          cones instead of feeding MAC/ALU/shift for every instr. ---
-            mac_r        = 64'sh0;
-            alu_res      = 32'h0;
-            shift_res_v  = 32'h0;
-            shift_se_v   = 16'h0;
-            shift_ss_v   = 1'b0;
-            shift_sbr_v  = 16'h0;
-            shift_se_we  = 1'b0;
-            shift_ss_we  = 1'b0;
-            shift_sbr_we = 1'b0;
-
-            if (((hi >= 8'h20) && (hi <= 8'h7F)) && !op[17] && (op[16:13] != 4'h0))
-                mac_r = mac_r64_f(op[16:13]);
-
-            if (((hi >= 8'h20) && (hi <= 8'h7F) && op[17] && (op[16:13] != 4'h0)) ||
-                (hi == 8'h06) || (hi == 8'h07))
-                alu_res = alu_eval(op[16:13], alu_xread(op[10:8]), alu_yread(op[12:11]));
-
-            // Shift results are produced by S_SHIFT. Keep S_EXEC as writeback only.
+            // -------- Phase 8c: shared datapath, evaluated ONCE per instruction
+            //          (single HW instance; consumed by the case writebacks) -----
+            mac_r   = mac_r64_f(op[16:13]);
+            alu_res = alu_eval(op[16:13], alu_xread(op[10:8]), alu_yread(op[12:11]));
+            shift_eval(op[14:11], op[10:8], (hi==8'h0F) ? op[7:0] : `G0(9)[7:0],
+                       shift_res_v, shift_se_v, shift_ss_v, shift_sbr_v,
+                       shift_se_we, shift_ss_we, shift_sbr_we);
 
             // -------- sequencer default advance (with loop handling) --------
             do_loop_back = 1'b0; do_loop_exit = 1'b0;
-            if (loop_sp != 0 && pc == loop_stack[loop_sp-1'b1][17:4]) begin
-                if (loop_stack[loop_sp-1'b1][3:0] == 4'hE) begin
+            if (loop_sp != 0 && pc == loop_end[loop_sp-1]) begin
+                if (loop_cond[loop_sp-1] == 4'hE) begin
                     // CE: predecrement cntr; >0 keep looping else exit+pop cntr
                     if ($signed({1'b0,cntr}) - 1 > 0) begin
                         cntr <= cntr - 1'b1; do_loop_back = 1'b1;
                     end else begin
                         cntr <= cntr - 1'b1;
-                        cntr <= cntr_stack[0]; cntr_pop(); // pop restores
+                        cntr <= cntr_stack[cntr_sp-1]; cntr_sp <= cntr_sp - 1; // pop restores
                         do_loop_exit = 1'b1;
                     end
-                end else if (cond_true(loop_stack[loop_sp-1'b1][3:0])) begin
+                end else if (cond_true(loop_cond[loop_sp-1])) begin
                     do_loop_back = 1'b1;          // condition not yet met -> loop
                 end else begin
                     do_loop_exit = 1'b1;          // met -> fall through
                 end
             end
 
-            if (do_loop_back)      pc <= pc_stack[0];
+            if (do_loop_back)      pc <= pc_stack[pc_sp-1];
             else if (do_loop_exit) begin
-                loop_sp <= loop_sp - 1; pc_pop(); pc <= pc + 1'b1;
+                loop_sp <= loop_sp - 1; pc_sp <= pc_sp - 1; pc <= pc + 1'b1;
             end else               pc <= pc + 1'b1;
 
             // -------- execute (control-flow + counter effects) --------------
@@ -2080,7 +1970,7 @@ module adsp2105 #(
                   cond_eval(op[3:0], cflag);
                   if (cflag) begin
                       if (op[4]) begin
-                          pc_push(pc + 1'b1);
+                          pc_stack[pc_sp] <= pc + 1'b1; pc_sp <= pc_sp + 1;
                       end
                       pc <= iR[{1'b1, op[7:6]}][13:0];
                   end
@@ -2089,11 +1979,11 @@ module adsp2105 #(
               8'h0A: begin  // conditional RTS / RTI
                   cond_eval(op[3:0], cflag);
                   if (cflag) begin
-                      pc <= pc_stack[0]; pc_pop();   // pop return PC
+                      pc <= pc_stack[pc_sp-1]; pc_sp <= pc_sp - 1;   // pop return PC
                       if (op[4]) begin                               // RTI: restore status
-                          set_mstat(stat_stack[stat_sp-1'b1][47:32]); // may swap bank back
-                          imask <= stat_stack[stat_sp-1'b1][31:16];
-                          astat <= stat_stack[stat_sp-1'b1][15:0];
+                          set_mstat(stat_mstat[stat_sp-1]);          // may swap bank back
+                          imask <= stat_imask[stat_sp-1];
+                          astat <= stat_astat[stat_sp-1];
                           stat_sp <= stat_sp - 1;
                       end
                   end
@@ -2168,9 +2058,11 @@ module adsp2105 #(
               end
 
               8'h14,8'h15,8'h16,8'h17: begin           // DO <addr> UNTIL <cond>
-                  loop_stack[loop_sp] <= {op[17:4], op[3:0]};
+                  loop_end [loop_sp] <= op[17:4];
+                  loop_cond[loop_sp] <= op[3:0];
                   loop_sp            <= loop_sp + 1;
-                  pc_push(pc + 1'b1);      // loop top = next instr
+                  pc_stack[pc_sp]    <= pc + 1'b1;      // loop top = next instr
+                  pc_sp              <= pc_sp + 1;
               end
 
               8'h18,8'h19,8'h1A,8'h1B,                  // conditional JUMP/CALL imm (op[18]=CALL)
@@ -2179,7 +2071,7 @@ module adsp2105 #(
                   cond_eval(op[3:0], cflag);
                   if (cflag) begin
                       if (op[18]) begin                 // CALL: push return address (pc+1)
-                          pc_push(pc + 1'b1);
+                          pc_stack[pc_sp] <= pc + 1'b1; pc_sp <= pc_sp + 1;
                       end
                       pc <= tgt;                        // overrides default advance
                   end

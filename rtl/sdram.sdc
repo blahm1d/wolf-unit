@@ -68,12 +68,14 @@ set_multicycle_path -hold  3 -from [get_registers {*u_dma|blit_irq*}] -to $cpu_r
 
 # ---- DCS ADSP clock-enable multicycle ----------------------------------------------------
 # wolf_dcs_board advances the instruction-atomic ADSP and its ROM-cache FSM on
-# dcs_ce once every two clk_sys cycles. Host/DAC/DDR one-cycle events are
+# dcs_ce once every three clk_sys cycles. Host/DAC/DDR one-cycle events are
 # stretched at the board/cache boundary, so only paths wholly inside this CE
 # domain are relaxed.
-set dcs_regs [get_registers {*wolf_dcs_board:u_dcs_board|adsp2105:u_adsp|*}]
-set_multicycle_path -setup 2 -from $dcs_regs -to $dcs_regs
-set_multicycle_path -hold  1 -from $dcs_regs -to $dcs_regs
+# Match the integrated u_dcs_board and the standalone u_dcs_only_board used by
+# the silicon audio diagnostic. Both instantiate the identical CE-gated core.
+set dcs_regs [get_registers {*wolf_dcs_board:u_dcs*board|adsp2105:u_adsp|*}]
+set_multicycle_path -setup 3 -from $dcs_regs -to $dcs_regs
+set_multicycle_path -hold  2 -from $dcs_regs -to $dcs_regs
 
 # DIAG_BOOT overlay: a slow diagnostic display whose pixel datapath is ce_pix-gated (1-in-12) and
 # whose inputs are stable/slow core+derail signals. Relax ALL paths INTO it. Safe because a

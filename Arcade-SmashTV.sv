@@ -133,7 +133,9 @@ assign DDRAM_CLK = clk_sys;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 assign {UART_RTS, UART_TXD, UART_DTR} = 0;
 assign USER_OUT = '1;
-assign LED_DISK  = 0;
+// Queue-pressure telemetry for cabinet stress tests: disk LED 0 means the
+// component queue reached 128 entries; disk LED 1 is sticky true overflow.
+assign LED_DISK  = {dbg_dma_q_overflow, (dbg_dma_q_highwater >= 9'd128)};
 assign LED_POWER = 0;
 assign LED_USER  = ioctl_download;
 assign BUTTONS   = 0;
@@ -156,20 +158,39 @@ assign SDRAM_CLK = clk_sdram;
 
 `include "build_id.v"
 localparam CONF_STR = {
+	`ifdef NBA_HANGTIME
+	"A.NBA Hangtime;;",
+	`else
 	"A.UMK3;;",
+	`endif
 	"O1,Aspect Ratio,4:3,16:9;",
+	`ifdef DCS_ONLY_TEST
+	"O2,DCS Test Audio,DCS,Tone;",
+	`endif
 	"O46,Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
 	"-;",
 	"DIP;",
+	"O8,Test Switch,Off,On;",
+	"O9,Service Credit,Off,On;",
+	"OA,Volume Down,Off,On;",
+	"OB,Volume Up,Off,On;",
+	`ifdef NBA_HANGTIME
+	"OC,Cabinet,2 Players,4 Players;",
+	`endif
 	"-;",
 	"R0,Reset;",
+	`ifdef NBA_HANGTIME
+	"J1,Turbo,Shoot / Block,Pass / Steal,Start,Coin;",
+	"jn,A,X,Y,Start,Select;",
+	`else
 	"J1,High Punch,Low Punch,Block,High Kick,Low Kick,Run,Start,Coin;",
 	"jn,X,Y,A,B,R,L,Start,Select;",
+	`endif
 	"V,v",`BUILD_DATE
 };
 
 ////////////////////////////////////////////////////////////////////////////////
-// CLOCKS — clk_sys/clk_sdram = 96 MHz (SDRAM+CPU+video), clk_snd = 12 MHz (CVSD)
+// CLOCKS — clk_sys/clk_sdram = fitted 80 MHz, clk_snd = 12 MHz (legacy port)
 ////////////////////////////////////////////////////////////////////////////////
 wire clk_sys, clk_sdram, clk_snd, clk_cpu;
 wire locked;
@@ -178,8 +199,8 @@ pll pll
 (
 	.rst(RESET),
 	.refclk(CLK_50M),
-	.outclk_0(clk_sys),      // 96 MHz
-	.outclk_1(clk_sdram),    // 96 MHz, phase-shifted for the SDRAM chip
+	.outclk_0(clk_sys),      // 80 MHz
+	.outclk_1(clk_sdram),    // 80 MHz, phase-shifted for the SDRAM chip
 	.outclk_2(clk_snd),      // 12 MHz sound-board clock
 	.outclk_3(clk_cpu),      // 24 MHz CPU clock (TMS34010 execute path maxes ~30 MHz)
 	.locked(locked)
@@ -205,7 +226,7 @@ wire        ioctl_wr;
 wire        ioctl_download;
 wire  [7:0] ioctl_index;
 
-wire [15:0] joystick_0, joystick_1;
+wire [15:0] joystick_0, joystick_1, joystick_2, joystick_3;
 
 hps_io #(.CONF_STR(CONF_STR)) hps_io
 (
@@ -227,7 +248,9 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 	.ioctl_index(ioctl_index),
 
 	.joystick_0(joystick_0),
-	.joystick_1(joystick_1)
+	.joystick_1(joystick_1),
+	.joystick_2(joystick_2),
+	.joystick_3(joystick_3)
 );
 wire yt_ioctl_wait;
 wire gfxdl_wait;
@@ -247,6 +270,8 @@ wire dbg_derailed; wire [31:0] dbg_culprit_pc, dbg_derail_pc; wire [15:0] dbg_cu
 wire [31:0] dbg_iol_drop, dbg_iol_wrs;   // P0020 download audit (dropped / accepted FIFO pushes)
 wire [25:0] dbg_gfx_wbeats;              // gfx-DDR3 audit (constants 0 unless USE_DDR3_GFX)
 wire [15:0] dbg_gfx_srd, dbg_gfx_cgrd;
+wire dbg_dma_q_overflow;
+wire [8:0] dbg_dma_q_highwater;
 wire [7:0] ov_r, ov_g, ov_b; wire ov_hs, ov_vs, ov_hb, ov_vb, ov_de;
 
 // arcade_video source: the boot overlay under +define+DIAG_BOOT, else the real core.
@@ -262,12 +287,45 @@ wire [7:0] ov_r, ov_g, ov_b; wire ov_hs, ov_vs, ov_hb, ov_vb, ov_de;
     `define DIAG_BOOT
   `endif
 `endif
+`ifdef DCS_ONLY_TEST
+reg [9:0] dcs_v_hcnt = 10'd0;
+reg [8:0] dcs_v_vcnt = 9'd0;
+reg [7:0] dcs_diag_stage = 8'd0;
+always @(posedge clk_sys) begin
+	if (ce_pix) begin
+		if (dcs_v_hcnt == 10'd639) begin
+			dcs_v_hcnt <= 10'd0;
+			dcs_v_vcnt <= (dcs_v_vcnt == 9'd261) ? 9'd0 : dcs_v_vcnt + 9'd1;
+		end else begin
+			dcs_v_hcnt <= dcs_v_hcnt + 10'd1;
+		end
+	end
+end
+wire       dcs_v_visible = (dcs_v_hcnt < 10'd512) && (dcs_v_vcnt < 9'd240);
+wire [2:0] dcs_diag_idx = dcs_v_hcnt[8:6];
+wire       dcs_diag_area = dcs_v_visible && (dcs_v_vcnt < 9'd64);
+wire       dcs_diag_edge = (dcs_v_hcnt[5:0] == 6'd63);
+wire       dcs_diag_ok = dcs_diag_stage[dcs_diag_idx];
+wire [7:0] av_r = !dcs_v_visible ? 8'h00 :
+                  dcs_diag_area ? (dcs_diag_edge ? 8'hff : (dcs_diag_ok ? 8'h10 : 8'hb0)) :
+                  {dcs_v_vcnt[4:0], 3'b000};
+wire [7:0] av_g = !dcs_v_visible ? 8'h00 :
+                  dcs_diag_area ? (dcs_diag_edge ? 8'hff : (dcs_diag_ok ? 8'hd0 : 8'h10)) :
+                  {dcs_v_hcnt[5:0], 2'b00};
+wire [7:0] av_b = !dcs_v_visible ? 8'h00 :
+                  dcs_diag_area ? (dcs_diag_edge ? 8'hff : 8'h10) : 8'h30;
+wire       av_hs = (dcs_v_hcnt >= 10'd552) && (dcs_v_hcnt < 10'd608);
+wire       av_vs = (dcs_v_vcnt >= 9'd244) && (dcs_v_vcnt < 9'd248);
+wire       av_hb = !dcs_v_visible;
+wire       av_vb = (dcs_v_vcnt >= 9'd240);
+`else
 `ifdef DIAG_BOOT
 wire [7:0] av_r = ov_r, av_g = ov_g, av_b = ov_b;
 wire       av_hs = ov_hs, av_vs = ov_vs, av_hb = ov_hb, av_vb = ov_vb;
 `else
 wire [7:0] av_r = r, av_g = g, av_b = b;
 wire       av_hs = hsync, av_vs = vsync, av_hb = hblank, av_vb = vblank;
+`endif
 `endif
 
 arcade_video #(.WIDTH(512), .DW(24)) arcade_video
@@ -422,15 +480,59 @@ wire        dcsdl_dl_wr;
 wire [24:0] dcsdl_dl_addr;
 wire [7:0]  dcsdl_dl_data;
 wire        dcs_dl_ack;
+wire        dcs_fifo_idle;
 wolf_gfxdl_fifo u_dcsdlfifo (
 	.clk(clk_sys), .sdram_por(sdram_por),
 	.push(dcs_download & ioctl_wr), .push_addr({3'b000, ioctl_addr[21:0]}), .push_data(ioctl_dout[7:0]),
-	.wait_o(dcsdl_wait), .idle_o(),
+	.wait_o(dcsdl_wait), .idle_o(dcs_fifo_idle),
 	.dl_wr(dcsdl_dl_wr), .dl_addr(dcsdl_dl_addr), .dl_data(dcsdl_dl_data), .dl_ack(dcs_dl_ack),
 	.dbg_pushes());
 
 ////////////////////////////////////////////////////////////////////////////////
-// CONTROLS -> Wolf-unit input word {DSW, IN2, IN1, IN0} (active-low). Gospel:
+// CONTROLS -> Wolf-unit input word {DSW, IN2, IN1, IN0} (active-low).
+`ifdef NBA_HANGTIME
+// Hangtime: IN0=P1/P2, IN1=P3/P4; each player has Turbo, Shoot/Block,
+// Pass/Steal, Start, and Coin. joystick_2/3 provide the four-player cabinet.
+wire p1_up=joystick_0[3], p1_dn=joystick_0[2], p1_lf=joystick_0[1], p1_rt=joystick_0[0];
+wire p1_turbo=joystick_0[4], p1_shoot=joystick_0[5], p1_pass=joystick_0[6];
+wire p1_start=joystick_0[7], p1_coin=joystick_0[8];
+wire p2_up=joystick_1[3], p2_dn=joystick_1[2], p2_lf=joystick_1[1], p2_rt=joystick_1[0];
+wire p2_turbo=joystick_1[4], p2_shoot=joystick_1[5], p2_pass=joystick_1[6];
+wire p2_start=joystick_1[7], p2_coin=joystick_1[8];
+wire p3_up=joystick_2[3], p3_dn=joystick_2[2], p3_lf=joystick_2[1], p3_rt=joystick_2[0];
+wire p3_turbo=joystick_2[4], p3_shoot=joystick_2[5], p3_pass=joystick_2[6];
+wire p3_start=joystick_2[7], p3_coin=joystick_2[8];
+wire p4_up=joystick_3[3], p4_dn=joystick_3[2], p4_lf=joystick_3[1], p4_rt=joystick_3[0];
+wire p4_turbo=joystick_3[4], p4_shoot=joystick_3[5], p4_pass=joystick_3[6];
+wire p4_start=joystick_3[7], p4_coin=joystick_3[8];
+
+wire [15:0] in0 = ~{1'b0, p2_turbo, p2_pass, p2_shoot, p2_rt, p2_lf, p2_dn, p2_up,
+                    1'b0, p1_turbo, p1_pass, p1_shoot, p1_rt, p1_lf, p1_dn, p1_up};
+wire [15:0] in1 = ~{1'b0, p4_turbo, p4_pass, p4_shoot, p4_rt, p4_lf, p4_dn, p4_up,
+                    1'b0, p3_turbo, p3_pass, p3_shoot, p3_rt, p3_lf, p3_dn, p3_up};
+wire test_switch    = status[8];
+wire service_credit = status[9]  | (test_switch & p1_start);
+wire vol_down       = status[10] | (test_switch & p1_dn);
+wire vol_up         = status[11] | (test_switch & p1_up);
+wire [15:0] in2_active =
+	(p1_coin        ? 16'h0001 : 16'h0000) |
+	(p2_coin        ? 16'h0002 : 16'h0000) |
+	(p1_start       ? 16'h0004 : 16'h0000) |
+	(p2_start       ? 16'h0020 : 16'h0000) |
+	(service_credit ? 16'h0040 : 16'h0000) |
+	(p3_coin        ? 16'h0080 : 16'h0000) |
+	(p4_coin        ? 16'h0100 : 16'h0000) |
+	(p3_start       ? 16'h0200 : 16'h0000) |
+	(p4_start       ? 16'h0400 : 16'h0000) |
+	(vol_down       ? 16'h0800 : 16'h0000) |
+	(vol_up         ? 16'h1000 : 16'h0000);
+wire [15:0] in2 = ~in2_active;
+// MAME defaults: powerup test off, 2-player cabinet, CMOS coinage. OC only
+// changes the cabinet bit for four-player operation.
+wire [15:0] dsw_base = status[12] ? 16'h7FFD : 16'h7F7D;
+wire [15:0] dsw = test_switch ? (dsw_base & ~16'h0001) : dsw_base;
+`else
+// UMK3 gospel:
 // mame-gospel/midway/midwunit.cpp INPUT_PORTS_START(mk3):136-215 (umk3 shares the "mk3"
 // ioport tag per its GAME() macro). Bit map (ACTIVE-LOW; unlisted bits = IPT_UNUSED, tied
 // inactive/1): IN0[3:0]=P1 U/D/L/R, [6:4]=P1 HP/Block/HK, [11:8]=P2 U/D/L/R, [14:12]=P2
@@ -451,8 +553,19 @@ wire p2_lk=joystick_1[8], p2_run=joystick_1[9], p2_start=joystick_1[10], p2_coin
 wire [15:0] in0 = ~{1'b0, p2_hk, p2_blk, p2_hp, p2_rt, p2_lf, p2_dn, p2_up,
                     1'b0, p1_hk, p1_blk, p1_hp, p1_rt, p1_lf, p1_dn, p1_up};
 wire [15:0] in1 = ~{8'd0, 1'b0, p2_run, p2_lk, p2_lp, 1'b0, p1_run, p1_lk, p1_lp};
-wire [15:0] in2 = ~{1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0,
-                    1'b0, 1'b0, p2_start, 1'b0, 1'b0, p1_start, p2_coin, p1_coin};
+wire test_switch    = status[8];
+wire service_credit = status[9]  | (test_switch & p1_start);
+wire vol_down       = status[10] | (test_switch & p1_dn);
+wire vol_up         = status[11] | (test_switch & p1_up);
+wire [15:0] in2_active =
+	(p1_coin        ? 16'h0001 : 16'h0000) |
+	(p2_coin        ? 16'h0002 : 16'h0000) |
+	(p1_start       ? 16'h0004 : 16'h0000) |
+	(p2_start       ? 16'h0020 : 16'h0000) |
+	(service_credit ? 16'h0040 : 16'h0000) |
+	(vol_down       ? 16'h0800 : 16'h0000) |
+	(vol_up         ? 16'h1000 : 16'h0000);
+wire [15:0] in2 = ~in2_active;
 // DSW: gospel-exact MAME defaults (mame-gospel/midway/midwunit.cpp INPUT_PORTS_START(mk3):
 // 166-213), NOT a blanket 0xFFFF. That blanket value matched most fields by coincidence
 // (Test Switch=Off, Coinage=USA-1 both happen to be "all associated bits=1") but got
@@ -472,7 +585,8 @@ wire [15:0] in2 = ~{1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0,
 // 0xFD7D — exactly what MAME measures on every idle DSW read (mame-gospel/trace/
 // exp2b_iobreak.txt:3 off=0187FFA0 lastval=FD7D; freshreg.tr:45657 A0=FFFFFD7D
 // right after the FFBA2190 DSW read). Leaving them 0 was wrong-by-measurement.
-wire [15:0] dsw = 16'hFD7D;
+wire [15:0] dsw = test_switch ? (16'hFD7D & ~16'h0001) : 16'hFD7D;
+`endif
 
 wire [63:0] inputs = {dsw, in2, in1, in0};
 
@@ -497,7 +611,168 @@ always @(posedge clk_sys)
 // Core-top selection: the real Y-unit core, or (with +define+DIAG_SDRAM) the self-contained
 // SDRAM loopback diagnostic (rtl/diag/smashtv_diag_top.sv) — same ports, so no rewiring. The
 // diagnostic discards the CPU and paints the SDRAM read/write self-test result to the screen.
-wolf_top #(.ROM_HEX("")) wolf_top
+`ifdef DCS_ONLY_TEST
+assign yt_ioctl_wait = 1'b0;
+assign gfx_dl_ack = 1'b1;
+assign gfx_writer_idle = 1'b1;
+assign dbg_gfx_wbeats = 26'd0;
+assign dbg_gfx_srd = 16'd0;
+assign dbg_gfx_cgrd = 16'd0;
+assign {SDRAM_CKE, SDRAM_DQML, SDRAM_DQMH, SDRAM_nCS, SDRAM_nRAS, SDRAM_nCAS, SDRAM_nWE} = 7'b0001111;
+assign SDRAM_A = 13'd0;
+assign SDRAM_BA = 2'd0;
+assign SDRAM_DQ = 16'hzzzz;
+
+wire        dcs_rom_req;
+wire [18:0] dcs_rom_addr;
+wire        dcs_rom_rdy;
+wire [63:0] dcs_rom_q;
+wire        dcs_dl_busy;
+wolf_dcs_ddr_top u_dcs_ddr (
+	.clk(clk_sys),
+	.sdram_por(sdram_por),
+	.dl_wr(dcsdl_dl_wr),
+	.dl_addr(dcsdl_dl_addr[21:0]),
+	.dl_data(dcsdl_dl_data),
+	.dl_ack(dcs_dl_ack),
+	.dl_busy(dcs_dl_busy),
+	.rom_req(dcs_rom_req),
+	.rom_addr(dcs_rom_addr),
+	.rom_rdy(dcs_rom_rdy),
+	.rom_q(dcs_rom_q),
+	.ddram_addr(DDRAM_ADDR),
+	.ddram_burstcnt(DDRAM_BURSTCNT),
+	.ddram_rd(DDRAM_RD),
+	.ddram_we(DDRAM_WE),
+	.ddram_din(DDRAM_DIN),
+	.ddram_be(DDRAM_BE),
+	.ddram_busy(DDRAM_BUSY),
+	.ddram_dout(DDRAM_DOUT),
+	.ddram_dout_ready(DDRAM_DOUT_READY)
+);
+
+reg dcs_download_seen = 1'b0;
+reg [23:0] dcs_start_delay = 24'd0;
+wire dcs_rom_drained = dcs_download_seen & ~ioctl_download & dcs_fifo_idle & ~dcs_dl_busy;
+wire dcs_start_ready = dcs_rom_drained & (dcs_start_delay == 24'd9600000);
+always @(posedge clk_sys) begin
+	if (sdram_por) begin
+		dcs_download_seen <= 1'b0;
+		dcs_start_delay <= 24'd0;
+	end else begin
+		if (dcs_download & ioctl_wr)
+			dcs_download_seen <= 1'b1;
+		if (reset | !dcs_rom_drained)
+			dcs_start_delay <= 24'd0;
+		else if (dcs_start_delay != 24'd9600000)
+			dcs_start_delay <= dcs_start_delay + 24'd1;
+	end
+end
+
+wire [7:0] dcs_host_resp_data;
+wire [15:0] dcs_host_status;
+wire signed [15:0] dcs_only_audio;
+wire dcs_dbg_valid;
+wire dcs_dbg_unimpl;
+wire dcs_dbg_pcm_push;
+wire [13:0] dcs_dbg_pc;
+reg [31:0] dcs_retired = 32'd0;
+reg        dcs_host_reset = 1'b0;
+reg        dcs_host_cmd_wr = 1'b0;
+reg [7:0]  dcs_host_cmd_data = 8'h00;
+
+// Standalone DCS bring-up must reproduce the board events captured by the
+// bit-exact MAME trace. The previous wall-clock sequencer skipped both warm
+// resets and the two mailbox-initialization writes, so the firmware consumed
+// the later track command but never armed its PCM path.
+always @(posedge clk_sys) begin
+	dcs_host_reset <= 1'b0;
+	dcs_host_cmd_wr <= 1'b0;
+	if (reset | ~dcs_start_ready) begin
+		dcs_retired <= 32'd0;
+		dcs_host_cmd_data <= 8'h00;
+	end else if (dcs_dbg_valid) begin
+		dcs_retired <= dcs_retired + 32'd1;
+		case (dcs_retired + 32'd1)
+			32'd37,
+			32'd1043886: dcs_host_reset <= 1'b1;
+			32'd1075988,
+			32'd1076027: begin dcs_host_cmd_data <= 8'h00; dcs_host_cmd_wr <= 1'b1; end
+			32'd2700000: begin dcs_host_cmd_data <= 8'h55; dcs_host_cmd_wr <= 1'b1; end
+			32'd2720000: begin dcs_host_cmd_data <= 8'hAA; dcs_host_cmd_wr <= 1'b1; end
+			32'd2740000: begin dcs_host_cmd_data <= 8'hFF; dcs_host_cmd_wr <= 1'b1; end
+			32'd2760000: begin dcs_host_cmd_data <= 8'h00; dcs_host_cmd_wr <= 1'b1; end
+			// DCSExplorer catalogues command 0005 as a 26.642-second looping
+			// music track. Use it for the hardware audio proof: unlike the old
+			// 046A effect (61 ms), it cannot be missed while the core boots.
+			32'd2800000: begin dcs_host_cmd_data <= 8'h00; dcs_host_cmd_wr <= 1'b1; end
+			32'd2820000: begin dcs_host_cmd_data <= 8'h05; dcs_host_cmd_wr <= 1'b1; end
+			default: ;
+		endcase
+	end
+end
+
+wolf_dcs_board u_dcs_only_board (
+	.clk(clk_sys),
+	.rst(reset | ~dcs_start_ready),
+	.host_reset(dcs_host_reset),
+	.host_cmd_wr(dcs_host_cmd_wr),
+	.host_cmd_data(dcs_host_cmd_data),
+	.host_resp_rd(1'b0),
+	.host_resp_data(dcs_host_resp_data),
+	.host_status(dcs_host_status),
+	.rom_req(dcs_rom_req),
+	.rom_addr(dcs_rom_addr),
+	.rom_rdy(dcs_rom_rdy),
+	.rom_q(dcs_rom_q),
+	.audio(dcs_only_audio),
+	.dbg_valid(dcs_dbg_valid),
+	.dbg_unimpl(dcs_dbg_unimpl),
+	.dbg_pcm_push(dcs_dbg_pcm_push),
+	.dbg_pc(dcs_dbg_pc)
+);
+
+reg dcs_cmd_full_seen = 1'b0;
+always @(posedge clk_sys) begin
+	if (sdram_por) begin
+		dcs_diag_stage <= 8'd0;
+		dcs_cmd_full_seen <= 1'b0;
+	end else begin
+		if (dcs_download_seen) dcs_diag_stage[0] <= 1'b1;
+		if (dcs_rom_drained)   dcs_diag_stage[1] <= 1'b1;
+		if (dcs_start_ready)   dcs_diag_stage[2] <= 1'b1;
+		if (dcs_rom_req)       dcs_diag_stage[3] <= 1'b1;
+		if (dcs_rom_rdy)       dcs_diag_stage[4] <= 1'b1;
+		if (dcs_dbg_valid)     dcs_diag_stage[5] <= 1'b1;
+		if (!dcs_host_status[11]) dcs_cmd_full_seen <= 1'b1;
+		if (dcs_cmd_full_seen && dcs_host_status[11]) dcs_diag_stage[6] <= 1'b1;
+		// The final block proves that a nonzero DCS sample reached the board
+		// output. A raw PCM push alone is insufficient: it may be the trailing
+		// zero sample of a half-buffer.
+		if (dcs_only_audio != 16'sh0000) dcs_diag_stage[7] <= 1'b1;
+	end
+end
+
+reg [15:0] dcs_tone_div = 16'd0;
+always @(posedge clk_sys) dcs_tone_div <= dcs_tone_div + 16'd1;
+wire signed [15:0] dcs_test_audio = status[2] ? (dcs_tone_div[15] ? 16'sh2800 : -16'sh2800) : dcs_only_audio;
+assign AUDIO_L = dcs_test_audio;
+assign AUDIO_R = dcs_test_audio;
+
+assign {r,g,b,hsync,vsync,hblank,vblank,de} = '0;
+assign {dbg_pc, dbg_culprit_pc, dbg_derail_pc, dbg_iol_drop, dbg_iol_wrs} = '0;
+assign {dbg_illegal, dbg_core_rst, dbg_sdram_ready, dbg_unp_done, dbg_cpu_req, dbg_mem_ack,
+        dbg_int1, dbg_vblank_irq, dbg_cpu_ce, dbg_derailed, dbg_culprit_instr} = '0;
+assign {ov_r,ov_g,ov_b,ov_hs,ov_vs,ov_hb,ov_vb,ov_de} = '0;
+`else
+`ifdef NBA_HANGTIME
+localparam logic [127:0] GAME_PIC_RESPONSE =
+	128'h0000_4A0E_A018_4580_0614_C3B2_0301_8444; // accepted game-528 dev PIC
+`else
+localparam logic [127:0] GAME_PIC_RESPONSE =
+	128'h2B1E_4A0E_0217_6C60_B408_2509_DB01_9AF6; // captured UMK3 PIC
+`endif
+wolf_top #(.ROM_HEX(""), .PIC_RESPONSE_BYTES(GAME_PIC_RESPONSE)) wolf_top
 (
 	.clk(clk_sys),
 	.clk_cpu(clk_cpu),
@@ -533,6 +808,8 @@ wolf_top #(.ROM_HEX("")) wolf_top
 	.dbg_gfx_wbeats(dbg_gfx_wbeats),
 	.dbg_gfx_srd(dbg_gfx_srd),
 	.dbg_gfx_cgrd(dbg_gfx_cgrd),
+	.dbg_dma_q_overflow(dbg_dma_q_overflow),
+	.dbg_dma_q_highwater(dbg_dma_q_highwater),
 
 	.SDRAM_DQ(SDRAM_DQ),
 	.SDRAM_A(SDRAM_A),
@@ -604,6 +881,7 @@ smashtv_diag2_overlay u_diag2 (
 	.hsync(ov_hs), .vsync(ov_vs), .hblank(ov_hb), .vblank(ov_vb), .de(ov_de));
 `else
 assign {ov_r,ov_g,ov_b,ov_hs,ov_vs,ov_hb,ov_vb,ov_de} = '0;
+`endif
 `endif
 
 endmodule

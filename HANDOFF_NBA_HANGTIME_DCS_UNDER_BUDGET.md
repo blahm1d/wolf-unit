@@ -2,24 +2,47 @@
 
 ## Current State
 
-This UMK3 branch has DCS integrated into the Wolf Unit core and has now produced a successful fitted/assembled Cyclone V RBF while keeping normal video output enabled.
+The authoritative integrated UMK3 candidate is now `SPRITE_Q256`. It combines the proven DCS reset/streaming path with a 256-entry block-RAM component queue, demand-first graphics reads, and cabinet-visible queue telemetry.
 
-The proof build is:
+- `D:\deck\fpga\umk3\_codex_sprite_diag\releases\Arcade-UMK3_SPRITE_Q256.rbf`
+- `D:\deck\fpga\umk3\_codex_sprite_diag\releases\Arcade-UMK3_SPRITE_Q256.mra`
+- RBF SHA256: `0B3154C50413FBEE867F39309E8640BC4AF74A88CEA9F124635F75734C2C1024`
+- MRA SHA256: `1F64C458310C267C928B175B6544D6EA72FCF55FC21B44F6FAEADCCBBE47633C`
 
-- `D:\deck\fpga\umk3\_codex_sprite_diag\releases\Arcade-UMK3_DCS_CE_areafit1.rbf`
-- `D:\deck\fpga\umk3\_codex_sprite_diag\releases\Arcade-UMK3_DCS_CE_areafit1.mra`
-- SHA256: `636B45E2ECC81AE02C05F46DDE01512DD0F4226136E1A35317ED5F0A714495F4`
+Quartus fitter, all-corner TimeQuest, and assembler completed with zero errors on 2026-07-18. Placement seed 4 passed the deliberate guard with worst-case setup slack `+0.323 ns` and worst-case hold slack `+0.107 ns`. The final fit uses 29,973/41,910 ALMs (72%), 411/553 RAM blocks (74%), and 49/112 DSP blocks (44%). The compiled netlist retains `wolf_dcs_board`, `wolf_dcs_ddr_top`, `PCM_STREAM=1`, HQ2x, normal DDR graphics, and normal DDR VRAM.
 
-This is a valid hardware test candidate. TimeQuest completed, but the report still contains a timing critical warning, so keep it classified as a test/proof RBF until it has been tested on MiSTer and any remaining timing issue is understood.
+The parent DCS build was confirmed on MiSTer hardware on 2026-07-17: the normal game produces audible music and effects without scratchiness. The current source corrects the earlier low/slow cadence: `clk_sys=80 MHz`, `DCS_CORE_HZ=32 MHz`, and `DAC_DIV=2560`, producing exactly 31.25 kHz. This exact Q256 RBF still needs its cabinet test.
+
+Do not describe Q256 as a proven visual fix before that test. The preceding queue build was visually indistinguishable on the cabinet and the long-standing bio, idle, animated-background, and parallax holes remained. Q256 is both a stronger implementation and a decisive measurement build: disk LED 0 means queue high-water reached 128; disk LED 1 is a sticky true-overflow indicator.
 
 ## Known Good Video Baseline
 
-The sprite-good pre-DCS baseline is:
+The most stable pre-DCS video baseline remains:
 
 - `D:\deck\fpga\umk3\_codex_sprite_diag\releases\Arcade-UMK3_ordered_fifo96.rbf`
 - SHA256: `53B7FB9DC298F99D5BB792F77D197D02B604374B8B11618B8627D5A361A5333D`
 
-That baseline had the most stable video work before DCS was integrated. The DCS work should be merged into that stack, not into an older build that lacks character rendering fixes.
+It was not fully sprite-good: the known missing components remained. `SPRITE_Q256` is the combined continuation of that video stack and the validated DCS integration; do not restart from older CE proof artifacts.
+
+## Sprite DMA Queue Evidence And Q256 March
+
+The real-ROM attract trace exposed two deterministic command-loss bugs in `rtl/wolf/wolf_dma.sv`. They were real bugs, but cabinet testing showed they were not sufficient to explain every persistent missing component:
+
+1. The original normal queue had depth 96 but 7-bit pointers. Binary increment let the pointers enter invalid slots 96 through 127. Pointer wrap is now explicit; Q256 wraps from 255 to 0.
+2. A GO written while the DMA FSM was in `S_DONE`, with framebuffer writes still draining, could be neither started nor queued. Every GO accepted in `S_DONE` is now snapshotted into the queue, and the FSM remains there until the old writes retire.
+
+Independent review then found two completion hazards, also fixed:
+
+- Internal queue handoffs no longer clear CPU-visible `COMMAND[15]`, lower busy, or raise the final IRQ. Those events happen only after the final queued image drains.
+- STOP in `S_DONE` freezes the queue. A paused engine can no longer pop and discard queued images, and a resume GO does not enqueue itself.
+
+The command formerly lost in the captured attract sequence was ordinal 180 (zero-based setup 179): command `E092`, skip-compressed and X-flipped, size 40x147, source `0x07561E44`, palette `0x2626`, and 3,728 framebuffer writes over x=39..76/y=272..418. It is a mirrored/left-side component in the same visual class as the cabinet failures, but restoring it alone did not clear the cabinet defects.
+
+The next audit found that a full queue still discarded a GO silently and that 128 entries left only nine slots in the harsh latency replay. Q256 therefore uses a 256-entry synchronous M10K queue with sticky overflow and high-water telemetry. Quartus proves the inferred memory is 256 x 187 bits (`NUMWORDS_A/B=256`, `RAM_BLOCK_TYPE=M10K`). A 280-command regression reaches pointer 255, wraps, and reproduces every setup with zero mismatch.
+
+`rtl/sdram/wolf_gfx_ddr_top.sv` is also demand-first now. A fresh sprite/CPU graphics miss blocks or aborts speculative prefetch, and a matching prefetch return can directly satisfy the waiting source demand. This removes one avoidable full DDR transaction from compressed-sprite source gaps.
+
+The production-shaped replay uses the nested VRAM/GFX/DCS arbitration and remains exact at four times measured DCS traffic: 198 triggers, 198 setups, 150,546 framebuffer writes, hash `0bc2983e86e3a0ea`, queue high-water 125/256, overflow 0, and 11,206 physical-frame cycles of margin. This proves containment and ordering under the modeled load; the cabinet remains the final visual proof.
 
 ## DCS Integration Files
 
@@ -41,7 +64,7 @@ Top-level wiring:
 - `audio_l` and `audio_r` are driven from DCS output.
 - `quartus/build_sv2v.sh` includes the DCS RTL in the sv2v conversion.
 - `rtl/sdram.sdc` includes DCS clock-enable multicycle timing constraints.
-- `releases/Arcade-UMK3_DCS_CE.mra` carries the DCS ROM region.
+- `releases/Arcade-UMK3_SPRITE_Q256.mra` carries the DCS ROM region.
 
 ## Memory Placement
 
@@ -84,75 +107,54 @@ This moved scanline storage out of general logic into block RAM. The exact map e
 - Budget: `41,910` ALMs
 - Headroom at map stage: about `6,814` ALMs, roughly `16%`
 
-The final successful fitter result is:
+The final successful seed-4 fitter result for `SPRITE_Q256` is:
 
-- `Fitter Status: Successful - Fri Jul 17 16:13:05 2026`
-- `Logic utilization (in ALMs): 35,299 / 41,910 (84%)`
-- `Total registers: 43,028`
-- `Total block memory bits: 2,971,725 / 5,662,720 (52%)`
-- `Total DSP Blocks: 43 / 112 (38%)`
+- `Fitter Status: Successful - Sat Jul 18 09:12:54 2026`
+- `Logic utilization (in ALMs): 29,973 / 41,910 (72%)`
+- `Total registers: 27,909`
+- `Total block memory bits: 3,153,521 / 5,662,720 (56%)`
+- `Total RAM blocks: 411 / 553 (74%)`
+- `Total DSP Blocks: 49 / 112 (44%)`
 - `Total PLLs: 3 / 6 (50%)`
+- ALM headroom: `11,937` (about `28%` of the device)
+- Worst all-corner setup slack: `+0.323 ns`
+- Worst all-corner hold slack: `+0.107 ns`
 
 That is the key lesson for Hangtime: look for video/frame/scanline FIFOs or buffers that synthesize as logic arrays instead of block RAM before making the DCS core stranger.
 
-## DCS Core Optimizations Already Applied
+## DCS Core, Streaming, And Reset Fix
 
-The ADSP core was cleaned up to reduce unnecessary register/logic pressure:
+The current `SPRITE_Q256` deliberately uses the validated `adsp2105.sv` execution path. Do not port failed historical shifter or stack-packing experiments as though they were part of the audible build.
 
-- Sequential shifter path added so barrel-shift behavior is no longer purely wide combinational logic.
-- Loop stack packed into one array:
-  - `loop_stack [0:3]` stores `{end_pc, cond}`
-- Status stack packed into one array:
-  - `stat_stack [0:15]` stores `{mstat, imask, astat}`
-- Stack pointers narrowed:
-  - `loop_sp`
-  - `pc_sp`
-  - `cntr_sp`
-  - `stat_sp`
-- Scratch registers narrowed where full width was not needed.
-- PC/CNTR stacks now use true top-of-stack shift behavior, avoiding dynamic stack-index read muxes.
-- DCS internal RAMs now infer `altsyncram`; the earlier DCS RAM unpacking warnings are gone.
+The actual audio defect fixed in this build was at the board boundary:
 
-DCS hierarchy in the current mapped build:
+- The PCM FIFO could drain a burst while pulsing the DAC sample-enable only once at the end.
+- `wolf_dcs_board` now uses `PCM_STREAM=1`, which emits one DAC enable per PCM sample.
+- The real-ROM streaming test observed 494 changing PCM samples, with the first 493 matching the DCSExplorer WAV reference.
+- The board is parameterized for the fitted 80 MHz system clock, a 32 MHz DCS execution cadence, and exact 31.25 kHz DAC output (`DAC_DIV=2560`).
 
-- `wolf_dcs_board:u_dcs_board`
-  - about `11,023` comb ALUTs
-  - about `3,646` registers
-  - `1,102,848` block memory bits
-  - `2` DSP blocks
-- `adsp2105:u_adsp`
-  - about `10,946` comb ALUTs
-  - about `3,538` registers
-  - `1,086,464` block memory bits
-  - `2` DSP blocks
+Keep DCS sample ROM in DDR3 and retain the priority order already wired in `wolf_top.sv`: video VRAM/graphics traffic has priority over DCS fetch traffic. DCS uses spare DDR bandwidth; it must not reorder or preempt video source reads.
 
-## Normal Video Configuration Used For The Under-Budget Build
+The final normal-game audio defect was not DCS execution or sample bandwidth. It was a reset-polarity mismatch at the Wolf I/O boundary:
 
-The fitted proof build used normal video output but removed expensive optional video post-processing:
+- MAME `midwunit_state::io_w` passes `~D[4]` to `m_dcs->reset_w()`.
+- The DCS device's `reset_w(0)` halts the ADSP and `reset_w(1)` releases it.
+- `wolf_mem` exposes an active-HIGH `snd_reset` line, so the correct RTL is `snd_reset <= D[4]`.
+- At power-on `snd_reset` must be `0` (released).
+- The captured real sequence at I/O address `0x0187FF90` is `0x0030` (assert DCS reset), then `0x0020` (release DCS reset).
+
+The prior normal integration inverted that relationship: it powered on with DCS held in reset and interpreted those two writes backward. `sim/tb_wolf_dcs_reset_polarity.sv` replays the real sequence and must remain part of any Wolf/DCS port.
+
+## Normal Video Configuration
+
+`SPRITE_Q256` was built with the normal DDR video path enabled:
 
 ```text
 USE_DDR3_GFX=1
 USE_DDR3_VRAM=1
-MISTER_DISABLE_ALSA=1
-MISTER_DISABLE_YC=1
-MISTER_DISABLE_ADAPTIVE=1
-MISTER_SMALL_VBUF=1
-UMK3_DISABLE_ARCADE_FX=1
 ```
 
-The `UMK3_DISABLE_ARCADE_FX` macro changes:
-
-- `sys/arcade_video.v`
-  - forces scanlines/scandoubler/HQ2x style features off
-- `sys/video_mixer.sv`
-  - removes scandoubler/HQ2x generation path
-  - keeps gamma/direct normal video path
-
-The HQ2x/scandoubler source files are still in the Quartus project, but this RBF does not actively use them. The map report shows `scandoubler` and `hq2x` inputs stuck at ground, and the compiled `video_mixer` cost is tiny:
-
-- about `18` comb ALUTs
-- about `134` registers
-- gamma curve remains inferred RAM
+The build does not add the older `UMK3_DISABLE_ARCADE_FX` or MiSTer feature-cut macros. HQ2x is present in the mapped netlist. Treat the CE proof-build configuration as historical only.
 
 ## Validation Already Run
 
@@ -172,48 +174,98 @@ The following targeted checks passed after the area changes:
   - full DDR page-flip chain
   - mutation checks
 - Focused sprite DMA matrix:
+  - 163/163 cases pass
   - `clip_left_wrap_skip_visible`
   - `clip_left_wrap_xflip_visible`
   - `clip_top_wrap_skipscale_visible`
+  - `two_blits_persist`
+- Queue wrap, S_DONE, STOP, and completion regression:
+  - `sim/run_wolf_dma_normal_queue_wrap.sh`
+  - 280 commands issued, 280 setup images, zero mismatches
+  - Q256 read/write pointers reach 255 and wrap correctly
+  - `sim/run_wolf_dma_queue_overflow.sh` proves high-water/overflow are sticky and resettable
+  - held-drain and exact-ready-edge GO events execute once
+  - STOP freezes queued work; resume preserves CPU-visible DGO semantics
+- Demand-first graphics arbitration:
+  - `sim/run_wolf_gfx_demand_first.sh`
+  - a fresh graphics demand preempts speculative prefetch
+- DGO regressions:
+  - `sim/run_wolf_dma_dgo_queued_restart.sh`
+  - `sim/run_wolf_dma_dgo_semantics.sh`
+  - normal tests and all mutation kills pass
+- Timed command-ledger regression:
+  - `sim/run_wolf_dma_select_timed_ledger.sh`
+  - 50 requested, 50 triggered, 50 setups, zero mismatch
+- DCS streaming oracle:
+  - real-ROM PCM stream produces 494 changing samples
+  - first 493 samples match the DCSExplorer WAV reference
+- DCS reset-polarity regression:
+  - `sim/tb_wolf_dcs_reset_polarity.sv`
+  - power-on state is released, then captured `0x0030` asserts and `0x0020` releases
+- Full-path production-arbiter attract gates:
+  - `sim/run_wolf_peak_fight_dcs_contention.sh`
+  - MAME attract rank 1: 198 triggers, 198 trigger states, 198 setups
+  - 150,546 framebuffer writes; hash `0bc2983e86e3a0ea`
+  - 945 DCS reads, about four times the measured real-ROM DCS miss rate
+  - maximum normal-queue occupancy 125 of 256; sticky overflow remains 0
+  - zero setup mismatches and zero DDR protocol errors
+  - real graphics DDR, framebuffer DDR, scanout, and nested DCS arbitration active
+  - render leaves 11,206 cycles of physical-frame margin under the 4x DCS load
+  - the setup count is exact, so missing or extra command launches fail the test
+- VRAM/video regressions:
+  - `sim/run_wolf_vram_aba_partial.sh`
+  - `sim/run_wolf_video_ddr_pageflip.sh`
+  - normal tests and page-flip/raster/DPYADR/blit-barrier mutation kills pass
 
-## Build Command For UMK3 Proof RBF
+## Build And Timing Sweep For UMK3 Q256 RBF
 
 Use Git Bash with Quartus and sv2v in PATH:
 
 ```bash
 export PATH="/usr/bin:/bin:/c/intelFPGA_lite/17.0/quartus/bin64:/c/tools/sv2v/sv2v-Windows:$PATH"
 cd /d/deck/fpga/umk3/_codex_sprite_diag
-bash quartus/build_hw.sh USE_DDR3_GFX=1,USE_DDR3_VRAM=1,MISTER_DISABLE_ALSA=1,MISTER_DISABLE_YC=1,MISTER_DISABLE_ADAPTIVE=1,MISTER_SMALL_VBUF=1,UMK3_DISABLE_ARCADE_FX=1 Arcade-UMK3_DCS_CE_areafit1
+bash quartus/build_hw.sh USE_DDR3_GFX=1,USE_DDR3_VRAM=1 Arcade-UMK3_SPRITE_Q256
 ```
 
-This command completed successfully and emitted:
+After map, the accepted physical build was selected with:
 
-- `releases/Arcade-UMK3_DCS_CE_areafit1.rbf`
-- `releases/Arcade-UMK3_DCS_CE_areafit1.mra`
+```bash
+OUTNAME=Arcade-UMK3_SPRITE_Q256 QOUT=output_files/q256 \
+TARGET_SETUP=0.20 TARGET_HOLD=0.00 \
+SEEDS=4 FIT_PARALLEL=4 bash quartus/seed_sweep.sh
+```
+
+The sweep reuses the mapped database, runs fit and all-corner STA, rejects candidates below the timing guard, and assembles only an accepted seed. The first all-CPU fit exhausted host memory at 9.5 GB. `FIT_PARALLEL=4` changed only Quartus host concurrency; the same seed-4 netlist then fit, passed every timing corner, and assembled successfully.
+
+The successful 2026-07-18 flow emitted:
+
+- `releases/Arcade-UMK3_SPRITE_Q256.rbf`
+- `releases/Arcade-UMK3_SPRITE_Q256.mra`
 
 The matching MRA has:
 
 ```xml
-<rbf>Arcade-UMK3_DCS_CE_areafit1</rbf>
+<rbf>Arcade-UMK3_SPRITE_Q256</rbf>
 ```
 
-If a final user-facing release should use the older generic name, copy the RBF to `Arcade-UMK3_DCS_CE.rbf` or update the original MRA. For testing, use the `areafit1` pair together.
+Keep the RBF and MRA as the `SPRITE_Q256` pair during hardware validation; do not pair this MRA with an older queue, CE, STREAMFIX, or RESETFIX RBF.
 
 ## How To Apply This To NBA Hangtime
 
 Start from the working Wolf Unit video/CPU stack, then port the DCS board integration in this order:
 
-1. Bring over `rtl/dcs/*` and `rtl/wolf/wolf_dcs_board.sv`.
+1. Bring over the current `rtl/dcs/*` and `rtl/wolf/wolf_dcs_board.sv`; use the restored bit-exact ADSP core, not a historical area-experiment copy.
 2. Bring over the DCS DDR fetch wrapper if Hangtime stores samples in DDR3:
    - `rtl/sdram/wolf_dcs_ddr_top.sv`
-3. Wire the sound command/status interface from the Wolf Unit CPU side to `wolf_dcs_board`.
+3. Wire the sound command/status interface from the Wolf Unit CPU side to `wolf_dcs_board`, retaining `PCM_STREAM=1` so the DAC advances once per PCM sample. Match the reset polarity above: an active-HIGH held-reset signal must follow control bit `D[4]`, and power-on must release the board.
 4. Add a DCS ROM download region in the MRA and top-level download demux.
 5. Keep DCS sample ROM in DDR3.
 6. Keep ADSP PM/DM in inferred block RAM.
-7. Run the DCS smoke test first, before full game integration.
+7. Run the DCS smoke test and the real-ROM PCM/DCSExplorer oracle before full game integration.
 8. Run exact Quartus map before fitter; do not spend hours fitting a design that maps over budget.
 9. Search map reports for uninferred RAM warnings. Fix these before touching the ADSP core again.
-10. Use NBA Hangtime assembly and MAME debugger traces to confirm sound command writes, IRQ/ack behavior, and DCS reset timing.
+10. Use NBA Hangtime assembly and MAME debugger traces to confirm sound command writes, IRQ/ack behavior, DCS reset timing, and per-sample output cadence.
+11. Port the Q256 M10K queue, explicit pointer wrap, `S_DONE` enqueue behavior, STOP freeze, final-only DGO/IRQ semantics, and overflow/high-water telemetry. Replay a Hangtime MAME command ledger rather than assuming UMK3 traffic is the worst case.
 
 ## Hangtime-Specific Debug Loop
 
@@ -242,11 +294,11 @@ Recommended method:
 - Do not move the ADSP execution core to SDRAM; only memories and sample ROM belong there.
 - Do not run long full-ROM visual marches until targeted map/sim evidence supports the change.
 - Do not accept a build that saves area by disabling usable video; the current path keeps normal direct/gamma video.
-- Do not assume HQ2x/scandoubler are available in the proof RBF. They were intentionally compiled out to make room for DCS.
+- Do not inherit the old CE proof build's feature cuts. Q256 fits the normal active video/scaler configuration with DCS and the queue/prefetch repairs.
 - Do not ignore uninferred RAM warnings. One small 2-entry tag warning is harmless, but large buffer warnings are usually the fastest path to a real area win.
 
 ## Current Best Explanation Of The Breakthrough
 
-DCS initially looked impossible because the combined design was over budget. The ADSP cleanup helped, but the big missing piece was that video storage was wasting logic. Once the scanline line buffers were reshaped into true M10K RAM, the whole DCS-plus-video design dropped from over budget to a comfortable map-stage estimate.
+DCS initially looked impossible because the combined design was over budget. The ADSP cleanup helped, but the big missing piece was that video storage was wasting logic. Once the scanline buffers were reshaped into true M10K RAM, the whole DCS-plus-video design fit with normal video enabled. Q256 then showed that a much deeper command queue could also live in M10K with negligible logic cost.
 
-For Hangtime, expect the same class of win: preserve the working Wolf Unit behavior, integrate DCS as a board-level module, keep big storage in DDR3/block RAM, and use map reports to hunt anything that Quartus accidentally expands into general logic.
+For Hangtime, preserve the working Wolf Unit behavior, integrate DCS as a board-level module, keep big storage in DDR3/block RAM, and use map reports to hunt anything Quartus accidentally expands into general logic. For UMK3 sprites, command loss and prefetch priority are now instrumented and contained in simulation, but the persistent cabinet holes remain an open silicon question until Q256 is tested.

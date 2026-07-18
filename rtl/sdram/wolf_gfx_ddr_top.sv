@@ -331,6 +331,11 @@ module wolf_gfx_ddr_top #(
     logic        fwd_valid;
     logic [21:0] fwd_beat;
     logic [63:0] fwd_data;
+    // A miss is visible one cycle before src_pend/cg_pend register it. Keep
+    // speculative prefetch from stealing that demand's transaction slot.
+    wire src_live_miss_w = src_req && !src_hit;
+    wire cg_live_miss_w  = cg_req && !cg_hit;
+    wire live_miss_w = src_live_miss_w || cg_live_miss_w;
     assign wr_taking = (ost == O_IDLE) && wflush_req;
     always_ff @(posedge clk) begin
         if (sdram_por) begin
@@ -380,7 +385,8 @@ module wolf_gfx_ddr_top #(
                     end
                     else if (cg_pend  && !cg_done)  begin o_is_src <= 1'b0; o_line <= cg_addr[24:3];  ost <= O_RISSUE; end
                     // lowest priority: background prefetch of the next sequential src line
-                    else if (pf_want && (!pf_valid || (pf_tag != pf_target))) ost <= O_PISSUE;
+                    else if (pf_want && (!pf_valid || (pf_tag != pf_target)) &&
+                             !live_miss_w) ost <= O_PISSUE;
                 end
                 // flush RMW: read the shared beat...
                 O_FRD:  begin tst_rd_req <= 1'b1; ost <= O_FRDW; end
@@ -426,10 +432,38 @@ module wolf_gfx_ddr_top #(
                 end
                 // background next-line prefetch: ONE single-beat read into the pf buffer (no done
                 // pulse — it serves no requester; the eventual PROMOTE in O_IDLE does the serve).
-                O_PISSUE: begin tst_rd_req <= 1'b1; ost <= O_PWAIT; end
+                O_PISSUE: begin
+                    // A request can arrive after O_IDLE selected prefetch but
+                    // before the DDR command is issued. Yield without traffic.
+                    if (wflush_req || src_pend || cg_pend || live_miss_w)
+                        ost <= O_IDLE;
+                    else begin
+                        tst_rd_req <= 1'b1;
+                        ost <= O_PWAIT;
+                    end
+                end
                 O_PWAIT:  if (tst_rd_valid) begin
-                    pf_data <= tst_rdata; pf_tag <= pf_target; pf_valid <= 1'b1; pf_want <= 1'b0;
-                    ost <= O_IDLE;
+                    // If demand caught an already-issued prefetch for this
+                    // exact line, promote it immediately and pulse done after
+                    // the normal cache-settle bubble.
+                    if ((src_pend || src_live_miss_w) &&
+                        (src_addr[24:3] == pf_target)) begin
+                        line_data <= tst_rdata;
+                        line_valid <= 1'b1;
+                        line_tag <= pf_target;
+                        pf_valid <= 1'b0;
+                        pf_target <= pf_target + 22'd1;
+                        pf_want <= 1'b1;
+                        o_is_src <= 1'b1;
+                        o_done_pend <= 1'b1;
+                        ost <= O_GAP;
+                    end else begin
+                        pf_data <= tst_rdata;
+                        pf_tag <= pf_target;
+                        pf_valid <= 1'b1;
+                        pf_want <= 1'b0;
+                        ost <= O_IDLE;
+                    end
                 end
                 default: ost <= O_IDLE;
             endcase

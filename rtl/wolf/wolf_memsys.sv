@@ -77,6 +77,10 @@ module wolf_memsys
   parameter              NB_RAM_HEX   = "../../mame-gospel/trace/nearblit/ram.hex",
   parameter              NB_PAL_HEX   = "../../mame-gospel/trace/nearblit/pal.hex",
   parameter              NB_CMOS_HEX  = "../../mame-gospel/trace/nearblit/cmos.hex",
+  // wolf_pic response profile. Byte 0 is bits [7:0]. The default remains the
+  // captured UMK3 response; game-specific simulation/top levels may override it.
+  parameter logic [127:0] PIC_RESPONSE_BYTES =
+      128'h2B1E_4A0E_0217_6C60_B408_2509_DB01_9AF6,
   // PIC status turnaround (io_r case4 bit12 assert TIMING), MAME-diffed to
   // picstat.txt: COLD = one-shot post-reset PIC-firmware boot (~865k cyc, keeps the
   // fresh-CMOS io-poll spinning through the boot-smoke window); WARM = steady-state
@@ -114,7 +118,7 @@ module wolf_memsys
   output logic        snd_data_wr,       // 1-clk strobe: data_w(snd_data_o)
   output logic [7:0]  snd_data_o,        // sound command byte (D[7:0])
   output logic        snd_data_rd,       // 1-clk strobe: host read dcs.data_r()
-  output logic        snd_reset,         // DCS reset (io_w case1: reset_w(~D[4]))
+  output logic        snd_reset,         // active-HIGH DCS reset (io_w case1: D[4])
   input  logic [7:0]  snd_rdata,         // dcs.data_r()    -> R_SOUND read
   input  logic [15:0] snd_stat,          // dcs.control_r() -> io_r case4 low bits
 
@@ -140,7 +144,9 @@ module wolf_memsys
   // Observability
   output logic        vram_wr_busy,  // VRAM write path draining (accept-level) -> DPYSTRT flip gate
   output logic [2:0]  dbg_vram_cst,  // DIAG: C-lane drain FSM state passthrough (pin the wedge)
-  output logic        blit_busy
+  output logic        blit_busy,
+  output logic        dbg_dma_q_overflow,
+  output logic [8:0]  dbg_dma_q_highwater
 `ifdef DIAG_FLIP
   , output logic        dbg_blit_trig   // blit-command capture taps (from wolf_dma)
   , output logic [31:0] dbg_blit_src
@@ -318,7 +324,8 @@ module wolf_memsys
     .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
     .fb_ack(dma_fb_ack),   // SDRAM: wolf_mem.fb_ack (blitter self-paces); BRAM: 1'b1
     .wr_busy(dma_wr_busy), // blit "done" waits for the write path to commit (not just accept)
-    .busy(blit_busy), .blit_irq(int1), .dma_palette(dma_palette)   // P0016: -> LINT1
+    .busy(blit_busy), .blit_irq(int1), .dma_palette(dma_palette),  // P0016: -> LINT1
+    .dbg_q_overflow(dbg_dma_q_overflow), .dbg_q_highwater(dbg_dma_q_highwater)
 `ifdef DIAG_FLIP
     , .dbg_blit_trig(dbg_blit_trig), .dbg_blit_src(dbg_blit_src)
     , .dbg_blit_wh(dbg_blit_wh), .dbg_blit_cmd(dbg_blit_cmd)
@@ -367,7 +374,7 @@ module wolf_memsys
     end
   end
 
-  wolf_pic u_pic (
+  wolf_pic #(.RESPONSE_BYTES(PIC_RESPONSE_BYTES)) u_pic (
     .clk(clk), .rst(rst),
     .cmd_we(pic_wr), .cmd_data(pic_wdata),
     .resp_re(pic_resp_re),

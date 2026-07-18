@@ -9,7 +9,7 @@
 //   3. CMOS one-shot write-enable: ungated write DROPPED; CMOSEN arms; 2nd write dropped
 //   4. CMOS is FLAT (two offsets independent — no Y-unit paging)
 //   5. io_r case 4 status word = (pic_status<<12) | snd_stat ; case 0 = port0
-//   6. io_w case 1 = DCS reset (~bit4) + PIC reset (bit5); case 3 = watchdog strobe
+//   6. io_w case 1 = active-HIGH DCS reset (bit4) + PIC reset (bit5); case 3 = watchdog strobe
 //   7. sound_w -> snd_data_wr strobe + byte ; sound_r -> snd_rdata
 //   8. security_r -> pic_rdata ; security_w -> pic_wr strobe + byte
 //   9. control_w -> videobank(bit11)/gfxbank(bits9:8) ; control_r -> control_word
@@ -116,6 +116,10 @@ module tb_wolf_mem;
     rst <= 0;
     @(posedge clk);
 
+    // MAME's machine reset ends with the DCS released; the board must not sit
+    // held in reset until the game happens to issue another control write.
+    check1("snd_reset_power_on_released", snd_reset, 1'b0);
+
     // ---- 1. RAM roundtrip: low + high of the 4 MB region --------------------
     wr(32'h01000000, 6'd32, 32'hDEADBEEF);
     rd(32'h01000000, 6'd32, d); check("ram_lo_rt32", d, 32'hDEADBEEF);
@@ -151,13 +155,14 @@ module tb_wolf_mem;
     rd(32'h01800030, 6'd16, d); check("io_port3_in2", d, 32'h0000CCCC); // off3 -> inputs[47:32]
 
     // ---- 6. io_w case 1 (resets) + case 3 (watchdog) -----------------------
+    // MAME trace: 0x0030 asserts DCS reset, then 0x0020 releases it. Use the
+    // observed shuffled address as well as the actual control words.
     clr_mon();
-    wr(32'h01800010, 6'd16, 32'h00000000);          // bit4=0 -> snd reset asserted; bit5=0
+    wr(32'h0187FF90, 6'd16, 32'h00000030);          // bit4=1 -> DCS held reset; bit5=1
     check1("snd_reset_assert", snd_reset, 1'b1);
-    check1("pic_reset_lo", pic_reset, 1'b0);
-    wr(32'h01800010, 6'd16, 32'h00000030);          // bit4=1 -> release; bit5=1 -> pic reset
-    check1("snd_reset_release", snd_reset, 1'b0);
     check1("pic_reset_hi", pic_reset, 1'b1);
+    wr(32'h0187FF90, 6'd16, 32'h00000020);          // bit4=0 -> DCS released; bit5 remains 1
+    check1("snd_reset_release", snd_reset, 1'b0);
     clr_mon();
     wr(32'h01800030, 6'd16, 32'h00000001);          // off3 -> watchdog strobe
     check1("watchdog_kick", saw_wd, 1'b1);

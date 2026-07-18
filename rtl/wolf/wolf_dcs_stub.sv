@@ -41,10 +41,11 @@
 //
 // Reset: dcs_reset() (dcs.cpp:572-593) unconditionally does SET_INPUT_EMPTY()+SET_OUTPUT_EMPTY()
 // (dcs.cpp:585-586) -> idle (0xC00). wolf_mem's `snd_reset` is a LEVEL, active-HIGH "DCS held in
-// reset" signal (io_w case1: `snd_reset <= ~wd_q[4]`, wolf_mem.sv:1230) that corresponds to the
-// gospel's `reset_w(0)` branch (dcs.cpp:1456-1471), which is exactly the branch that schedules
-// dcs_reset(). So: while snd_reset is asserted, force idle; it only starts reacting to writes
-// once released (matching the gospel: reset_w(1) only CLEAR_LINEs the ADSP, no fresh dcs_reset()).
+// reset" signal (io_w case1: `snd_reset <= wd_q[4]`, wolf_mem.sv) that corresponds to the
+// held-reset state. MAME passes ~D[4] to reset_w(), whose input polarity is opposite the
+// active-HIGH reset line used here: D[4]=1 calls reset_w(0) and holds the ADSP, while D[4]=0
+// calls reset_w(1) and releases it. So: while snd_reset is asserted, force idle; it only starts
+// reacting to writes once released (matching the gospel: reset_w(1) CLEAR_LINEs the ADSP).
 //
 // ---- Measured UMK3 boot/version transaction ----
 // mame-gospel/trace/bootera_real.txt records the real board-facing sequence:
