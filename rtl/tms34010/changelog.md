@@ -5,6 +5,92 @@ Dates are ISO 8601. Each completed task should add at least one entry.
 
 ## Unreleased
 
+### Fixed 2026-07-19 (VRAM shift-register-transfer (SRT) — DIRQ page erase, P0027)
+- Implemented DPYCTL.SRT (bit 11, 1988 UG p114) conversion of graphics pixel
+  accesses into VRAM shift-register-transfer cycles, exposed as SIDEBAND
+  memory operations via a new `mem_srt` core output (asserted with `mem_req`):
+  a converted pixel READ = latch 512 consecutive 16-bit words at word index
+  (mem_addr >> 4) into a row buffer (rdata = first latched word, MAME
+  `read_pixel_shiftreg` -> `m_shiftreg[0]`); a converted pixel WRITE = copy
+  the row buffer to 512 words at (mem_addr >> 4), write data DISCARDED
+  (MAME 0.280 `34010gfx.hxx:223-230` shiftreg_w; `tms34010.cpp:937-967`
+  set_pixel_function; `midtunit_v.cpp:330-339` raw-address memcpy).
+- Converted sites: PIXT loads/stores/M2M (`force_pixel`), FILL writes
+  (`34010gfx.hxx:1809-1814` — FILL's own DPYCTL bit-11 check), DRAV writes.
+  PIXBLT/LINE left unconverted + RMW dest reads left as plain reads — both
+  documented in assumptions.md A0032 (the only game SRT site is NBA/UMK3
+  `MAIN.ASM:638` PIXT + `:727` FILL L). Fetches / ordinary MOVEs never convert.
+- New `dpyctl_o` tap on `tms34010_io_regs`; `DPYCTL_SRT_BIT` in the pkg.
+  `sim_memory_model` gained an OPTIONAL `mem_srt` port (512-word row buffer),
+  `=== 1'b1` guarded so the 100+ legacy TBs that omit the port are unchanged.
+- Decisive gate: `tb_srt_page_erase` dumps are byte-identical to the blind
+  independent golden `sim/build/srt_golden/` (0 differing tokens; previously
+  305,840 tokens off, byte-identical to the `--no-srt` mutation) and differ
+  from all four mutation goldens. Full 122-TB suite: pass/fail set identical
+  to the pre-change baseline (121 PASS; tb_addc_subb pre-existing FAIL).
+
+### Sideband contract for Phase 2 memsys consumers (wolf_mem / stv_vram_ddr_top) — 2026-07-19
+- `tms34010_core.mem_srt` is asserted combinationally WITH `mem_req` and holds
+  until `mem_ack`, like every other request qualifier. It is currently left
+  UNCONNECTED in `rtl/wolf/wolf_top.sv` (Phase 2 wires the memsys).
+- Contract the memory system must implement (per-access, both ack like normal
+  ops — the core blocks on ack, so FILL self-paces at one row per write):
+  - `mem_srt && !mem_we` (latch row): copy 512 consecutive 16-bit words
+    starting at word index `mem_addr >> 4` into an internal 512-word row
+    buffer; return the FIRST latched word on `mem_rdata` (zero-extended).
+  - `mem_srt && mem_we` (row transfer): copy the row buffer to 512 words at
+    word index `mem_addr >> 4`; DISCARD `mem_wdata` and `mem_size`.
+  - Raw addresses, `>> 4`, NO additional row alignment (midtunit uses the raw
+    address; the game's FILL already lands word-aligned). One row buffer per
+    core is sufficient (the 34010 has one VRAM shift register).
+- Reference implementation: `sim/models/sim_memory_model.sv` (SRT branch).
+  In the Wolf-unit page-erase use, a latch covers VRAM rows 510/511 and each
+  FILL write rewrites 2 framebuffer rows; 127 writes erase one 254-row page.
+
+### Fixed (NBA Hangtime f603 SUBXY signed-coordinate oracle)
+- Resolved provisional assumption A0027 against the exact NBA Hangtime L1.3
+  f603 MAME assembly stream. `SUBXY` C/V greater-than comparisons are signed
+  16-bit XY comparisons, not unsigned subtract-borrow tests.
+- At `FF801790`, source X `0000h` is greater than destination X `FFE0h`
+  (-32), so MAME sets V and `FF8017F0 JRV` queues the next startup-background
+  object. The unsigned RTL fell through and omitted it.
+- Added a signed-negative discriminator to `tb_addxy_subxy`; TI's original
+  all-positive examples could not distinguish the two interpretations.
+
+### Fixed (NBA Hangtime BC08 offset-to-offset MOVB)
+- Implemented `MOVB *Rs(SOff),*Rd(DOff)` using a strict top-seven-bit `0xBC00`
+  decode, two signed 16-bit offsets, the existing two-step memory-copy path,
+  and byte-forced source/destination field size. Registers and status are
+  unchanged.
+- This is the exact second cabinet capture at `FF920CB0`: MAME disassembles
+  `BC08 0067 00F7` as `MOVB *A0(67h),*A8(F7h)`, and original Midway source
+  `PLYR3.ASM` has `movb *a0(ICTRL+7),*a8(OCTRL+7)` with ICTRL=0x60 and
+  OCTRL=0xF0.
+- `tb_movb_off_m2m` executes the literal Hangtime words and verifies the exact
+  source/destination bit addresses, two 8-bit transactions, copied value,
+  unchanged A0/A8/ST, next-instruction retirement, and no illegal flag. The
+  original seven-form `tb_movb` remains green and RTL lint is compile-clean.
+- A 127,105,289-instruction MAME gameplay trace reached 8,844 unique program
+  PCs and found no remaining reachable opcode that the updated RTL classifies
+  as illegal.
+
+### Fixed (NBA Hangtime D60E absolute-to-indirect postincrement MOVE)
+- Implemented `MOVE @SAddr,*Rd+,F` (1988 TMS34010 User's Guide page 12-155):
+  one 32-bit absolute source immediate, an FS-bit memory read followed by an
+  FS-bit write at the preincrement `Rd`, then `Rd += FS`; N/C/Z/V unaffected.
+- This is the exact missing instruction captured by the Hangtime cabinet at
+  `FF806CF0`: official L1.3 ROM word `D60E`, MAME disassembly
+  `MOVE @1002060h,*A14+,1`, original `NDSP1.ASM` source
+  `move @OFREE,*a14+,L` in the `obj_delc` object-unlink/free-list routine.
+- Added `tb_move_abs_m2m_post`, which executes literal words
+  `D60E 2060 0100` and verifies the two bus transactions, copied value,
+  A14+32, unchanged ST, and next-instruction retirement. Exact test PASS;
+  shared-top6 `tb_exgf` PASS; RTL compile lint clean. The macro-correct
+  Hangtime seed-5 Quartus image passes all four timing corners (worst setup
+  +0.142 ns), build-input manifest verification, and assembly. Packaged RBF
+  SHA256: `1A172B40F024A66117DFD9CFDC50369B4463A06067379FA6865A0BE42994734D`.
+  Cabinet validation of the resulting game build remains pending.
+
 ### Fixed (interrupt entry resets ST to 0x10 — refutes A0030)
 - `tms34010_core.sv` CORE_INT_DONE: on interrupt entry the core now writes
   ST ← `ST_RESET_VALUE` (0x00000010) instead of `st_value & ~(1<<ST_IE_BIT)`.
@@ -862,8 +948,8 @@ Dates are ISO 8601. Each completed task should add at least one entry.
   `RdX-RsX` / `RdY-RsY` were computed, WITHOUT modifying Rd. SPVU001A
   p.12-55.
 - Status: N=(Xres==0), V=Xres[15], Z=(Yres==0), C=Yres[15] — i.e. the
-  per-half subtract result sign bits (NOT the unsigned borrow SUBXY
-  uses), so CMPXY is fully unambiguous (no A0027 dependency). Verified
+  per-half subtract result sign bits (not SUBXY's signed greater-than
+  comparison), so CMPXY is fully unambiguous (no A0027 dependency). Verified
   against TI's example table.
 - INSTR_CMPXY = 7'd85. Decoder top7 1110_010; wb_reg_en=0 (nondestructive),
   wb_flags_en=1. Reuses the XY subtract datapath (xy_x_sub/xy_y_sub) with
@@ -880,15 +966,15 @@ Dates are ISO 8601. Each completed task should add at least one entry.
 - Status bits encode graphics-clipping info (NOT ordinary arithmetic
   flags):
   - ADDXY: N=(Xres==0), V=Xres[15], Z=(Yres==0), C=Yres[15].
-  - SUBXY: N=(RsX==RdX), V=(RsX>RdX), Z=(RsY==RdY), C=(RsY>RdY); the
-    `>` comparisons are unsigned (= the per-half subtract borrow). All
-    verified against TI's worked example tables.
+  - SUBXY: N=(RsX==RdX), V=(RsX>RdX), Z=(RsY==RdY), C=(RsY>RdY). TI's
+    all-positive table did not distinguish signedness; the initial unsigned
+    choice was corrected by the Hangtime f603 MAME oracle above.
 - INSTR_ADDXY = 7'd83, INSTR_SUBXY = 7'd84. New XY datapath in the core:
   separate 16-bit adders/subtractors for the X and Y halves (blocking
   inter-half carry), feeding the rf_wr_data and flag_input muxes. Pure
   register op — no memory.
-- New assumption A0027: the SUBXY/CMPXY `>` comparison is taken as
-  unsigned (TI's examples don't distinguish; pending MAME cross-check).
+- New assumption A0027 tracked the then-unresolved SUBXY signedness; it is
+  resolved as signed by the Hangtime f603 MAME oracle above.
 - Test: new `sim/tb/tb_addxy_subxy.sv` — ADDXY/SUBXY cases from TI's
   tables checking both the result and the NCZV pattern (GETST snapshots).
 

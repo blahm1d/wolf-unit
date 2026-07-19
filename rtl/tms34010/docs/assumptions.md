@@ -392,7 +392,7 @@ by definitive behavior, mark it `RESOLVED` with the resolving commit hash.
 - **Field-machinery progress (Task 0077)**: the register↔indirect MOVE forms (FIELD_STORE/FIELD_LOAD: plain, postinc, predec) are now **field-size aware**. The core derives `mv_fs`/`mv_fe` from the F-selected ST pair (FS0/FE0 or FS1/FE1; FS=0 ⇒ 32), drives `mem_size = mv_fs`, sign/zero-extends loads (`mv_load_data`) per FE, and steps pointers by ±FS. Unaligned/straddling fields are handled by the Task 0076 memory model. **Consequence**: because MOVE now honors the actual FS, the existing FS=32 round-trip tests (tb_move_indirect, tb_move_indirect_incdec) had to issue `SETF FS0=0` first — the reset ST has FS0=16, so without it those moves would transfer 16 bits. **Still FS=32-only**: the M2M (indirect↔indirect), offset, and absolute MOVE forms — their field-awareness is a later task.
 - **Field-machinery progress (Task 0078)**: the OFFSET (0xB000/0xB400) and ABSOLUTE (0x0580/0x05A0) MOVE forms are now field-size aware too — same `mv_fs`/`mv_load_data` machinery (no pointer step). tb_move_offset / tb_move_abs now SETF FS0=0 up front; new tb_move_offabs_field covers FS=8/16 and an FS=12 straddling absolute field.
 - **Field machinery COMPLETE for MOVE (Task 0079)**: the M2M (indirect↔indirect) forms (0x8800/0x9800/0xA800) are now field-size aware — both steps of the 2-step CORE_MEMORY sequence use `mem_size = mv_fs` (read FS bits into move_data_q, write its low FS bits), and both pointers step by ±FS. No FE extension (mem→mem). tb_move_m2m / tb_move_m2m_incdec now SETF FS0=0; new tb_move_m2m_field covers FS=8 plain/postinc and an FS=12 copy with both src and dst fields straddling word boundaries. **All MOVE addressing forms now honor arbitrary FS 1..31 + FE, unaligned, and word-straddling fields.** The remaining field-related item is **MOVB** (byte move, FS fixed at 8 — a thin decode layer that forces FS=8 over this machinery, independent of ST).
-- **MOVB implemented (Task 0080)**: a new `decoded.force_byte` flag forces FS=8 (`mv_fs`) and, for loads, FE=sign-extend (`mv_fe=1`) regardless of ST — MOVB loads are always right-justified and sign-extended with implicit compare-to-0 (SPVU001A 12-120). 7 of MOVB's 9 forms reuse the MOVE field/offset/absolute datapaths: Rs,*Rd (0x8C00) / *Rs,Rd (0x8E00) / *Rs,*Rd (0x9C00) / Rs,*Rd(off) (0xAC00) / *Rs(off),Rd (0xAE00) / Rs,@DAddr (0x05E0) / @SAddr,Rd (0x07E0). MOVB has no auto inc/dec. The store/load indirect forms differ in bit9 so they decode on top7; the absolute forms live in the 0000-01.. family at sub-op instr[7:5]=111 (store bit9=0 / load bit9=1). **Deferred** (need new multi-word datapaths, like the niche MOVE forms): MOVB *Rs(SOff),*Rd(DOff) (0xBC00, offset-to-offset) and MOVB @SAddr,@DAddr (0x0340, abs-to-abs) — both currently trap as illegal.
+- **MOVB implemented (Tasks 0080/0119)**: a new `decoded.force_byte` flag forces FS=8 (`mv_fs`) and, for loads, FE=sign-extend (`mv_fe=1`) regardless of ST — MOVB loads are always right-justified and sign-extended with implicit compare-to-0 (SPVU001A 12-120). 8 of MOVB's 9 forms now reuse the MOVE field/offset/absolute datapaths, including the offset-to-offset `MOVB *Rs(SOff),*Rd(DOff)` form (0xBC00) required by NBA Hangtime. MOVB has no auto inc/dec. The store/load indirect forms differ in bit9 so they decode on top7; the absolute forms live in the 0000-01.. family at sub-op instr[7:5]=111 (store bit9=0 / load bit9=1). **Deferred**: only `MOVB @SAddr,@DAddr` (0x0340, absolute-to-absolute) still needs a five-word datapath and traps as illegal.
 
 ---
 
@@ -517,23 +517,21 @@ by definitive behavior, mark it `RESOLVED` with the resolving commit hash.
   index used to drive `rf_rs1_idx` in core.sv.
 - **Spec source**: SPVU001A pages 12-109..12-112 (MMFM / MMTM).
 
-## A0027 — SUBXY / CMPXY greater-than comparison is unsigned
+## A0027 — SUBXY greater-than comparison is signed (resolved by MAME)
 - **Date**: 2026-05-31 (Task 0066).
-- **Status**: provisional (pending MAME cross-check).
+- **Status**: resolved by the NBA Hangtime L1.3 f603 MAME assembly oracle
+  (2026-07-18).
 - **Source**: SPVU001A page 12-252 (SUBXY) Status Bits: "C: 1 if source
   Y field > destination Y field", "V: 1 if source X field > destination
   X field" — plus the worked example table on the same page.
-- **Assumption**: the `>` comparisons are UNSIGNED. SUBXY computes
-  Rd - Rs per 16-bit half; the spec's "(Rs > Rd)" for C/V is then exactly
-  the unsigned borrow out of (Rd - Rs), i.e. `Rd < Rs` unsigned — which is
-  how the core computes them (`xy_rd_x < xy_rs_x`, `xy_rd_y < xy_rs_y`).
-  N/Z are equality (Xres==0 / Yres==0), which is signedness-independent.
-- **Why uncertain**: TI's example table uses only small positive values
-  (0..0x10) that don't distinguish signed vs unsigned `>`. XY screen
-  coordinates are sometimes treated as signed for clipping.
-- **How to apply**: if a MAME/silicon cross-check shows signed comparison,
-  change the two `<` comparisons in the `subxy_flags` assign (core.sv) to
-  signed (`$signed(...) <`). CMPXY (future task) shares this convention.
+- **Finding**: the `>` comparisons are SIGNED 16-bit screen-coordinate
+  comparisons. At Hangtime `FF801790`, `SUBXY A10,A7` sees `Rs.X=0000h`
+  and `Rd.X=FFE0h` (-32). MAME sets ST.V, and `FF8017F0 JRV` branches to
+  the object-enqueue path. The former unsigned RTL left V clear, fell
+  through, and omitted that background object.
+- **Implementation**: C/V use `$signed(xy_rd_y/x) < $signed(xy_rs_y/x)`.
+  N/Z remain equality and are signedness-independent. CMPXY does not use
+  this convention; its C/V are explicitly the subtract-result sign bits.
 
 ## A0028 — I/O register integration into the core memory path
 - **Date**: 2026-05-31 (Task 0082).
@@ -678,6 +676,35 @@ clip), with the V-bit and WV-interrupt (INTPEND bit 11) semantics per §7.10.
   XY format. No worked FILL XY before/after example was available to confirm.
 - **How to apply**: if a cross-check shows DADDR should remain XY, add a
   reverse (linear→XY) conversion in CORE_FILL_WB for INSTR_FILL_XY.
+
+## A0032 — SRT conversion scope: PIXBLT/LINE unconverted; RMW dest reads stay plain reads
+- **Date**: 2026-07-19 (Task 0120 / P0027).
+- **Status**: documented intentional limitation (no-silent-stub rule).
+- **Source**: 1988 UG p114 (SRT converts "accesses of pixel data"); MAME 0.280
+  `tms34010.cpp:937-967` (`set_pixel_function` reroutes ALL pixel ops,
+  including PIXBLT/LINE, when DPYCTL.SRT=1); `34010gfx.hxx:1809-1814` (FILL
+  under SRT issues ONLY `shiftreg_w` — no destination read); game source
+  NBA/UMK3 `MAIN.ASM:632-735` (the only game SRT site: line 638 `pixt *a2,a2`
+  latch + line 727 `fill l` row transfers).
+- **Assumption/limitation 1 (PIXBLT + LINE unconverted)**: PIXBLT and LINE
+  pixel accesses do NOT assert `mem_srt` (their CORE_PBLT / CORE_LINE_DRAW
+  issue sites were left untouched). Real silicon and MAME would convert them
+  too. The only SRT use in the Wolf-unit games is PIXT+FILL (MAIN.ASM:638),
+  so this path is game-unreachable; converting PIXBLT's 3-substep engine
+  (source read latching + dest read + write) is deferred until a real
+  consumer exists.
+- **Assumption/limitation 2 (RMW dest reads unconverted)**: the FILL / DRAV /
+  PIXT-store engines issue a destination-pixel READ before their write
+  substep. Under SRT the gospel issues NO such read (FILL: 34010gfx.hxx:1809
+  goes straight to shiftreg_w; UG p252: PSIZE=16 "so that the write cycle is
+  not preceded by a read"). Converting that read would clobber the latched
+  row with the DESTINATION rows, so it deliberately stays a PLAIN read. The
+  extra read is side-effect-free (the SRT write discards its data operand) —
+  a timing-only deviation from real bus behavior, invisible to the memory
+  image.
+- **How to remove**: skip the dest-read substep when `srt_on` (FILL/DRAV/
+  PIXT-store) and convert PIXBLT/LINE issue sites, gated by the same
+  `tb_srt_page_erase` external cross-diff plus a new PIXBLT-under-SRT gate.
 
 ## TODO / spec-uncertain (waiting on detailed read)
 

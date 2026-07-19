@@ -65,6 +65,21 @@ module tms34010_core
   output logic [ADDR_WIDTH-1:0]               mem_addr,
   output logic [FIELD_SIZE_WIDTH-1:0]         mem_size,
   output logic [DATA_WIDTH-1:0]               mem_wdata,
+  // SRT sideband (VRAM shift-register-transfer, 1988 UG p114; MAME 0.280
+  // tms34010.cpp:937-967 set_pixel_function + 34010gfx.hxx:223-230 shiftreg_w).
+  // Asserted WITH mem_req when DPYCTL.SRT=1 converts a graphics PIXEL access:
+  //   mem_srt && !mem_we  = "latch row": the memory system copies 512
+  //     consecutive 16-bit words starting at word index (mem_addr >> 4) into
+  //     an internal row buffer and returns the FIRST latched word as rdata
+  //     (MAME read_pixel_shiftreg returns m_shiftreg[0]).
+  //   mem_srt &&  mem_we  = "row transfer": the memory system copies the row
+  //     buffer to 512 words at word index (mem_addr >> 4); the write DATA is
+  //     DISCARDED (gospel: shiftreg_w ignores its data operand).
+  // Raw addresses, >>4, no extra row alignment (midtunit_v.cpp:330-339 uses
+  // the raw address). Both ack like normal ops (the core blocks on ack).
+  // Ordinary MOVE/field accesses and instruction fetches NEVER assert this
+  // (gospel: only pixel ops are rerouted).
+  output logic                                mem_srt,
   input  wire logic [DATA_WIDTH-1:0]               mem_rdata,
   input  wire logic                                mem_ack,
 
@@ -361,7 +376,8 @@ module tms34010_core
       // field for the step-1 write.
       if ((decoded.iclass == INSTR_MOVE_ABS_M2M ||
            decoded.iclass == INSTR_MOVE_OFF_M2M ||
-           decoded.iclass == INSTR_MOVE_OFF_M2M_POST) && mem_op_step == 2'd0) begin
+           decoded.iclass == INSTR_MOVE_OFF_M2M_POST ||
+           decoded.iclass == INSTR_MOVE_ABS_M2M_POST) && mem_op_step == 2'd0) begin
         move_data_q <= mem_rdata_eff;
       end
       // PIXT store plane-mask RMW: step 0 reads the destination pixel; latch
@@ -403,7 +419,8 @@ module tms34010_core
         INSTR_MOVE_FIELD_M2M,
         INSTR_MOVE_ABS_M2M,                              // P0014
         INSTR_MOVE_OFF_M2M,                              // P0015
-        INSTR_MOVE_OFF_M2M_POST:
+        INSTR_MOVE_OFF_M2M_POST,
+        INSTR_MOVE_ABS_M2M_POST:
                     mem_op_step <= (mem_op_step == 2'd1) ? 2'd0 : mem_op_step + 2'd1;
         // PIXT store RMW: step 0 (read) -> step 1 (write) -> 0. Regular MOVE
         // store (no force_pixel) is single-step and falls through to default.
@@ -1624,7 +1641,7 @@ module tms34010_core
   // rf_rs2_data delivers the old Rd, rf_rs1_data the Rs operand.
   //   ADDXY (SPVU001A 12-41):  N=(Xres==0), V=Xres[15], Z=(Yres==0), C=Yres[15].
   //   SUBXY (SPVU001A 12-252): compare-style flags — N=(RsX==RdX),
-  //     V=(RsX>RdX), Z=(RsY==RdY), C=(RsY>RdY) (unsigned, = subtract borrow).
+  //     V=(RsX>RdX), Z=(RsY==RdY), C=(RsY>RdY), using signed XY.
   logic [15:0] xy_rs_x, xy_rs_y, xy_rd_x, xy_rd_y;
   logic [15:0] xy_x_add, xy_y_add, xy_x_sub, xy_y_sub;
   logic [DATA_WIDTH-1:0] addxy_result, subxy_result;
@@ -1641,11 +1658,14 @@ module tms34010_core
   assign subxy_result = {xy_y_sub, xy_x_sub};
   assign addxy_flags = '{n: (xy_x_add == 16'd0), c: xy_y_add[15],
                           z: (xy_y_add == 16'd0), v: xy_x_add[15]};
-  // (RsX>RdX) unsigned == borrow out of (RdX - RsX) == (xy_rd_x < xy_rs_x).
-  assign subxy_flags = '{n: (xy_x_sub == 16'd0), c: (xy_rd_y < xy_rs_y),
-                          z: (xy_y_sub == 16'd0), v: (xy_rd_x < xy_rs_x)};
+  // X/Y are signed 16-bit screen coordinates.  Hangtime f603 proves that
+  // RsX=0, RdX=FFE0h (-32) sets V and the following JRV must branch.
+  assign subxy_flags = '{n: (xy_x_sub == 16'd0),
+                          c: ($signed(xy_rd_y) < $signed(xy_rs_y)),
+                          z: (xy_y_sub == 16'd0),
+                          v: ($signed(xy_rd_x) < $signed(xy_rs_x))};
   // CMPXY (SPVU001A 12-55): nondestructive; flags use the SIGN bits of the
-  // per-half subtract results (NOT the unsigned borrow SUBXY uses).
+  // per-half subtract results (NOT the signed comparison SUBXY uses).
   alu_flags_t cmpxy_flags;
   assign cmpxy_flags = '{n: (xy_x_sub == 16'd0), c: xy_y_sub[15],
                           z: (xy_y_sub == 16'd0), v: xy_x_sub[15]};
@@ -1971,7 +1991,8 @@ module tms34010_core
       // the live mv_load_data — see mv_load_data_q declaration.
       INSTR_MOVE_ABS_LOAD,
       INSTR_MOVE_OFF_LOAD:  rf_wr_data = mv_load_data_q;
-      INSTR_MOVE_OFF_M2M_POST: rf_wr_data = rf_rs2_data + mv_fs_ext;
+      INSTR_MOVE_OFF_M2M_POST,
+      INSTR_MOVE_ABS_M2M_POST: rf_wr_data = rf_rs2_data + mv_fs_ext;
       INSTR_CVXYL:  rf_wr_data = cvxyl_result;
       INSTR_FILL_L,
       INSTR_FILL_XY: rf_wr_data = fill_addr_q;  // final (linear) DADDR -> B2 (CORE_FILL_WB)
@@ -2362,6 +2383,7 @@ module tms34010_core
   logic [15:0]           io_rdata16;
   logic [15:0]           io_intenb;    // INTENB register (maskable-interrupt enables)
   logic [15:0]           io_intpend;   // INTPEND register (maskable-interrupt pending)
+  logic [15:0]           io_dpyctl;    // DPYCTL register (SRT enable = bit 11)
   logic [15:0]           io_hstctlh;   // HSTCTLH register (host control; NMI/NMIM bits)
   logic                  nmi_clear;    // pulse to clear HSTCTLH.NMI on taking the NMI
   logic                  mem_we_int;   // the FSM's write intent (pre-I/O gating)
@@ -2381,6 +2403,7 @@ module tms34010_core
     .convsp_o (io_convsp),
     .control_o(io_control),
     .pmask_o  (io_pmask),
+    .dpyctl_o (io_dpyctl),   // SRT gating tap (see srt_on below)
     .intenb_o (io_intenb),
     .intpend_o(io_intpend),
     .dpystrt_o(dpystrt_o),   // P0024: straight out (no core-internal use)
@@ -2464,6 +2487,14 @@ module tms34010_core
   // requested (so external memory provides the ack, RAS-style), but with
   // write disabled for I/O addresses; the read data is muxed below.
   assign mem_we = mem_we_int && !io_is_io;
+
+  // SRT enable: DPYCTL bit 11 (1988 UG p114). An I/O write to DPYCTL commits
+  // in its own CORE_MEMORY cycle, so the tap is stable before any SUBSEQUENT
+  // pixel access — matching MAME, which re-runs set_pixel_function on the
+  // register write (tms34010.cpp:937-967); no same-instruction hazard exists
+  // in the game sequence (MAIN.ASM:636 writes DPYCTL, :638 is the PIXT).
+  logic srt_on;
+  assign srt_on = io_dpyctl[DPYCTL_SRT_BIT];
 
   // Effective read data. The external memory model holds mem_rdata stable
   // from the ack cycle through WRITEBACK, but the I/O register's async read
@@ -2649,6 +2680,7 @@ module tms34010_core
     mem_addr      = '0;
     mem_size      = '0;
     mem_wdata     = '0;
+    mem_srt       = 1'b0;   // only graphics PIXEL accesses may convert (UG p114)
     pc_advance_en = 1'b0;
 
     unique case (state_q)
@@ -2881,9 +2913,15 @@ module tms34010_core
         mem_size = io_psize[FIELD_SIZE_WIDTH-1:0];
         if (!drav_substep_q) begin
           mem_we_int = 1'b0;            // read the destination pixel
+          // SRT NOTE: dest read deliberately unconverted (would clobber the
+          // latched row); gospel DRAV under SRT is a bare shiftreg write
+          // (write_pixel_shiftreg, tms34010.cpp:937-967). See CORE_FILL.
         end else begin
           mem_we_int = 1'b1;           // write the merged pixel
           mem_wdata  = drav_merged;
+          // SRT: pixel write -> register-to-memory row transfer (data
+          // discarded by the memory system; 34010gfx.hxx:223-230).
+          mem_srt    = srt_on;
         end
         if (mem_ack && drav_substep_q)
           state_d = CORE_WRITEBACK;
@@ -2934,9 +2972,23 @@ module tms34010_core
         mem_size  = io_psize[FIELD_SIZE_WIDTH-1:0];
         if (!fill_substep_q) begin
           mem_we_int = 1'b0;            // read the destination pixel
+          // SRT NOTE: this dest read is deliberately NOT converted. Gospel
+          // FILL under SRT issues ONLY the shiftreg write (MAME 0.280
+          // 34010gfx.hxx:1809-1814: FILL's own DPYCTL bit-11 check goes
+          // straight to shiftreg_w, no dest read; UG p252 PSIZE=16 "so that
+          // the write cycle is not preceded by a read"). Converting it would
+          // clobber the latched row with the DESTINATION rows. The extra
+          // plain read is side-effect-free (the SRT write below discards
+          // data) — a documented timing-only deviation (assumptions.md).
         end else begin
           mem_we_int = 1'b1;            // write the processed pixel
           mem_wdata  = fill_merged;
+          // SRT: DPYCTL.SRT=1 converts each FILL pixel write into a
+          // register-to-memory row transfer (MAME 0.280 34010gfx.hxx:
+          // 1809-1814 -> shiftreg_w; the data operand is discarded,
+          // 34010gfx.hxx:223-230). This is the NBA/UMK3 DIRQ page-erase
+          // primitive (MAIN.ASM:638 PIXT latch + :727 FILL L).
+          mem_srt    = srt_on;
         end
         if (mem_ack && fill_substep_q && fill_done)
           state_d = CORE_FILL_WB;
@@ -3162,9 +3214,16 @@ module tms34010_core
             mem_size  = mv_fs;             // field size (1..32)
             if (pixt_rmw && mem_op_step == 2'd0) begin
               mem_we_int = 1'b0;           // step 0: read the destination pixel
+              // SRT NOTE: dest read deliberately unconverted (see CORE_FILL);
+              // gospel PIXT store under SRT is a bare shiftreg write.
             end else begin
               mem_we_int = 1'b1;           // write (single, or step 1 of RMW)
               mem_wdata  = pixt_rmw ? pixt_merged : rf_rs1_data;
+              // SRT: a PIXT Rs,*Rd pixel write converts to a register-to-
+              // memory row transfer (write_pixel_shiftreg, tms34010.cpp:
+              // 937-967; data discarded). force_pixel keeps ordinary MOVE
+              // field stores unconverted (gospel: only pixel ops reroute).
+              if (decoded.force_pixel) mem_srt = srt_on;
             end
           end
           INSTR_MOVE_FIELD_LOAD: begin
@@ -3178,6 +3237,13 @@ module tms34010_core
             mem_we_int    = 1'b0;
             mem_addr  = mv_addr;           // = Rs or Rs-FS (predec)
             mem_size  = mv_fs;             // field size (1..32)
+            // SRT: a PIXT *Rs,Rd pixel read converts to a memory-to-register
+            // row latch; rdata returns the FIRST latched word (MAME 0.280
+            // read_pixel_shiftreg returns m_shiftreg[0]; tms34010.cpp:937-967,
+            // 34010ops.hxx:242-251 PIXT_IR -> RPIXEL). This is the MAIN.ASM:638
+            // "pixt *a2,a2" erase-source latch. force_pixel keeps ordinary
+            // MOVE field loads unconverted.
+            if (decoded.force_pixel) mem_srt = srt_on;
           end
           INSTR_MOVE_OFF_STORE: begin
             // MOVE Rs,*Rd(off): write the low FS bits of Rs (rf_rs1_data) to
@@ -3227,6 +3293,12 @@ module tms34010_core
             // the m2m_src_wr / WRITEBACK paths.
             mem_req   = 1'b1;
             mem_size  = mv_fs;             // field size (1..32)
+            // SRT: PIXT *Rs,*Rd converts BOTH pixel accesses (read_pixel_
+            // shiftreg + write_pixel_shiftreg, tms34010.cpp:937-967): step 0
+            // latches the source row, step 1 transfers it to the destination
+            // (write data discarded) — a whole-row copy, exactly the gospel
+            // pairing. Ordinary MOVE *Rs,*Rd (no force_pixel) never converts.
+            if (decoded.force_pixel) mem_srt = srt_on;
             if (mem_op_step == 2'd0) begin
               mem_we_int   = 1'b0;
               mem_addr = m2m_src_addr;     // = Rs (or Rs-FS predec)
@@ -3282,6 +3354,20 @@ module tms34010_core
               mem_wdata  = move_data_q;
             end
           end
+          INSTR_MOVE_ABS_M2M_POST: begin
+            // MOVE @SAddr,*Rd+: read at the absolute source address, write
+            // at Rd, then WRITEBACK advances the destination pointer by FS.
+            mem_req  = 1'b1;
+            mem_size = mv_fs;
+            if (mem_op_step == 2'd0) begin
+              mem_we_int = 1'b0;
+              mem_addr   = imm32;
+            end else begin
+              mem_we_int = 1'b1;
+              mem_addr   = rf_rs2_data;
+              mem_wdata  = move_data_q;
+            end
+          end
           default: ;  // no transaction (shouldn't reach with needs_memory_op=0)
         endcase
         if (mem_ack) begin
@@ -3296,7 +3382,8 @@ module tms34010_core
             INSTR_MOVE_FIELD_M2M,
             INSTR_MOVE_ABS_M2M,                                                     // P0014
             INSTR_MOVE_OFF_M2M,
-            INSTR_MOVE_OFF_M2M_POST: if (mem_op_step == 2'd1) state_d = CORE_WRITEBACK;
+            INSTR_MOVE_OFF_M2M_POST,
+            INSTR_MOVE_ABS_M2M_POST: if (mem_op_step == 2'd1) state_d = CORE_WRITEBACK;
             // PIXT store RMW stays for its write step; single-step store exits.
             INSTR_MOVE_FIELD_STORE:
                         if (!pixt_rmw || mem_op_step == 2'd1) state_d = CORE_WRITEBACK;

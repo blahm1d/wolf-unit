@@ -66,6 +66,8 @@ module tms34010_io_regs
   output logic [15:0]           convsp_o, // CONVSP: XY->linear source pitch shift
   output logic [15:0]           control_o,// CONTROL: PPOP[14:10], PBV/PBH, W, T(bit5)
   output logic [15:0]           pmask_o,  // PMASK: plane mask (1 bit = plane masked)
+  output logic [15:0]           dpyctl_o, // DPYCTL: display control (SRT = bit 11,
+                                          // 1988 UG p114 / MAME tms34010.cpp:937-967)
   output logic [15:0]           intenb_o, // INTENB: maskable-interrupt enables
   output logic [15:0]           intpend_o,// INTPEND: maskable-interrupt pending bits
   output logic [15:0]           dpystrt_o,// P0024: DPYSTRT (display start) — double-buffer page tap
@@ -183,6 +185,7 @@ module tms34010_io_regs
   assign convdp_o  = io_reg[IO_IDX_CONVDP];
   assign convsp_o  = io_reg[IO_IDX_CONVSP];
   assign control_o = io_reg[IO_IDX_CONTROL];
+  assign dpyctl_o  = io_reg[IO_IDX_DPYCTL];   // SRT gating tap (DPYCTL_SRT_BIT)
   assign dpystrt_o = io_reg[IO_IDX_DPYSTRT];  // P0024
   assign dpyadr_o  = io_reg[IO_IDX_DPYADR];
   assign pmask_o   = io_reg[IO_IDX_PMASK];

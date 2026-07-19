@@ -347,6 +347,14 @@ package tms34010_pkg;
   parameter int unsigned CTRL_PPOP_LO  = 10;  // pixel-processing operation select
   parameter int unsigned CTRL_PPOP_HI  = 14;
 
+  // DPYCTL register bit fields (1988 UG §6, Display Control register; SRT on
+  // p114: "When SRT=1 ... accesses of pixel data are converted to shift-
+  // register-transfer cycles: a pixel read cycle is converted to a memory-to-
+  // register cycle; a pixel write cycle is converted to a register-to-memory
+  // cycle." MAME 0.280 gospel: tms34010.cpp:937-967 set_pixel_function keys
+  // the reroute on DPYCTL bit 11.)
+  parameter int unsigned DPYCTL_SRT_BIT = 11;  // shift-register-transfer enable
+
   // ---------------------------------------------------------------------------
   // Instruction word + decoded-instruction skeleton
   //
@@ -578,7 +586,8 @@ package tms34010_pkg;
     INSTR_MOVE_OFF_M2M     = 7'd100, // MOVE *Rs(SOff),*Rd(DOff) — field at mem[Rs+sext(SOff)] ->
                               //                     mem[Rd+sext(DOff)]. Enc 0xB800 (F=0)/0xBA00 (F=1).
                               //                     P0015: 2 disp words, read-then-write.
-    INSTR_MOVE_OFF_M2M_POST = 7'd101 // MOVE *Rs(SOff),*Rd+; then Rd += FS.
+    INSTR_MOVE_OFF_M2M_POST = 7'd101, // MOVE *Rs(SOff),*Rd+; then Rd += FS.
+    INSTR_MOVE_ABS_M2M_POST = 7'd102  // MOVE @SAddr,*Rd+; then Rd += FS.
   } instr_class_t;
 
   // Condition codes used by JRcc / JAcc (and other conditional ops).

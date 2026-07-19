@@ -699,3 +699,158 @@ P0003's ANDI and P0008's SUBI/CMPI).
 **CAVEAT (honest, per the adversarial verifier).** Proven-correct for two REAL bugs, but NOT proven to CURE the cab derail. The verifier measured IE=0 (global int disable) + VTOTAL=0 across the ENTIRE simulatable boot window → the DI never fires in sim (pre OR post fix); the "DI derails during init" story needs the game's later `eint`, past the golden's reach; an earlier sim hunt reached attract WITHOUT derailing. The cab is the only oracle. Shipped because the fixes are correct regardless of the derail outcome.
 
 **Cross-fork (Smash TV).** Same fork-inherited bug (yunit_top instantiates tms34010_core with ce_pix unconnected). Port: apply the same video/io_regs/core edits + thread ce_pix through yunit_top. STV frame-sync only needs a periodic DI so it should keep working; VCOUNT/HCOUNT become live. Verify per the relay protocol before landing on STV.
+
+---
+
+## P0025 — MOVE @SAddr,*Rd+ missing (NBA Hangtime D60E illegal opcode)
+
+**Status:** APPLIED + UNIT-VERIFIED 2026-07-18; cabinet validation pending.
+
+**Problem.** The core did not decode the TMS34010 absolute-to-indirect
+postincrement field move. The Hangtime cabinet therefore stopped at a valid ROM
+instruction while traversing/deleting an object, producing the security-screen
+diagnostic capture:
+
+```
+first illegal PC = FF806CF0
+opcode           = 0000D60E
+next PC          = FF806D00
+```
+
+The next PC is exactly one 16-bit word (+0x10 bit address) after the opcode,
+which proves the three displayed values belong to one rejected fetch.
+
+**Three-way instruction proof.** This is not a guessed opcode or bad SDRAM word:
+
+1. The verified Hangtime L1.3 program image contains `D60E` at word index 1743,
+   exactly `(FF806CF0-FF800000)/0x10`.
+2. MAME disassembles the official ROM sequence as:
+   `FF806CF0: D60E 2060 0100  MOVE @1002060h,*A14+,1`.
+3. Original Midway source `nba-hangtime/BACKUP/CODE113L/NDSP1.ASM`, routine
+   `obj_delc`, has the matching line `move @OFREE,*a14+,L` immediately after
+   unlinking the object from the active list and before updating `OFREE`.
+
+The TI 1988 User's Guide page 12-155 independently specifies the word pattern
+`110101 F 0000 R Rd`, two following address words (low then high), execution
+`field at SAddress -> *Rd; Rd + field size -> Rd`, and N/C/Z/V Unaffected.
+`D60E 2060 0100` matches it bit-for-bit with F=1, A-file, Rd=A14.
+
+**Applied edits.** New `INSTR_MOVE_ABS_M2M_POST` class; strict decoder match
+including fixed bits[8:5]=0000 (top6 is also used by EXGF); normal imm32 source
+fetch; existing two-step field-memory sequencer reads `imm32` into
+`move_data_q`, writes at `rf_rs2_data`, then writes back `Rd + mv_fs_ext`.
+
+**Verification.** `tb_move_abs_m2m_post` executes literal Hangtime words
+`D60E 2060 0100` with FS1=32 and checks: read @01002060, write at the original
+A14, both size 32, exact data copy, A14+32, unchanged ST, no illegal flag, and
+retirement into GETST. PASS with zero simulator warnings. `tb_exgf` PASS proves
+the shared top6 did not steal EXGF. Full RTL compile lint clean.
+
+The macro-correct Hangtime image (`NBA_HANGTIME=1`, `USE_DDR3_GFX=1`,
+`USE_DDR3_VRAM=1`, `DIAG_ILLEGAL=1`) was fitted with Quartus seed 5. Fitter,
+TimeQuest, and assembler completed with zero errors. All four timing corners
+pass; worst setup slack is +0.142 ns. The locked build-input manifest checks
+clean and the packaged RBF SHA256 is
+`1A172B40F024A66117DFD9CFDC50369B4463A06067379FA6865A0BE42994734D`.
+
+**Verdict.** This is a real, observable TMS34010 RTL deficit. It explains this
+specific Hangtime illegal stop exactly. It does not by itself prove that all
+later Hangtime or UMK3 sprite defects are fixed; keeping the illegal-opcode
+cabinet diagnostic enabled will expose the next unsupported instruction, if any.
+
+---
+
+## P0026 — MOVB offset-to-offset missing (NBA Hangtime BC08 illegal opcode)
+
+**Status:** APPLIED + UNIT/TRACE-VERIFIED 2026-07-18; cabinet build pending.
+
+**Problem.** After P0025 let Hangtime enter the game, the cabinet diagnostic
+latched `PC=FF920CB0`, opcode `BC08`, next PC `FF920CC0`. This is another valid
+TMS34010 instruction that the RTL deliberately left unimplemented.
+
+**Three-way instruction proof.** The official ROM words are
+`BC08 0067 00F7`; MAME disassembles them as
+`MOVB *A0(67h),*A8(F7h)`; original Midway `PLYR3.ASM` says
+`movb *a0(ICTRL+7),*a8(OCTRL+7)` with ICTRL=0x60 and OCTRL=0xF0.
+
+**Applied edits.** A strict top7 `0xBC00` decode selects the existing
+offset-to-offset two-step memory copy and asserts `force_byte`. The core fetches
+both signed offset words, reads eight bits at `A0+0x67`, writes them at
+`A8+0xF7`, and leaves pointers/status unchanged.
+
+**Verification.** `tb_movb_off_m2m` executes the literal Hangtime sequence and
+checks both exact addresses, transaction order and size, byte value, unchanged
+A0/A8/ST, retirement, and no illegal flag. The legacy `tb_movb` remains green;
+RTL lint is clean. A 127,105,289-instruction MAME trace covering 8,844 unique
+ROM PCs reports no remaining reachable instruction the updated decoder rejects.
+
+**Verdict.** BC08 is a real CPU compatibility fix needed by Hangtime player
+control code. It is not the root cause of the earlier purple transition salad:
+the purple DMA queue runs before this PC is first reached. The independent
+framebuffer publication fence addresses that reproduced video failure.
+
+---
+
+## P0027 — VRAM shift-register-transfer (SRT) semantics missing: DIRQ page erase writes 1 pixel instead of a 512-word row
+
+**Status:** ✅ APPLIED 2026-07-19 (RTL/simulation; marked `P0027`/`SRT` in-source;
+Phase 2 memsys wiring pending). Verify with `tb_srt_page_erase` + the external
+cross-diff vs `sim/build/srt_golden/` (see Verification).
+
+**Problem.** NBA Hangtime / UMK3 (Wolf-unit) erase the hidden framebuffer page
+every display IRQ with VRAM shift-register-transfer cycles (game source
+`MAIN.ASM:632-735`): DPYCTL=0x6810 sets SRT (bit 11), `pixt *a2,a2`
+(a2=0x1FE000) latches VRAM rows 510/511 into the shift register, then `FILL L`
+(PSIZE=16, DPTCH=0x2000, DYDX=[127,1], DADDR=0/0x100000) issues 127 pixel
+writes that each become a 512-CPU-word register-to-memory row transfer. The
+core had ZERO SRT handling: the FILL wrote 127 literal 16-bit pixels, so the
+hidden page never erased (sprite trails / garbage on the erased page).
+
+**Evidence (gospel, MAME 0.280).** `34010gfx.hxx:1809-1814` (FILL's own DPYCTL
+bit-11 check -> `shiftreg_w`), `:223-230` (`shiftreg_w` DISCARDS the data
+operand, calls `from_shiftreg` at the write's address), `tms34010.cpp:937-967`
+(`set_pixel_function` reroutes PIXT/DRAV/LINE pixel ops when SRT=1),
+`34010ops.hxx:242-251` (`PIXT_IR` -> `RPIXEL`), `midtunit_v.cpp:330-339`
+(`to/from_shiftreg` = memcpy of 2*512 u16 entries at the RAW address, entry
+index bitaddr>>3 = 512 CPU words at word index bitaddr>>4, no row alignment).
+TI 1988 UG: SRT semantics p114, PSIZE=16 note p252, bulk-init recipe
+pp217-218. Measured pre-fix: `tb_srt_page_erase` dumps byte-identical to the
+`--no-srt` mutation golden (0 tokens) and 305,840 tokens off the real golden,
+localized to the erase rows [0-253, 256-509].
+
+**Fix (sideband, not core-sequenced loops).** The core exposes SRT as sideband
+memory operations: new `mem_srt` output on `tms34010_core`, asserted WITH
+`mem_req` when DPYCTL.SRT=1 converts a graphics PIXEL access:
+- `mem_srt && !mem_we` = "latch row": memory system copies 512 consecutive
+  16-bit words at word index (mem_addr >> 4) into an internal row buffer;
+  rdata returns the FIRST latched word (MAME `read_pixel_shiftreg` returns
+  `m_shiftreg[0]`).
+- `mem_srt && mem_we` = "row transfer": memory system copies the row buffer to
+  512 words at word index (mem_addr >> 4); write DATA DISCARDED.
+Both ack like normal ops (the core blocks on ack -> FILL self-paces). Raw
+addresses, >>4, no extra row alignment. DPYCTL taps out of `u_io_regs` via a
+new `dpyctl_o` port; `DPYCTL_SRT_BIT=11` in the pkg. Converted sites: PIXT
+loads (`force_pixel` MOVE_FIELD_LOAD reads), PIXT stores + PIXT M2M
+(force_pixel write / both M2M steps), FILL writes, DRAV writes. RMW dest
+READS of FILL/DRAV/PIXT-store stay UNCONVERTED (gospel FILL under SRT issues
+only the shiftreg write; converting the read would clobber the latched row) —
+timing-only extra read, documented in assumptions.md A0032. PIXBLT and LINE
+pixel accesses are NOT converted (A0032: the only game SRT site is
+MAIN.ASM:638 PIXT+FILL). Ordinary MOVE/field accesses and instruction fetches
+never convert. `sim_memory_model` gained an OPTIONAL `mem_srt` input
+implementing latch/row-write (512-word buffer), fully guarded by
+`(mem_srt === 1'b1)` so the 100+ legacy TBs that omit the port are
+bit-identical to before.
+
+**Verification.** `tb_srt_page_erase` (real core, preseeded 512-row VRAM, two
+DIRQ frames + DMA overlay pokes) dumps are now BYTE-IDENTICAL to the blind
+independent golden `sim/build/srt_golden/` (0 differing tokens on
+vram_final.hex / scan_p0.hex / scan_p1.hex) and DIFFER from every mutation
+golden (`no-srt` 305,840, `sr512` 153,102, `wrong-page` 15,990, `zero-fill`
+306,206 tokens) — the gate exercises the change both ways. Full 122-TB suite
+re-run under ModelSim ASE 17.0: identical pass/fail set to the pre-change
+baseline (121 PASS; `tb_addc_subb` FAIL pre-existing in both runs).
+
+**Phase 2 note.** `wolf_top.sv` does not yet consume `mem_srt` (left
+unconnected there); the real memsys (wolf_mem / stv_vram_ddr_top) must
+implement the same latch/row-transfer contract against SDRAM/DDR3 rows.

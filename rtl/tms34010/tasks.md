@@ -2438,12 +2438,12 @@ Acceptance Criteria:
 - Status bits (verified vs TI tables):
     ADDXY: N=(Xres==0), V=Xres[15], Z=(Yres==0), C=Yres[15].
     SUBXY: N=(RsX==RdX), V=(RsX>RdX), Z=(RsY==RdY), C=(RsY>RdY); the `>`
-      comparisons are UNSIGNED (= per-half subtract borrow) — assumption
-      A0027, pending MAME cross-check.
+      comparisons are signed 16-bit XY comparisons — A0027 resolved by the
+      NBA Hangtime f603 MAME assembly oracle on 2026-07-18.
 - rf_wr_data and flag_input muxes route addxy_result/subxy_result and
   addxy_flags/subxy_flags.
-- sim/tb/tb_addxy_subxy.sv: ADDXY/SUBXY cases from TI's example tables
-  checking the result AND the NCZV pattern (GETST snapshots).
+- sim/tb/tb_addxy_subxy.sv: ADDXY/SUBXY cases from TI's example tables plus
+  the signed-negative Hangtime discriminator, checking result and NCZV.
 Tests: tb_addxy_subxy PASS; full 58-tb integration regression PASS under
   Verilator (3 module-level tbs need Questa); lint clean.
 Docs: instruction_coverage.md (ADDXY/SUBXY rows), assumptions.md (A0027),
@@ -2803,8 +2803,9 @@ Acceptance Criteria:
   1010110), *Rs(off),Rd (0xAE00, 1010111), Rs,@DAddr (0x05E0: SETF_TOP6,
   !bit9, bit8, [7:5]=111), @SAddr,Rd (0x07E0: bit9, bit8, [7:5]=111).
   move_mode=NONE (MOVB has no inc/dec).
-- Deferred (trap illegal): MOVB *Rs(SOff),*Rd(DOff) (0xBC00) and
-  MOVB @SAddr,@DAddr (0x0340) — need new multi-word datapaths.
+- Extended by Task 0119: MOVB *Rs(SOff),*Rd(DOff) (0xBC00).
+- Deferred (trap illegal): MOVB @SAddr,@DAddr (0x0340) — needs a new
+  five-word absolute-to-absolute datapath.
 - sim/tb/tb_movb.sv: all 7 forms, sign-extend vs positive byte, M2M, offset,
   absolute, unaligned byte. No SETF (force_byte overrides reset FS0=16).
 Tests: tb_movb PASS; full integration regression PASS under Verilator (3
@@ -3589,6 +3590,90 @@ Docs: instruction_coverage.md (PIXT XY row), assumptions.md (A0031),
   changelog.md, tasks.md.
 Commit:
 - 5089ca2
+
+---
+
+### Task 0118: Implement Hangtime D60E MOVE @SAddr,*Rd+
+Status: complete (RTL/simulation; cabinet validation pending)
+Dependencies:
+- Existing FS-aware MOVE memory path and two-step mem-to-mem sequencer.
+Spec source: 1988 TMS34010 User's Guide page 12-155, "Move Field - Absolute
+to Indirect (Postincrement)".
+Acceptance Criteria:
+- Decode only `1101 01F0 000R DDDD` as `MOVE @SAddr,*Rd+`; preserve the EXGF
+  form sharing top6 `110101` by enforcing fixed bits[8:5]=0000.
+- Fetch one 32-bit SAddr, read the selected FS field at SAddr, write it at the
+  preincrement Rd, then write back Rd+FS; all status flags Unaffected.
+- Reproduce the cabinet/MAME/assembly instruction exactly:
+  `D60E 2060 0100` at Hangtime L1.3 PC `FF806CF0`.
+Tests:
+- `tb_move_abs_m2m_post` PASS (literal D60E sequence; bus/read/write/data/Rd/ST).
+- `tb_exgf` PASS (shared-top6 non-regression).
+- `scripts/lint.sh` compile clean.
+- Hangtime seed-5 Quartus fit/STA/assembly PASS; all four corners meet timing
+  (worst setup +0.142 ns); build-input manifest check PASS; packaged RBF
+  SHA256 `1A172B40F024A66117DFD9CFDC50369B4463A06067379FA6865A0BE42994734D`.
+Docs:
+- instruction_coverage.md, changelog.md, tasks.md, PATCHES.md.
+Commit:
+- pending
+
+---
+
+### Task 0119: Implement Hangtime BC08 MOVB offset-to-offset
+Status: complete (RTL/simulation; included in next cabinet build)
+Dependencies:
+- Task 0080 byte-forced MOVE machinery and the two-step memory-copy sequencer.
+Spec source: SPVU001A page 12-124, "Move Byte - Indirect with Offset to
+Indirect with Offset".
+Acceptance Criteria:
+- Decode only top7 `1011110` (`0xBC00`) as offset-to-offset MOVB.
+- Fetch signed SOff and DOff words; read eight bits at `Rs+SOff`, write them at
+  `Rd+DOff`; keep both pointers and status unchanged.
+- Reproduce the cabinet/MAME/assembly instruction exactly:
+  `BC08 0067 00F7` at Hangtime L1.3 PC `FF920CB0`.
+Tests:
+- `tb_movb_off_m2m` PASS with the literal words and exact bus sequence.
+- Legacy seven-form `tb_movb` PASS; `scripts/lint.sh` compile clean.
+- Predictive MAME gameplay trace: 127,105,289 instructions, 8,844 unique ROM
+  PCs, zero remaining reachable RTL-illegal opcodes after Tasks 0118/0119.
+Docs:
+- instruction_coverage.md, assumptions.md, changelog.md, tasks.md, PATCHES.md.
+Commit:
+- pending
+
+---
+
+### Task 0120: VRAM shift-register-transfer (SRT) sideband — DIRQ page erase (P0027)
+Status: complete (RTL/simulation; Phase 2 memsys wiring pending)
+Dependencies:
+- Task 0083 PIXT (force_pixel), Task 0087 FILL L, Task 0081/0082 io_regs path.
+Spec source: 1988 TMS34010 User's Guide p114 (SRT semantics), p252 (PSIZE=16
+register-to-memory note), pp217-218 (§9.10.2 bulk-init recipe). MAME 0.280
+gospel: 34010gfx.hxx:1809-1814 + :223-230, tms34010.cpp:937-967,
+34010ops.hxx:242-251, midtunit_v.cpp:330-339.
+Acceptance Criteria:
+- With DPYCTL.SRT=1 (bit 11), graphics PIXEL accesses convert to sideband SRT
+  memory ops on a new `mem_srt` core output: pixel read = latch 512 words at
+  (addr>>4) into a row buffer (rdata = first word); pixel write = copy the
+  row buffer to 512 words at (addr>>4), data discarded. Raw address, no row
+  alignment. Fetches and ordinary MOVE field accesses NEVER convert.
+- Converted: PIXT load/store/M2M (force_pixel), FILL writes, DRAV writes.
+  Unconverted (documented, A0032): PIXBLT/LINE pixel accesses; RMW dest reads.
+- `tb_srt_page_erase` dumps byte-identical to the blind independent golden
+  `sim/build/srt_golden/` (0 differing tokens, all three files) AND differing
+  from `srt_golden_no-srt/` (change is load-bearing).
+- Full TB suite pass/fail set unchanged vs the pre-change baseline.
+Tests:
+- `tb_srt_page_erase` PASS; external cross-diff 0 tokens vs srt_golden,
+  DIFFER vs all four mutation goldens (no-srt/sr512/wrong-page/zero-fill).
+- Full 122-TB suite (ModelSim ASE 17.0): 121 PASS, identical set to baseline
+  (tb_addc_subb FAIL pre-existing in both).
+Docs:
+- instruction_coverage.md, assumptions.md (A0032), changelog.md (incl. the
+  Phase 2 sideband contract), tasks.md, PATCHES.md (P0027).
+Commit:
+- pending
 
 ---
 

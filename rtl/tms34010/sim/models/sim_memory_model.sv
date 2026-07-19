@@ -42,6 +42,21 @@ module sim_memory_model
   input  logic [FIELD_SIZE_WIDTH-1:0]       mem_size,
   input  logic [DATA_WIDTH-1:0]             mem_wdata,
 
+  // OPTIONAL SRT sideband (VRAM shift-register-transfer; see the mem_srt
+  // port contract in tms34010_core.sv). Existing TBs instantiate this model
+  // WITHOUT the port — every use below is guarded with (mem_srt === 1'b1),
+  // so a floating/unconnected ('z) port keeps the model exactly as before
+  // (the established === guard idiom, cf. lint1_in in tms34010_io_regs).
+  //   mem_srt && !mem_we: latch 512 consecutive 16-bit words starting at
+  //     word index (mem_addr >> 4) into the row buffer; rdata = the FIRST
+  //     latched word (MAME 0.280 read_pixel_shiftreg returns m_shiftreg[0]).
+  //   mem_srt &&  mem_we: copy the row buffer to 512 words at word index
+  //     (mem_addr >> 4); mem_wdata is DISCARDED (34010gfx.hxx:223-230
+  //     shiftreg_w ignores its data operand). Raw address, >>4, no row
+  //     alignment (midtunit_v.cpp:330-339: memcpy of 2*512 u16 entries at
+  //     the raw shifted address).
+  input  logic                              mem_srt,
+
   output logic [DATA_WIDTH-1:0]             mem_rdata,
   output logic                              mem_ack
 );
@@ -62,6 +77,15 @@ module sim_memory_model
   logic                        latched_we;
   logic [DATA_WIDTH-1:0]       latched_wdata;
   logic [FIELD_SIZE_WIDTH-1:0] latched_size;
+  logic                        latched_srt;
+
+  // SRT row buffer: one VRAM shift register's worth = 512 CPU words (the
+  // midtunit 2*512-entry / 1024-pixel row pair; MAME m_shiftreg). Loaded by
+  // an SRT read, drained by an SRT write. Zero-init for determinism (the
+  // TMS34010 program contract latches before it transfers, so the init value
+  // is never architecturally visible).
+  localparam int unsigned SRT_ROW_WORDS = 512;
+  logic [15:0] srt_rowbuf [0:SRT_ROW_WORDS-1];
 
   // Sim-only init: zero the backing store so addresses the testbench
   // hasn't preloaded read back as 0 rather than X. The memory model is
@@ -69,6 +93,9 @@ module sim_memory_model
   initial begin
     for (int unsigned i = 0; i < DEPTH_WORDS; i++) begin
       mem[i] = '0;
+    end
+    for (int unsigned i = 0; i < SRT_ROW_WORDS; i++) begin
+      srt_rowbuf[i] = '0;
     end
   end
 
@@ -101,6 +128,9 @@ module sim_memory_model
             latched_we    <= mem_we;
             latched_wdata <= mem_wdata;
             latched_size  <= mem_size;
+            // === guard: an unconnected mem_srt port floats 'z -> never SRT,
+            // keeping every legacy TB's behavior bit-identical.
+            latched_srt   <= (mem_srt === 1'b1);
             state_q       <= MEM_ACK;
             // Field accesses may be 1..32 bits at ANY bit address (the
             // generalized RMW path below handles fields that straddle
@@ -135,7 +165,31 @@ module sim_memory_model
           automatic int unsigned last  = boff + sz - 1;                  // top bit, <= 46
           automatic logic [47:0] merged;
           mem_ack <= 1'b1;
-          if (latched_we) begin
+          if (latched_srt) begin
+            // SRT-converted pixel access (see the mem_srt port contract).
+            // Word index = raw bit-address >> 4 (widx above already is
+            // latched_addr[IDX_WIDTH+3:4]); no extra row alignment
+            // (midtunit_v.cpp:330-339 uses the raw address; FILL word-aligns
+            // its daddr already). Out-of-range words read as 0 / drop writes,
+            // matching the bounds policy of the field path above.
+            if (latched_we) begin
+              // Row transfer (register-to-memory): row buffer -> 512 words.
+              // latched_wdata is DISCARDED (shiftreg_w ignores its operand).
+              for (int unsigned k = 0; k < SRT_ROW_WORDS; k++) begin
+                if (widx + k < DEPTH_WORDS) mem[widx + k] <= srt_rowbuf[k];
+              end
+              mem_rdata <= '0;
+            end else begin
+              // Row latch (memory-to-register): 512 words -> row buffer;
+              // rdata = the FIRST latched word (MAME m_shiftreg[0]).
+              for (int unsigned k = 0; k < SRT_ROW_WORDS; k++) begin
+                srt_rowbuf[k] <= (widx + k < DEPTH_WORDS) ? mem[widx + k]
+                                                          : 16'h0;
+              end
+              mem_rdata <= (widx < DEPTH_WORDS)
+                         ? {{(DATA_WIDTH-16){1'b0}}, mem[widx]} : '0;
+            end
+          end else if (latched_we) begin
             merged = (win & ~smask) | (({16'h0, latched_wdata} << boff) & smask);
             if (widx     < DEPTH_WORDS)              mem[widx]     <= merged[15:0];
             if (last >= 16 && widx + 1 < DEPTH_WORDS) mem[widx + 1] <= merged[31:16];
