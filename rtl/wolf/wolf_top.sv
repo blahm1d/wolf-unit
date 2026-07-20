@@ -185,9 +185,15 @@ module wolf_top
   // the next cpu_ce. No synchronizer delay remains because no domain crossing exists.
   // The long CPU combinational path (~30 MHz max) gets 4 clk periods via a
   // 4:1 multicycle in rtl/sdram.sdc (cpu_ce -> memsys and back).
+  `ifdef RAMPAGE_WT
+  logic [2:0] ce_div;
+  always_ff @(posedge clk) if (rst) ce_div <= 3'd0; else ce_div <= (ce_div == 3'd4) ? 3'd0 : ce_div + 3'd1;
+  wire cpu_ce = (ce_div == 3'd0);          // 80 MHz / 5 = 16 MHz for Rampage (timing margin)
+  `else
   logic [1:0] ce_div;
   always_ff @(posedge clk) if (rst) ce_div <= 2'd0; else ce_div <= ce_div + 2'd1;
-  wire cpu_ce = (ce_div == 2'd0);          // actual 80 MHz PLL / 4 = 20 MHz
+  wire cpu_ce = (ce_div == 2'd0);          // 80 MHz / 4 = 20 MHz for Hangtime/UMK3
+  `endif
 
   // Reset synchronizer into clk, shared by the core AND the CDC (both single-clock now).
   // core_rst is a raw combinational term; reclocking its deassertion into clk gives clean

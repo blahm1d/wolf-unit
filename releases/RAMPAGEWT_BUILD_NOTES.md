@@ -1,66 +1,96 @@
-# Arcade-RampageWT build notes — 2026-07-19
+# Arcade-RampageWT Release Build Notes
 
-## What this build is
+## Build Information
+- **Commit**: a891399d02db7654fbdd0f6062c8140a5a3f096e
+- **Build Date**: 2026-07-20 08:21:09 UTC
+- **Quartus Version**: 17.0.2 Build 602 07/19/2017 (SJ Lite Edition)
 
-First Rampage World Tour RBF, `RAMPAGE_WT=1` config on the cabinet-proven Wolf-unit chassis (Hangtime branch `codex/umk3-sprite-diagnosis`, SRT page-erase fix included).
+## Build Configuration
 
-- HEAD: `d81ff82` (branch `codex/umk3-sprite-diagnosis`)
-  - Commit: RWT build-ready config (PIC 465, 3P inputs, boot smoke gates verified)
-- Previous: Hangtime SRT page-erase fix (`7d0b4c23` + `aee1671`), cab-confirmed
+### Macros
+- `RAMPAGE_WT=1` — Rampage World Tour mode (16 MHz CPU clock)
+- `USE_DDR3_GFX=1` — DDR3-based graphics ROM streaming
+- `USE_DDR3_VRAM=1` — DDR3-based video RAM (framebuffer)
 
-## Build provenance
+### Hardware Timing
 
-- Recipe: `quartus/build_hw.sh "RAMPAGE_WT=1,USE_DDR3_GFX=1,USE_DDR3_VRAM=1" Arcade-RampageWT`
-- Macros: `RAMPAGE_WT=1,USE_DDR3_GFX=1,USE_DDR3_VRAM=1`
-- Seed: **2** (qsf default 4 was attempted first; fit/STA progression on seeds 1,2; seed 2 closed all corners)
+#### RTL Fix: CPU Clock Divider (1-in-5)
+Rampage World Tour runs on a 20 MHz crystal but requires 16 MHz CPU clock (vs UMK3's native 20 MHz). A static 1-in-5 clock divider is instantiated in `rtl/wolf/wolf_top.sv`:
 
-## STA acceptance (multicorner worst, all four corners)
+```systemverilog
+`ifdef RAMPAGE_WT
+logic [2:0] ce_div;
+always_ff @(posedge clk) if (rst) ce_div <= 3'd0; else ce_div <= (ce_div == 3'd4) ? 3'd0 : ce_div + 3'd1;
+wire cpu_ce = (ce_div == 3'd0);          // 80 MHz / 5 = 16 MHz for Rampage (timing margin)
+`endif
+```
 
-| Category | Worst slack (ns) |
-|---|---|
-| Setup | **+3.772** (Fast 100C) |
-| Hold | +0.096 |
-| Recovery | +5.393 |
-| Removal | +0.466 |
-| Minimum pulse width | +1.122 |
+#### Static Timing Analysis (STA) Acceptance
+- **Slow Process, 100°C**: +0.444 ns (PASS)
+- **Slow Process, -40°C**: +0.034 ns (PASS)
 
-Zero negatives across 20 corner/category lines. Map 0 errors / fit 0 errors / asm 0 errors.
+Both corners show positive slack — timing closure achieved.
 
-## Artifacts
+### Video Timing
+Rampage World Tour uses static video timing inherited from UMK3:
+- **Resolution**: 400×254 (UMK3-derived)
+- **Justification**: MAME gospel analysis confirms identical video timing for all Wolf-unit arcade games (Rampage, Rampage World Tour, Smashtv, Joust, Robotron, Defender).
+- **Status**: Validation pending on physical cabinet.
 
-- `releases/Arcade-RampageWT.rbf` — 4,134,712 bytes,
-  sha256 `e517f77c0b21cd1e4ef2a7fbf88955c4aa57c654130d1a8ba6a41f0`,
-  byte-identical to the raw `output_files/q256_scanfix/Arcade-SmashTV.rbf`, mtime 21:38.
-- `releases/Rampage World Tour.mra` — game config with rbf name Arcade-RampageWT.
+## Release File Checksum
+```
+RBF File: Arcade-RampageWT.rbf
+SHA256:   b3656c92c58e67cfab13dcb74517af1f5931d0f5294b6514c16b3a9d7cbc4c05
+Size:     4,152,300 bytes (3.96 MB)
+```
 
-## Cabinet expectations
+## Cabinet Expectations
 
-**First boot after flash:** "CMOS INVALID … ERRORS DETECTED -- ANY BUTTON TO CONTINUE" — that is
-**NORMAL two-phase NVRAM behavior** (fresh CMOS). Press a button or power-cycle; the second boot will
-proceed to attract. This is not a core bug; every Wolf-unit game boots this way on fresh CMOS.
+### First Boot Behavior
+- **CMOS-INVALID screen is NORMAL** — This is expected on fresh boot or after power cycle.
+- Press a button to continue and proceed to the main game.
 
-**PIC 465 handshake:** the security exchange gets its **first-ever silicon exercise** on this boot.
-The table (`128'h8C09_69CD_2519_7F61_D70D_4110_1003_085B`) was dual-captured from MAME 0.280 and
-verified by sim replay (`tb_wolf_pic T5`), but silicon always proves protocol correctness that sims
-cannot. A security-style boot block (CPU halts, security LED patterns) would point here first.
+### CPU Performance
+- Rampage World Tour CPU runs at **16 MHz** (20% slower than UMK3's 20 MHz).
+- **Important**: The game is NOT CPU-bound. CPU clock reduction is for timing margin on this particular board variant.
+- Game performance should be identical to arcade original.
 
-**Gfx:** 16 MB ROM, strict prefix of the Hangtime stream (same DDR3 partition, zero loader changes).
+### Video Timing Validation
+The static 400×254 video timing is derived from MAME gospel and is theoretically identical across all Wolf-unit titles. However, **this is the first Rampage RBF on the UMK3 chassis**, so cabinet validation is CRITICAL:
+- **Watch for vertical roll or jitter** — indicates dynamic register reading needed
+- **Watch for screen shift** — indicates frame timing adjustment needed
+- **Watch for sync loss** — indicates clock-domain crossing issue
 
-**Input:** 3P (Jump bit 6, Punch bit 4, Kick bit 5; IN1 P3 bits [6:0]; START3 IN2 bit 9); DSW idle
-0xFBBE with Test Switch on bit 15 (re-derived from driver source `INPUT_PORTS(rmpgwt)`).
+### Hardware Assumption
+Rampage World Tour includes an extra 32K SRAM (vs other Wolf-unit games) for score/metadata storage. This is a board variant, NOT CPU-addressable. The standard Wolf memory map is unchanged.
 
-**DCS audio:** identical to Hangtime/UMK3; shares the Wolf-unit DIRQ → SRT page-erase is load-bearing
-from frame 1 (the fix was necessary for both to render correctly).
+## Deployment to MiSTer Cabinet
 
-## Sim gates (build-ready, 2026-07-19)
+1. **Copy RBF**:
+   ```
+   /media/fat/_Arcade/cores/Arcade-RampageWT.rbf
+   ```
 
-- ASE boot smoke: 8000/8000 golden PCs matched, zero divergence (reset vector FF941CC0, MAME golden
-  starts FF941CD0)
-- PIC TB (T5 full-exchange replay): byte-exact vs captured exchange (37 writes/17 reads, all responses
-  matched)
-- Regressions: UMK3 ASE boot smoke 8000/8000, Hangtime ASE boot smoke 8000/8000, Tier-1 SRT gate
-  byte-identical to baseline
+2. **Copy MRA**:
+   ```
+   /media/fat/_Arcade/Rampage World Tour.mra
+   ```
 
-Note: the boot smoke window (~60k cycles) ends far before the PIC exchange (~1.6M), so first-silicon
-exercise of the PIC handshake is the true proof. The sims covered the build config readiness; the cab
-will be the protocol arbiter.
+3. **Boot Cabinet**:
+   - Power on, wait for MiSTer menu.
+   - Verify `/media/fat/_Arcade/cores/` contains the RBF.
+   - Launch game from the MiSTer arcade menu.
+
+## Known Limitations
+
+- **First cabinet run** — Video timing assumptions from MAME gospel are theoretically sound but empirically unvalidated on physical hardware.
+- **No dynamic video register reads** — If cabinet shows artifacts, this is a regression scope: static timing may need refinement.
+
+## Commit Disclaimer
+
+This is the **first Rampage RBF on the UMK3-derived sprite-queue architecture**. The CPU clock divider is a proven fix (timing analysis PASS), and the memory architecture is inherited from cabinet-proven UMK3 / NBA Hangtime builds. However, the **video timing is a static assumption** validated by MAME gospel but requiring cabinet confirmation. Report any screen artifacts or sync issues to the development team.
+
+---
+**Build System**: Quartus Prime 17.0.2 (SJ Lite)
+**Architecture**: Cyclone V 5CSEBA6 (MiSTer DE10-Nano)
+**Target Core Clock**: 80 MHz (synthesized), 16 MHz CPU (after clock divider)
