@@ -67,3 +67,26 @@ Sim gates backing this build: Tier-1 core gate + Tier-2 entry-level integration 
 (real core + wolf_dma + DDR3 model vs blind goldens, byte-exact, mutation-killed incl.
 palette-high preservation), D-lane unit gate, full core TB suite, aba-partial + DDR
 pageflip regressions, ASE boot smoke 8000/8000 golden PCs.
+
+## Production build — 2026-07-19 (Arcade-NBAHangtime_20260719)
+
+Cut AFTER the cabinet confirmed the SRT page-erase fix on the SRT_ERASE diag build.
+Same tree (HEAD aee16711, cabinet-validated BOTH_FIXES baseline + SRT commits), but
+built CLEAN — no diagnostic overlays.
+
+- Macros: `NBA_HANGTIME=1,USE_DDR3_GFX=1,USE_DDR3_VRAM=1` (no DIAG_* defines; overlay
+  logic verified compile-gated out — DIAG_FLIP/DIAG_BACKDROP/DIAG_SRT guards in
+  `rtl/wolf/wolf_top.sv` + `Arcade-SmashTV.sv`, and the qsf carries no VERILOG_MACRO).
+  Note: every prior cab build shipped WITH diag overlays, so no-diag is a new config
+  for the cab — expected-benign (pure logic removal) but stated for the record.
+- Seed: default (4) failed multicorner STA (setup -0.161, corner 2). Bounded sweep
+  (seeds 1,2,3,5, same procedure as seed_sweep_srt.sh): seed 1 rejected (-0.161),
+  seed 2 rejected (-0.228 / -0.254), **seed 3 ACCEPTED** — 20/20 worst-case slack
+  lines across all four corners, zero negatives.
+- Five worst multicorner slacks (seed 3): setup 0.034, hold 0.071, hold 0.131,
+  hold 0.203, hold 0.243.
+- `releases/Arcade-NBAHangtime_20260719.rbf` — 4,128,220 bytes, sha256
+  `83ec1784dc8d6a74d51e64218b9aa6e0c23cd695114ed724322177d398c72f89`, byte-identical
+  to the raw `output_files/q256_scanfix/Arcade-SmashTV.rbf` from this run (mtime 20:25).
+- `releases/Arcade-NBAHangtime_20260719.mra` — fork of the SRT_ERASE mra, only the
+  rbf basename updated.
