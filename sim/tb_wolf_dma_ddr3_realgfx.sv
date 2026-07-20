@@ -72,7 +72,13 @@ module tb_wolf_dma_ddr3_realgfx;
   // ---- preload the real gfx ROM into the DDR3 model, 8 bytes/beat --------------------
   localparam int NBYTES = 32'h2000000;
   logic [7:0] gfx_bytes [0:NBYTES-1];
-  initial $readmemh("sim/build/umk3_gfx.hex", gfx_bytes);
+  string gfx_hex_file;
+  initial begin
+    if (!$value$plusargs("GFX_HEX=%s", gfx_hex_file))
+      gfx_hex_file = "sim/build/umk3_gfx.hex";
+    $display("loading gfx: %0s", gfx_hex_file);
+    $readmemh(gfx_hex_file, gfx_bytes);
+  end
   integer bi;
   initial begin
     #1;  // after $readmemh above

@@ -136,6 +136,10 @@ module tms34010_decode
   // MOVE *Rs(SOff),*Rd+ (SPVU001A 12-149): signed source offset,
   // destination at *Rd, then postincrement Rd by the selected field size.
   localparam logic [5:0] MOVE_OFF_M2M_POST_TOP6 = 6'b110100;
+  // MOVE @SAddr,*Rd+ (1988 UG 12-155): absolute 32-bit source address,
+  // destination at *Rd, then postincrement Rd by the selected field size.
+  // This shares top6=110101 with EXGF; bits[8:5]=0000 distinguish MOVE.
+  localparam logic [5:0] MOVE_ABS_M2M_POST_TOP6 = 6'b110101;
 
   // Auto inc/dec indirect MOVE (Task 0060). Same field semantics as the
   // plain forms; the pointer register steps by the field size (±32 at
@@ -153,7 +157,7 @@ module tms34010_decode
   // MOVB (move byte) — a special form of MOVE with the field size fixed at 8
   // (SPVU001A 12-118ff). No FS field in the encoding; loads always
   // sign-extend the byte to 32 bits. MOVB has no auto inc/dec forms. These
-  // 7 forms map directly onto the existing MOVE field datapaths with FS
+  // 8 forms map directly onto the existing MOVE field datapaths with FS
   // forced to 8 (decoded.force_byte). The store/load indirect forms differ
   // in bit[9], so they are matched on top7 (bits[15:9]).
   //   MOVB Rs,*Rd          : 1000 110S  (top7 = 1000110, 0x8C00) store
@@ -165,14 +169,17 @@ module tms34010_decode
   // instr[7:5]=111), distinguished from each other by bit[9]:
   //   MOVB Rs,@DAddr       : 0000 0101 111R SSSS (0x05E0) abs store (bit9=0)
   //   MOVB @SAddr,Rd       : 0000 0111 111R DDDD (0x07E0) abs load  (bit9=1)
-  // Deferred (need new multi-word datapaths, like the niche MOVE forms):
+  // The offset-to-offset form reuses INSTR_MOVE_OFF_M2M, which fetches two
+  // signed 16-bit displacements before its read/write memory sequence:
   //   MOVB *Rs(SOff),*Rd(DOff)  : 1011 110S (0xBC00) offset-to-offset
+  // Deferred (needs a five-word absolute-to-absolute datapath):
   //   MOVB @SAddr,@DAddr        : 0000 0011 0100 0000 (0x0340) abs-to-abs
   localparam logic [6:0] MOVB_STORE_TOP7    = 7'b1000_110;
   localparam logic [6:0] MOVB_LOAD_TOP7     = 7'b1000_111;
   localparam logic [6:0] MOVB_M2M_TOP7      = 7'b1001_110;
   localparam logic [6:0] MOVB_OFF_STORE_TOP7 = 7'b1010_110;
   localparam logic [6:0] MOVB_OFF_LOAD_TOP7  = 7'b1010_111;
+  localparam logic [6:0] MOVB_OFF_M2M_TOP7   = 7'b1011_110;
 
   // PIXT (pixel transfer), LINEAR forms — a pixel-size (PSIZE) field move
   // (SPVU001A 12-? / encoding table). The XY forms (1111 000S/001S/010S) need
@@ -1070,6 +1077,23 @@ module tms34010_decode
       decoded.wb_flags_en     = 1'b0;                  // all flags Unaffected
     end
 
+    // MOVE @SAddr,*Rd+ — absolute-to-indirect field move with destination
+    // postincrement (1988 UG 12-155). The opcode is followed by the low and
+    // high 16-bit halves of SAddr. Read the field at SAddr, write it at Rd,
+    // then advance Rd by the F-selected field size. All flags Unaffected.
+    // bits[8:5] are fixed zero; enforcing them avoids the EXGF encoding that
+    // intentionally shares this top6 value with bit8=1.
+    if (top6 == MOVE_ABS_M2M_POST_TOP6 && instr[8:5] == 4'b0000) begin
+      decoded.illegal         = 1'b0;
+      decoded.iclass          = INSTR_MOVE_ABS_M2M_POST;
+      decoded.rd_file         = reg_file_from_instr;
+      decoded.rd_idx          = reg_idx_from_instr;    // Rd = destination pointer
+      decoded.needs_imm32     = 1'b1;                  // absolute source address
+      decoded.needs_memory_op = 1'b1;
+      decoded.wb_reg_en       = 1'b1;                  // Rd += FS after the write
+      decoded.wb_flags_en     = 1'b0;                  // all flags Unaffected
+    end
+
     // -----------------------------------------------------------------------
     // MOVE *Rs, *Rd  — indirect-to-indirect field move  (SPVU001A 12-137)
     //
@@ -1544,6 +1568,21 @@ module tms34010_decode
       decoded.wb_reg_en       = 1'b1;
       decoded.wb_flags_en     = 1'b1;
       decoded.wb_flag_mask    = '{n: 1'b1, c: 1'b0, z: 1'b1, v: 1'b1};
+    end
+
+    if (top7 == MOVB_OFF_M2M_TOP7) begin          // MOVB *Rs(SOff),*Rd(DOff)
+      decoded.illegal         = 1'b0;
+      decoded.iclass          = INSTR_MOVE_OFF_M2M;
+      decoded.force_byte      = 1'b1;
+      decoded.rd_file         = reg_file_from_instr;
+      decoded.rd_idx          = reg_idx_from_instr;    // Rd = dest pointer
+      decoded.rs_idx          = rs_idx_from_instr;     // Rs = source pointer
+      decoded.needs_imm16     = 1'b1;                  // fetch signed SOff;
+                                                           // core then fetches DOff
+      decoded.imm_sign_extend = 1'b1;
+      decoded.needs_memory_op = 1'b1;
+      decoded.wb_reg_en       = 1'b0;                  // pointers unchanged
+      decoded.wb_flags_en     = 1'b0;                  // all flags Unaffected
     end
 
     // MOVB absolute forms: 0000 01.. family, sub-op instr[7:5]=111,

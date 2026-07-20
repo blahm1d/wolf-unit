@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run NBA Hangtime L1.3 on the shared Wolf CPU/memory RTL without touching HW outputs.
 set -e
-TB="tb_wolf_hangtime_boot"
+TB="${1:-tb_wolf_hangtime_boot}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE="$ROOT/rtl/tms34010"
 RUN_DIR="$ROOT/sim/build/nbahangt_questa"
@@ -40,14 +40,19 @@ while IFS= read -r f; do SRC+=( "$f" ); done < <(find "$CORE/rtl" -name '*.sv' !
 SRC+=( "$ROOT/rtl/pkg/wolf_pkg.sv"
        "$ROOT/rtl/wolf/ram_sdram.sv" "$ROOT/sim/sdram_model.sv"
        "$ROOT/rtl/wolf/wolf_mem.sv" "$ROOT/rtl/wolf/wolf_dma.sv"
-       "$ROOT/rtl/wolf/wolf_pic.sv" "$ROOT/rtl/wolf/wolf_memsys.sv"
+       "$ROOT/rtl/wolf/wolf_pic.sv" "$ROOT/rtl/wolf/wolf_dcs_stub.sv"
+       "$ROOT/rtl/wolf/wolf_memsys.sv"
        "$ROOT/sim/$TB.sv" )
 
 "$VLOG" -sv -quiet -svinputport=var "${SRC[@]}"
 LOG="$ROOT/sim/build/${TB}.vsim.log"
 set +e
-"$VSIM" -c -quiet -do "run -all; quit" "$TB" 2>&1 | tee "$LOG" | grep -iE "MILESTONE|FRONTIER|SUMMARY|TAIL_PC|DONE|FAIL|Error|license"
+"$VSIM" -c -quiet -do "run -all; quit" "$TB" ${VSIM_ARGS:-} 2>&1 | tee "$LOG" | grep -iE "CONFIG|MILESTONE|FRONTIER|SUMMARY|TAIL_PC|DONE|FAIL|RESULT[: ]|ASM_DMA_WRITE|MAME_FETCH_STATE|loaded MAME|released MAME|^# ok |Error|license"
 sim_rc=${PIPESTATUS[0]}
 set -e
 [ "$sim_rc" -eq 0 ] || exit "$sim_rc"
-grep -Fq "DONE tb_wolf_hangtime_boot" "$LOG"
+if [ "$TB" = "tb_wolf_hangtime_boot" ]; then
+  grep -Fq "DONE tb_wolf_hangtime_boot" "$LOG"
+else
+  grep -Fq "RESULT PASS" "$LOG"
+fi

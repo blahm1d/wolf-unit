@@ -82,8 +82,8 @@ run_mutant no_pause \
     "FAIL[halt]"
 
 run_mutant no_kill \
-    "s/wire kill_enter_w = !trig_w/wire kill_enter_w = 1'b0 \&\& !trig_w/" \
-    "wire kill_enter_w = 1'b0 && !trig_w" \
+    "s/wire kill_enter_w = !resume_w/wire kill_enter_w = 1'b0 \&\& !resume_w/" \
+    "wire kill_enter_w = 1'b0 && !resume_w" \
     "FAIL[kill]"
 
 run_mutant no_loaded_discard \

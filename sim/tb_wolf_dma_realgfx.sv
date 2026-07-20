@@ -48,10 +48,16 @@ module tb_wolf_dma_realgfx;
     .wr_busy(1'b0), .busy(busy), .blit_irq(blit_irq), .dma_palette(dma_palette)
   );
 
-  // ---- REAL gfx ROM (sim/build/umk3_gfx.hex, 32MB, byte-per-line hex) ------------------
+  // ---- REAL gfx ROM (32MB, byte-per-line hex) ------------------------------------------
   localparam int GFX_SIZE = 32'h2000000;
   logic [7:0] gfx [0:GFX_SIZE-1];
-  initial $readmemh("sim/build/umk3_gfx.hex", gfx);
+  string gfx_hex_file;
+  initial begin
+    if (!$value$plusargs("GFX_HEX=%s", gfx_hex_file))
+      gfx_hex_file = "sim/build/umk3_gfx.hex";
+    $display("loading gfx: %0s", gfx_hex_file);
+    $readmemh(gfx_hex_file, gfx);
+  end
   wire [24:0] gfx_idx = src_addr[24:0];
   wire        gfx_in_range = (src_addr < GFX_SIZE);
   assign src_ack  = src_req;

@@ -65,11 +65,12 @@
 //    an irrevocable second-zero kill, the first replacement GO is frozen and
 //    launched when private traffic drains; other busy triggers are ignored
 //    (registers still write and blit_irq still clears per :715).
-//  * MAME's approximate 41ns-per-pixel dma_done timer (:835) is not imposed
-//    as a minimum delay. Busy/IRQ follow actual transfer and write-drain
-//    completion, as the DMA2 hardware contract describes. Captured production
-//    workloads may finish slightly before MAME's estimate; the release gates
-//    pin their ordered output and require them not to exceed that cadence.
+//  * TIMED_IRQ_PUMP optionally exposes MAME's approximate 41ns-per-pixel
+//    dma_done cadence (:835) to software for unity-scale commands even while
+//    this serialized renderer is still working. Later GOs are retained in the
+//    ordered queue. COMMAND/busy and the page-flip fence remain tied to actual
+//    render + write-drain completion, so software can never display a partially
+//    committed page. Scaled commands retain physical-completion IRQ semantics.
 //  * COMMAND reads return the stored DGO bit, matching dma_r and allowing a
 //    stopped transfer to read clear while private source/write traffic drains.
 //    busy remains a separate internal/output lifetime and dma_done still clears
@@ -88,6 +89,22 @@ module wolf_dma
   // Wolf-unit: m_gfx_rom_large = true (midtunit_v.cpp:70). 0 = small (T-unit
   // MK1 etc.), enables the 0x2000000 fixup at midtunit_v.cpp:753-754.
   parameter bit GFX_ROM_LARGE = 1'b1,
+  // Wolf software pipelines its DMA queue from completion interrupts and has
+  // bounded assembly waits derived from the original device cadence. At 80MHz,
+  // 41ns/pixel is 3.28 clocks/pixel; use the division-free 105/32 (3.28125)
+  // approximation. Default off keeps standalone unit tests cycle-compatible;
+  // wolf_memsys enables it for the production Wolf CPU path.
+  parameter bit TIMED_IRQ_PUMP = 1'b0,
+  // The CPU-visible cadence can run ahead of this serialized renderer.  When
+  // that happens, Hangtime's end-of-list watchdog writes two consecutive
+  // DGO=0 words after MAME/the ASIC have already drawn the submitted command.
+  // On this implementation the same pair can arrive while that command is
+  // still physical work.  Production enables a narrow compatibility rule:
+  // the first zero retains the real halt semantics, but its immediately
+  // following mate resumes instead of killing only when a modeled completion
+  // is still pending or captured commands remain queued.  Standalone DMA/DGO
+  // tests leave this disabled and retain the literal halt/kill contract.
+  parameter bit DRAIN_QUEUED_ON_STOP = 1'b0,
   // Realistic f2h DDR latency can accumulate more than 96 component GOs in
   // the measured attract burst. Keep the full captured frame inside this
   // power-of-two M10K queue, with room for DCS contention and latency jitter.
@@ -106,6 +123,8 @@ module wolf_dma
   // Packed-gfx source read: one BYTE at linear byte index src_addr.
   output logic        src_req,
   output logic [31:0] src_addr,
+  output logic        src_active,    // unscaled source-consuming command active
+  output logic        src_stream,    // dense unity 8-bpp source run (cache look-ahead hint)
   input  logic  [7:0] src_data,
   input  logic        src_ack,
 
@@ -143,7 +162,10 @@ module wolf_dma
   output logic        dbg_blit_trig,   // blit triggered this cycle
   output logic [31:0] dbg_blit_src,    // {r_offhi, r_offlo} = source address of the triggering blit
   output logic [31:0] dbg_blit_wh,     // {r_width, r_height} of the triggering blit
-  output logic [15:0] dbg_blit_cmd     // the triggering DMA_COMMAND value
+  output logic [15:0] dbg_blit_cmd,    // the triggering DMA_COMMAND value
+  output logic        dbg_exec_start,  // one cycle in S_SETUP for every launched command
+  output logic        dbg_exec_done,   // one cycle after that command's writes have drained
+  output logic [31:0] dbg_exec_src     // setup-selected source (queue/restart/live aware)
 `endif
 );
 
@@ -155,6 +177,11 @@ module wolf_dma
   // ---- Register file -----------------------------------------------------
   logic [15:0] regf [DMA_NREGS];
   logic        busy_r;
+  logic        cadence_valid_r;
+  logic [9:0]  cadence_width_r;
+  logic [9:0]  cadence_x_r;
+  logic [9:0]  cadence_y_r;
+  logic [6:0]  cadence_phase_r;
   // DMA2.DOC DGO semantics. halt_pending_r seeks the next source-safe walker
   // boundary; walker_halted_r freezes there while queued writes drain;
   // paused_r marks the fully drained halt; kill_pending_r tracks a second zero.
@@ -228,7 +255,29 @@ module wolf_dma
   // bit15 (:709-717; COMBINE_DATA with mem_mask=0xffff = full-word replace,
   // so the new command IS reg_wdata).
   wire        trig_w    = command_w && wdata_trig;
-  wire        stop_w    = command_w && !wdata_trig;
+  logic       timeout_stop_armed_r;
+  logic [5:0] timeout_stop_age_r;
+  wire        stop_w_raw = command_w && !wdata_trig;
+  wire        timeout_stop_context_w = DRAIN_QUEUED_ON_STOP && busy_r &&
+                                        ((normal_q_count != 0) || cadence_valid_r);
+  wire        timeout_pair_resume_w = stop_w_raw && timeout_stop_armed_r;
+  wire        queued_stop_defer_w = timeout_pair_resume_w;
+  wire        stop_w    = stop_w_raw && !timeout_pair_resume_w;
+  wire        resume_w  = trig_w || timeout_pair_resume_w;
+
+  // MAME schedules dma_done from output geometry. The overwhelming majority
+  // of measured Hangtime/UMK3 display-list work is unity scale, for which that
+  // geometry is exactly WIDTH*HEIGHT. Restrict the pump to that proven case;
+  // scaled commands fall back to the physical completion below.
+  wire        cadence_unity_w = ((r_scalex == 16'h0000) || (r_scalex == 16'h0100)) &&
+                                ((r_scaley == 16'h0000) || (r_scaley == 16'h0100));
+  wire        cadence_start_w = TIMED_IRQ_PUMP && trig_w && cadence_unity_w &&
+                                (r_width[9:0] != 10'd0) && (r_height[9:0] != 10'd0);
+  // One geometric pixel consumes 105/32 clocks. Accumulating 32 phase units
+  // per clock and retiring a pixel at 105 gives ceil(pixels*105/32) exactly,
+  // without putting WIDTH*HEIGHT*105 multipliers on the COMMAND-write path.
+  wire [7:0]  cadence_phase_next_w = {1'b0, cadence_phase_r} + 8'd32;
+  wire        cadence_pixel_tick_w = (cadence_phase_next_w >= 8'd105);
 
 `ifdef DIAG_FLIP
   assign dbg_blit_trig = trig_w;
@@ -283,9 +332,10 @@ module wolf_dma
   // acknowledged, walker_halted_r freezes its successor before another source
   // request or framebuffer enqueue can begin. The independent writer continues
   // until every already-queued write has been acknowledged.
-  wire source_wait_w = (state == S_SKB0) || (state == S_SKB1) ||
-                       (state == S_PXB0) || (state == S_PXB1) ||
-                       (state == S_SAB0) || (state == S_SAB1);
+  // src_req also covers the overlapped unity-8bpp prefetch in S_WR/S_PIX.
+  // Treat any asserted request as a source wait so DGO stop/kill cannot
+  // withdraw it before acknowledgement or change its address mid-transaction.
+  wire source_wait_w = src_req;
   wire walker_boundary_w = !source_wait_w || src_ack;
 
   wire first_stop_w  = stop_w && busy_r && !paused_r &&
@@ -298,11 +348,11 @@ module wolf_dma
   // A DGO=1 command wins while the first halt is seeking/draining its safe
   // boundary. A second zero is irrevocable: queued-but-unissued writes may be
   // discarded, but an asserted writer request and source request both finish.
-  wire stop_boundary_enter_w = !trig_w && !walker_halted_r && !paused_r &&
+  wire stop_boundary_enter_w = !resume_w && !walker_halted_r && !paused_r &&
                                (halt_request_w || kill_request_w) && walker_boundary_w;
   wire stop_source_advance_w = stop_boundary_enter_w && source_wait_w && src_ack;
   wire walker_kill_safe_w = walker_halted_r || paused_r || walker_boundary_w;
-  wire kill_enter_w = !trig_w && kill_request_w && walker_kill_safe_w &&
+  wire kill_enter_w = !resume_w && kill_request_w && walker_kill_safe_w &&
                       !fb_writer_active_r;
   wire pause_enter_w = !trig_w && !kill_request_w && !paused_r &&
                        (walker_halted_r || stop_boundary_enter_w) &&
@@ -346,6 +396,15 @@ module wolf_dma
   logic [7:0]         skipval_r;             // EXTRACTGEN(0xff) result
   logic [7:0]         px_r;                  // EXTRACTGEN(mask) result
   logic [31:0]        sa_cnt;                // remaining skip-ahead rows
+  // The unity-8bpp look-ahead address is formed while entering S_WR and then
+  // launched from these registers.  Besides matching the state transition
+  // naturally, this keeps the o_r + byte-select cone out of the same 80 MHz
+  // cycle as the DDR cache tag compare / promotion controls.
+  logic [31:0]        fast_src_prefetch_addr_r;
+  logic               fast_src_prefetch_ready_r;
+  logic               fast_src_carry_r;       // hold the S_WR request/address until ack
+  logic [31:0]        src_state_addr_r;        // address registered on entry to a fetch state
+  logic               src_early_valid_r;       // registered address is valid already in S_PIX
 
   // ---- shared sequential unsigned divider (radix-2 restoring, 32-cycle) ----
   // Replaces the two combinational '/' sites (tx_skip = pre/xstep :466 and
@@ -490,6 +549,23 @@ module wolf_dma
   wire [7:0]  hitd1 = (bc_v0 && (bc_a0 == o_byte1)) ? bc_d0 : bc_d1;
   wire        need_f0 = !hit0;
   wire        need_f1 = px_straddle && !hit1;
+  wire [31:0] cur_req_addr_w = (!need_f0 && need_f1) ? o_byte1 : o_byte0;
+  // Unscaled draws know the following source position during S_WR. Precompute
+  // its first missing byte into src_state_addr_r so the following S_PIX can
+  // launch immediately from a register, retaining the old overlap without a
+  // live o_r -> GFX cache path.
+  wire [31:0] ns_next_o_w = o_r + bpp32;
+  wire [31:0] ns_next_byte0_w = {3'b000, ns_next_o_w[31:3]};
+  wire [31:0] ns_next_byte1_w = ns_next_byte0_w + 32'd1;
+  wire ns_next_straddle_w = ({2'd0, ns_next_o_w[2:0]} + {1'b0, bpp_c}) > 5'd8;
+  wire ns_next_hit0_w = (bc_v0 && (bc_a0 == ns_next_byte0_w)) ||
+                        (bc_v1 && (bc_a1 == ns_next_byte0_w));
+  wire ns_next_hit1_w = (bc_v0 && (bc_a0 == ns_next_byte1_w)) ||
+                        (bc_v1 && (bc_a1 == ns_next_byte1_w));
+  wire ns_next_need0_w = !ns_next_hit0_w;
+  wire ns_next_need1_w = ns_next_straddle_w && !ns_next_hit1_w;
+  wire [31:0] ns_next_req_addr_w = (!ns_next_need0_w && ns_next_need1_w)
+                                     ? ns_next_byte1_w : ns_next_byte0_w;
   wire [7:0]  pixmask  = maskfull[7:0];
   // cache-only window (S_PIX -> S_WR direct path: both bytes from cache). Declared AFTER
   // hitd0/hitd1/pixmask (Questa FSE 25.1std enforces declaration-before-use for wires
@@ -531,6 +607,35 @@ module wolf_dma
   wire        in_clip    = (sx >= leftclip_c) && (sx <= rightclip_c); // :506
   wire [31:0] ix_u = $unsigned(ix);
   wire [31:0] dx_w = ((ix_u + xstep32) >> 8) - (ix_u >> 8); // :555-557
+  wire [31:0] sc_next_o_w = o_r + (dx_w[8:0] * bpp_c);
+  wire [31:0] sc_next_byte0_w = {3'b000, sc_next_o_w[31:3]};
+  wire [31:0] sc_next_byte1_w = sc_next_byte0_w + 32'd1;
+  wire sc_next_straddle_w = ({2'd0, sc_next_o_w[2:0]} + {1'b0, bpp_c}) > 5'd8;
+  wire sc_next_hit0_w = (bc_v0 && (bc_a0 == sc_next_byte0_w)) ||
+                        (bc_v1 && (bc_a1 == sc_next_byte0_w));
+  wire sc_next_hit1_w = (bc_v0 && (bc_a0 == sc_next_byte1_w)) ||
+                        (bc_v1 && (bc_a1 == sc_next_byte1_w));
+  wire sc_next_need0_w = !sc_next_hit0_w;
+  wire sc_next_need1_w = sc_next_straddle_w && !sc_next_hit1_w;
+  wire [31:0] sc_next_req_addr_w = (!sc_next_need0_w && sc_next_need1_w)
+                                     ? sc_next_byte1_w : sc_next_byte0_w;
+  // Sequential unity 8-bpp draws dominate the missing Hangtime/UMK3 backdrop
+  // cases. Start the next byte during the current pixel's write state so the
+  // registered one-beat GFX cache can answer while the walker advances. The
+  // next S_PIX consumes that response directly; misses fall through to the
+  // ordinary held-request states with no change to field extraction.
+  wire signed [31:0] ix_next_unity_w = ix + 32'sd256;
+  wire [9:0] sx_next_unity_w = xflip_c ? (sx - 10'd1) : (sx + 10'd1);
+  wire next_unity_in_clip_w = (sx_next_unity_w >= leftclip_c) &&
+                              (sx_next_unity_w <= rightclip_c);
+  wire [31:0] o_next_bpp8_w = o_r + 32'd8;
+  wire [31:0] o_next_byte0_w = {3'b000, o_next_bpp8_w[31:3]};
+  wire [31:0] o_next_byte1_w = o_next_byte0_w + 32'd1;
+  wire fast_src_prefetch_w = (state == S_WR) &&
+                             !fbq_full_w && fast_src_prefetch_ready_r;
+  wire [31:0] fast_src_prefetch_addr_w = fast_src_prefetch_addr_r;
+  wire pix_src_demand_w = (state == S_PIX) && pix_remain && in_clip &&
+                          need_px_c && (need_f0 || need_f1);
 
   // S_WR: pixel op resolution (:508-538)
   wire [1:0]  op_eff_w   = (zero_c == nz_c) ? zero_c
@@ -552,6 +657,13 @@ module wolf_dma
   wire fbq_pop_w = !fb_writer_active_r && !fbq_empty_w && !kill_request_w;
   wire fbq_backpressure_w = (state == S_WR) && do_write_w && fbq_full_w;
   wire dma_done_ready_w = local_writes_drained_w && !wr_busy;
+`ifdef DIAG_FLIP
+  // Qualify both markers with the same walker step that consumes the state.
+  // This keeps a diagnostic event one-shot even if pause/halt holds the FSM.
+  assign dbg_exec_start = (state == S_SETUP) && fsm_step_w;
+  assign dbg_exec_done  = (state == S_DONE) && dma_done_ready_w && fsm_step_w;
+  assign dbg_exec_src   = {s_offhi, s_offlo};
+`endif
   // Retiring one serialized command is distinct from completing the entire
   // queued burst. Internal handoffs keep COMMAND[15], busy, and IRQ state
   // intact; software-visible completion occurs only after the final image.
@@ -618,6 +730,14 @@ module wolf_dma
       S_RPAPP:   state_n = S_PIX;
       S_PIX:     if (!pix_remain)      state_n = S_RAMUL0;        // :503 -> row advance
                  else if (!in_clip)    state_n = S_PIX;            // clipped: advance only
+                 // A request launched from the preceding S_WR can already be
+                 // returning here. Consume it without entering a wait state.
+                 else if (need_px_c && need_f0 && src_ack) begin
+                   if (need_f1) state_n = S_PXB1;
+                   else         state_n = S_WR;
+                 end
+                 else if (need_px_c && need_f1 && src_ack)
+                   state_n = S_WR;
                  // W-THRU1: skip handshakes the cache can serve
                  else if (need_px_c && need_f0) state_n = S_PXB0;
                  else if (need_px_c && need_f1) state_n = S_PXB1;  // b0 cached, b1 not
@@ -655,11 +775,20 @@ module wolf_dma
 
   // source fetch request/address (byte-granular)
   assign src_req  = !paused_r && !walker_halted_r &&
-                    ((state == S_SKB0) || (state == S_SKB1) ||
+                    (fast_src_prefetch_w ||
+                     ((fast_src_carry_r || src_early_valid_r) &&
+                      (state == S_PIX) && pix_src_demand_w) ||
+                     (state == S_SKB0) || (state == S_SKB1) ||
                      (state == S_PXB0) || (state == S_PXB1) ||
                      (state == S_SAB0) || (state == S_SAB1));
-  assign src_addr = ((state == S_SKB1) || (state == S_PXB1) || (state == S_SAB1))
-                    ? o_byte1 : o_byte0;
+  assign src_addr = fast_src_prefetch_w ? fast_src_prefetch_addr_w :
+                    fast_src_carry_r    ? fast_src_prefetch_addr_w :
+                                          src_state_addr_r;
+  // Scheduling hint only: source address, data, and handshake semantics stay
+  // unchanged. These long sequential runs can safely fill several independent
+  // one-beat cache entries ahead of the walker.
+  assign src_active = busy_r && need_px_c && !scale_c;
+  assign src_stream = src_active && (bpp_c == 4'd8);
 
   // Final dma_done clears stored COMMAND bit15 (:626). It is independent of a
   // same-edge CPU write to another register. A CPU COMMAND write is ordered
@@ -769,6 +898,13 @@ module wolf_dma
       state    <= S_IDLE;
       blit_irq <= 1'b0;
       busy_r   <= 1'b0;
+      cadence_valid_r <= 1'b0;
+      cadence_width_r <= 10'd0;
+      cadence_x_r <= 10'd0;
+      cadence_y_r <= 10'd0;
+      cadence_phase_r <= 7'd0;
+      timeout_stop_armed_r <= 1'b0;
+      timeout_stop_age_r <= 6'd0;
       halt_pending_r <= 1'b0;
       walker_halted_r <= 1'b0;
       paused_r       <= 1'b0;
@@ -800,6 +936,11 @@ module wolf_dma
       sx <= 10'd0; sy <= 9'd0;
       pre_r <= 32'sd0; post_r <= 32'sd0;
       b0_r <= 8'd0; b1_r <= 8'd0; skipval_r <= 8'd0; px_r <= 8'd0;
+      fast_src_prefetch_addr_r <= 32'd0;
+      fast_src_prefetch_ready_r <= 1'b0;
+      fast_src_carry_r <= 1'b0;
+      src_state_addr_r <= 32'd0;
+      src_early_valid_r <= 1'b0;
       bc_a0 <= 32'hFFFFFFFF; bc_a1 <= 32'hFFFFFFFF; bc_d0 <= 8'd0; bc_d1 <= 8'd0;
       bc_v0 <= 1'b0; bc_v1 <= 1'b0;
       sa_cnt <= 32'd0; txm_r <= 32'd0;
@@ -807,6 +948,50 @@ module wolf_dma
       radv_r <= 32'd0; w2adv_r <= 32'd0; w3adv_r <= 32'd0;
     end else begin
       state <= state_n;
+
+      // MAIN.ASM's timeout pair is two adjacent CPU stores (13 MAME CPU
+      // clocks in the captured UI frame).  Keep the recognition window short
+      // so an intentional later second stop still performs a true kill.
+      if (trig_w || !busy_r) begin
+        timeout_stop_armed_r <= 1'b0;
+        timeout_stop_age_r <= 6'd0;
+      end else if (timeout_pair_resume_w) begin
+        timeout_stop_armed_r <= 1'b0;
+        timeout_stop_age_r <= 6'd0;
+      end else if (stop_w_raw && timeout_stop_context_w) begin
+        timeout_stop_armed_r <= 1'b1;
+        timeout_stop_age_r <= 6'd63;
+      end else if (timeout_stop_armed_r) begin
+        if (timeout_stop_age_r == 6'd0)
+          timeout_stop_armed_r <= 1'b0;
+        else
+          timeout_stop_age_r <= timeout_stop_age_r - 6'd1;
+      end
+
+      // Software-visible completion cadence. A same-edge COMMAND write is
+      // deliberately handled later and therefore clears this IRQ/starts the
+      // next interval, matching dma_w's clear-before-GO ordering. Physical
+      // completion may win earlier and cancels the pending cadence below.
+      if (TIMED_IRQ_PUMP && cadence_valid_r) begin
+        if (cadence_pixel_tick_w) begin
+          cadence_phase_r <= cadence_phase_next_w - 8'd105;
+          if (cadence_x_r <= 10'd1) begin
+            if (cadence_y_r <= 10'd1) begin
+              cadence_valid_r <= 1'b0;
+              cadence_x_r <= 10'd0;
+              cadence_y_r <= 10'd0;
+              blit_irq <= 1'b1;
+            end else begin
+              cadence_x_r <= cadence_width_r;
+              cadence_y_r <= cadence_y_r - 10'd1;
+            end
+          end else begin
+            cadence_x_r <= cadence_x_r - 10'd1;
+          end
+        end else begin
+          cadence_phase_r <= cadence_phase_next_w[6:0];
+        end
+      end
 
       // Once the walker reaches a stop boundary, hold it before its next
       // action. An acknowledged source request is consumed exactly once and
@@ -816,8 +1001,75 @@ module wolf_dma
         state <= stop_source_advance_w ? state_n : state;
       if (kill_enter_w)
         state <= restart_pending_r ? S_TRIG : S_IDLE;
+      if (kill_enter_w)
+        fast_src_carry_r <= 1'b0;
+      if (kill_enter_w)
+        src_early_valid_r <= 1'b0;
 
       if (fsm_step_w) begin
+        // Register the following pixel's source address on the edge that
+        // enters S_WR.  S_WR still launches the request for the entire next
+        // cycle, so this adds no fetch latency; it only inserts the physical
+        // timing boundary missing from the first streaming implementation.
+        if ((state != S_WR) && (state_n == S_WR)) begin
+          fast_src_prefetch_addr_r <= (o_next_bpp8_w[2:0] != 3'd0)
+                                      ? o_next_byte1_w : o_next_byte0_w;
+          fast_src_prefetch_ready_r <= need_px_c && !scale_c &&
+                                       (bpp_c == 4'd8) &&
+                                       (ix_next_unity_w < width_fp) &&
+                                       next_unity_in_clip_w;
+        end else if ((state == S_WR) && (state_n != S_WR)) begin
+          fast_src_prefetch_ready_r <= 1'b0;
+        end
+
+        // A streaming request starts during S_WR from the registered look-
+        // ahead address. If it has not acknowledged by the S_WR->S_PIX edge,
+        // keep that exact address selected through the ordinary wait states.
+        if ((state == S_WR) && (state_n != S_WR) && fast_src_prefetch_w)
+          fast_src_carry_r <= 1'b1;
+        if (fast_src_carry_r && src_ack)
+          fast_src_carry_r <= 1'b0;
+
+        // Preload an address for the existing S_PIX request opportunity. Row
+        // entry uses the current pointer; a write/clip advance uses the
+        // following pointer, whose add and cache lookup terminate here in the
+        // DMA rather than crossing into the GFX cache. The scaled pointer cone
+        // has the same explicit two-cycle walker spacing as the o_r update;
+        // rtl/sdram.sdc scopes that allowance only to this local register.
+        if ((state == S_ROWPREP) && (state_n == S_PIX)) begin
+          src_state_addr_r <= cur_req_addr_w;
+          src_early_valid_r <= 1'b1;
+        end else if ((state == S_WR) && (state_n == S_PIX)) begin
+          src_state_addr_r <= scale_c ? sc_next_req_addr_w : ns_next_req_addr_w;
+          src_early_valid_r <= 1'b1;
+        end else if ((state == S_PIX) && pix_remain && !in_clip &&
+                     !clip_gap) begin
+          src_state_addr_r <= scale_c ? sc_next_req_addr_w : ns_next_req_addr_w;
+          src_early_valid_r <= 1'b1;
+        end else if ((state == S_RPAPP) ||
+                     ((state_n == S_WR) && (state != S_WR))) begin
+          src_early_valid_r <= 1'b0;
+        end
+
+        // Capture every non-streaming source address on the transition into
+        // its existing fetch state. No FSM cycle is added; this prevents the
+        // o_r/need/cache-tag cone from spanning DMA and GFX in one clock.
+        if ((state == S_ROWCHK) && (state_n == S_SKB0))
+          // S_ROWCHK publishes o_r <= offset_r on this same edge. Use the
+          // already-stable row base here rather than the preceding row's o_r.
+          src_state_addr_r <= {3'b000, offset_r[31:3]};
+        else if ((state == S_SKB0) && src_ack)
+          src_state_addr_r <= o_byte1;
+        else if ((state == S_PIX) && !fast_src_carry_r) begin
+          if (state_n == S_PXB0)      src_state_addr_r <= o_byte0;
+          else if (state_n == S_PXB1) src_state_addr_r <= o_byte1;
+        end else if ((state == S_PXB0) && src_ack && (state_n == S_PXB1))
+          src_state_addr_r <= o_byte1;
+        else if ((state == S_SACHK) && (state_n == S_SAB0))
+          src_state_addr_r <= o_byte0;
+        else if ((state == S_SAB0) && src_ack)
+          src_state_addr_r <= o_byte1;
+
         case (state)
         // ---- latch the whole dma_state (dma_w:721-796) --------------------
         S_SETUP: begin
@@ -914,6 +1166,20 @@ module wolf_dma
             if (hit0)                b0_r <= hitd0;   // cache serves byte0
             if (px_straddle && hit1) b1_r <= hitd1;   // cache serves byte1
             if (!need_f0 && !need_f1) px_r <= px_cache; // full hit: S_PIX -> S_WR direct
+            // A unity-8bpp prefetch launched in the preceding S_WR may be
+            // returning on this edge. The current cache state supplies the
+            // other byte (when the field straddles); capture the exact same
+            // EXTRACTGEN result that S_PXB0/S_PXB1 would have produced.
+            if (src_ack && (need_f0 || need_f1)) begin
+              if (need_f0) begin
+                b0_r <= src_data;
+                if (!need_f1)
+                  px_r <= (({b1_r, src_data} >> o_lo3) & {8'd0, pixmask});
+              end else begin
+                b1_r <= src_data;
+                px_r <= (({src_data, hitd0} >> o_lo3) & {8'd0, pixmask});
+              end
+            end
           end
           if (pix_remain && !in_clip) begin
             if (clip_gap) clip_gap <= 1'b0;       // bubble: let the o_r adder settle
@@ -1003,6 +1269,11 @@ module wolf_dma
         S_DONE: if (final_done_w) begin
           busy_r   <= 1'b0;   // COMMAND bit15 -> 0 (stored bit cleared below)
           blit_irq <= 1'b1;   // m_dma_irq_cb(ASSERT_LINE) (:627)
+          cadence_valid_r <= 1'b0;
+          cadence_width_r <= 10'd0;
+          cadence_x_r <= 10'd0;
+          cadence_y_r <= 10'd0;
+          cadence_phase_r <= 7'd0;
         end
 
           default: ;
@@ -1054,6 +1325,13 @@ module wolf_dma
       // or not; a bit15 write from IDLE/DONE starts a blit (:713-717).
       if (command_w) begin
         blit_irq <= 1'b0;
+        if (TIMED_IRQ_PUMP) begin
+          cadence_valid_r <= cadence_start_w;
+          cadence_width_r <= cadence_start_w ? r_width[9:0] : 10'd0;
+          cadence_x_r <= cadence_start_w ? r_width[9:0] : 10'd0;
+          cadence_y_r <= cadence_start_w ? r_height[9:0] : 10'd0;
+          cadence_phase_r <= 7'd0;
+        end
         if (state == S_IDLE) busy_r <= wdata_trig;
         else if ((state == S_DONE) && trig_w && !paused_r &&
                  !halt_pending_r && !walker_halted_r && !kill_pending_r)
@@ -1074,7 +1352,7 @@ module wolf_dma
       // DGO control priority: one resumes a first-stop seek/drain or a paused
       // transfer. Once a second zero is pending, it remains a kill because its
       // unissued FIFO entries may already have been discarded.
-      if (trig_w && !kill_pending_r) begin
+      if (resume_w && !kill_pending_r) begin
         halt_pending_r <= 1'b0;
         walker_halted_r <= 1'b0;
         paused_r       <= 1'b0;

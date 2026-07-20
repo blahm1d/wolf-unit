@@ -188,6 +188,65 @@ module tb_wolf_memsys;
     else $display("blit done after %0d COMMAND polls", guard);
   endtask
 
+  // CODE113L/NDSP1.ASM:158-164, exercised with the first real MAME Hangtime
+  // queue captured at PC FF800010..FF800070.  The interrupt handler performs
+  // six LONG writes in this exact order:
+  //   SCALE X/Y, PAL/COLOR, WIDTH/HEIGHT, X/Y, SOURCE LO/HI, LRSKIP/COMMAND.
+  // The last long write both clears the previous completion IRQ and starts the
+  // next command.  We wait on int1 rather than polling COMMAND because that is
+  // the actual Hangtime B13/B14 queue-pump contract.
+  task automatic hangtime_irq_cell(
+      input int ordinal, input logic [31:0] expected_b13,
+      input logic [15:0] offlo, offhi, xs, ys, w, h, pal);
+    logic [31:0] rd;
+    int guard;
+    begin
+      if (ordinal > 1 && int1 !== 1'b1) begin
+        $display("FAIL: Hangtime cell %0d entered without prior dma_irq (B13=%08x)",
+                 ordinal, expected_b13);
+        errors++;
+      end
+
+      bus_write(dma_reg(4'd10), 6'd32, {16'h0100, 16'h0100}); // NDSP1:158
+      bus_write(dma_reg(4'd8),  6'd32, {16'h0000, pal});       // NDSP1:159
+      bus_write(dma_reg(4'd6),  6'd32, {h, w});                // NDSP1:160
+      bus_write(dma_reg(4'd4),  6'd32, {ys, xs});              // NDSP1:161
+      // NDSP1:162 ORs B12 with 0x80000 before the final two long writes.
+      bus_write(32'h01A80020,   6'd32, {offhi, offlo});        // NDSP1:163
+      bus_write(32'h01A80000,   6'd32, {16'h8002, 16'h0000}); // NDSP1:164, DMA go
+
+      repeat (2) @(posedge clk);
+      if (int1 !== 1'b0) begin
+        $display("FAIL: Hangtime cell %0d COMMAND did not clear prior int1", ordinal);
+        errors++;
+      end
+      if (blit_busy !== 1'b1) begin
+        $display("FAIL: Hangtime cell %0d COMMAND did not assert busy", ordinal);
+        errors++;
+      end
+
+      guard = 0;
+      while (int1 !== 1'b1 && guard < 2_000_000) begin
+        @(posedge clk);
+        guard++;
+      end
+      if (guard >= 2_000_000) begin
+        $display("FAIL: Hangtime cell %0d never produced dma_irq", ordinal);
+        errors++;
+      end else begin
+        bus_read(dma_reg(DMA_COMMAND[3:0]), 6'd16, rd);
+        if (rd[15] !== 1'b0 || blit_busy !== 1'b0) begin
+          $display("FAIL: Hangtime cell %0d irq before COMMAND/busy retired rd=%08x busy=%b",
+                   ordinal, rd, blit_busy);
+          errors++;
+        end else begin
+          $display("ok:   Hangtime dma_irq cell=%0d B13=%08x cycles=%0d",
+                   ordinal, expected_b13, guard);
+        end
+      end
+    end
+  endtask
+
   // read a VRAM ENTRY (full 16-bit {palette,pixel} word) through the video scan
   // channel — the same port wolf_video drives. This is the "read the drawn pixels
   // back via the scan channel" junction.
@@ -263,6 +322,36 @@ module tb_wolf_memsys;
     for (int c = 0; c < 4; c++)
       expect_entry(18'(20 * 512 + 10 + c), {8'h00, 8'h40 + 8'(c)}, "copy");
 
+    // ==== (a3) NBA Hangtime assembly queue -> shared Wolf DMA/IRQ =========
+    // MAME complete-ROM capture, frame 224-225.  DISPLAY has CONFIG=0x30,
+    // L/R clip 0..0x1ff and page-1 T/B clip 0x100..0x1fd.  The first GO is
+    // launched with B13=0 while the list builder continues; completion IRQs
+    // then drain B13=8,7,...,0 one cell at a time.
+    $display("== (a3) Hangtime NDSP1 dma_irq six-long-write queue contract ==");
+    bus_write(dma_reg(DMA_COMMAND[3:0]), 6'd16, 32'h00000000); // clear prior IRQ
+    bus_write(dma_reg(4'd15), 6'd16, 32'h00000000);            // CONFIG bank 0
+    bus_write(dma_reg(4'd12), 6'd32, 32'h01FF0000);            // L/R = 0..0x1ff
+    bus_write(dma_reg(4'd15), 6'd16, 32'h00000030);            // CONFIG bank 1
+    bus_write(dma_reg(4'd12), 6'd32, 32'h01FD0100);            // T/B = 0x100..0x1fd
+
+    hangtime_irq_cell( 1, 32'h00000000, 16'h0857,16'h05D4,16'h0164,16'h0100,16'h0064,16'h007B,16'h0A0A);
+    hangtime_irq_cell( 2, 32'h00000008, 16'h4497,16'h05D1,16'h0119,16'h0100,16'h004C,16'h007B,16'h0808);
+    hangtime_irq_cell( 3, 32'h00000007, 16'hD3F7,16'h05CE,16'h00CE,16'h0100,16'h004C,16'h007B,16'h0606);
+    hangtime_irq_cell( 4, 32'h00000006, 16'h73F7,16'h05CC,16'h0083,16'h0100,16'h004C,16'h007B,16'h0404);
+    hangtime_irq_cell( 5, 32'h00000005, 16'hD817,16'h05C8,16'h0038,16'h0100,16'h004C,16'h007B,16'h0101);
+    hangtime_irq_cell( 6, 32'h00000004, 16'h68B7,16'h05D2,16'h0164,16'h017B,16'h0064,16'h0083,16'h0909);
+    hangtime_irq_cell( 7, 32'h00000003, 16'hF817,16'h05CF,16'h0114,16'h017B,16'h0050,16'h0083,16'h0707);
+    hangtime_irq_cell( 8, 32'h00000002, 16'h9817,16'h05CD,16'h00C9,16'h017B,16'h004C,16'h0083,16'h0505);
+    hangtime_irq_cell( 9, 32'h00000001, 16'h3817,16'h05CB,16'h0083,16'h017B,16'h004C,16'h0083,16'h0303);
+    hangtime_irq_cell(10, 32'h00000000, 16'hFC37,16'h05C9,16'h0038,16'h017B,16'h004C,16'h0083,16'h0202);
+
+    // End-of-queue behavior from NDSP1.ASM:171-176: IRQ remains asserted
+    // until software disables it / the next COMMAND write clears it.
+    check1("hangtime_final_dma_irq_asserted", int1, 1'b1);
+    bus_write(dma_reg(DMA_COMMAND[3:0]), 6'd16, 32'h00000000);
+    repeat (2) @(posedge clk);
+    check1("hangtime_final_dma_irq_cleared", int1, 1'b0);
+
     // ==== (b) palette write reachable + shows on wolf_palram mirror ========
     $display("== (b) palette write -> wolf_palram video mirror ==");
     // palette entry 0x10 = 0x7FFF (white); entry 0x11 = 0x1234.
@@ -277,6 +366,22 @@ module tb_wolf_memsys;
     check("palram_mirror_entry10", {16'h0, pv_rdata}, 32'h00007FFF);
     pv_raddr <= 15'h11; repeat (2) @(posedge clk);
     check("palram_mirror_entry11", {16'h0, pv_rdata}, 32'h00001234);
+
+    // Hangtime pal_transfer writes packed longwords in groups of four. Recreate
+    // a complete 128-color replacement of palette slot 2 and verify every word
+    // on the scanout mirror, not merely isolated 16-bit writes. This is the
+    // exact transfer shape used by the missing 7-bpp reflection strip.
+    $display("== (b2) packed 128-color repalette of slot 2 -> video mirror ==");
+    for (int i = 0; i < 64; i++) begin
+      bus_write(32'h01880000 + ((32'h200 + 32'(i * 2)) << 4), 6'd32,
+                {16'(16'h4200 + i * 2 + 1), 16'(16'h4200 + i * 2)});
+    end
+    repeat (8) @(posedge clk);
+    for (int i = 0; i < 128; i++) begin
+      pv_raddr <= 15'(15'h200 + i); repeat (2) @(posedge clk);
+      check("palram_slot2_repalette", {16'h0, pv_rdata},
+            {16'h0, 16'(16'h4200 + i)});
+    end
 
     // ==== (c) blit_irq -> int1 on DMA-done; COMMAND write clears ==========
     $display("== (c) blit_irq -> int1 assert on done; COMMAND write clears ==");

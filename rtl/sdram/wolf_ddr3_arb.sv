@@ -9,8 +9,11 @@
 // held grant spans exactly one full transaction). While NOT granted, a side's busy is tied
 // HIGH (never falsely completes) and dout_ready tied low.
 `default_nettype none
-module wolf_ddr3_arb (
+module wolf_ddr3_arb #(
+    parameter bit HONOR_B_ALLOW = 1'b0
+) (
     input  logic         clk,
+    input  logic         b_allow,
 
     // requester A = VRAM (priority)
     input  logic [28:0]  a_addr,
@@ -71,6 +74,7 @@ module wolf_ddr3_arb (
 
     wire a_req = a_rd | a_we;
     wire b_req = b_rd | b_we;
+    wire b_eligible = !HONOR_B_ALLOW || b_allow;
 
     always_ff @(posedge clk) begin
         case (gnt)
@@ -78,7 +82,7 @@ module wolf_ddr3_arb (
                 if (a_req) begin
                     gnt <= G_A; gnt_wr <= a_we;
                     if (a_rd) beats_left <= (a_burstcnt == 8'd0) ? 8'd1 : a_burstcnt;
-                end else if (b_req) begin
+                end else if (b_req && b_eligible) begin
                     gnt <= G_B; gnt_wr <= b_we;
                     if (b_rd) beats_left <= (b_burstcnt == 8'd0) ? 8'd1 : b_burstcnt;
                 end

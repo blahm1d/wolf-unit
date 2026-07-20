@@ -9,8 +9,16 @@ module tb_wolf_hangtime_boot;
   import tms34010_pkg::*;
 
   localparam logic [31:0] RESET_VECTOR = 32'hFF8B_07B0;
-  localparam int MAX_CYCLES = 8_000_000;
   localparam int NGOLD_MAX = 8_000;
+  // MAME wunit_picsim development PIC profile for game 528, serial 123456,
+  // 1996-12-11, with deterministic X/Y bytes 0E/4A. Hangtime accepts game
+  // number 528 as well as production number 459 (DIAG.ASM:622-624).
+  localparam logic [127:0] HANGTIME_PIC_RESPONSE =
+      128'h0000_4A0E_A018_4580_0614_C3B2_0301_8444;
+  // Raw active-low MAME defaults: Powerup Test off, 2-player cabinet, CMOS
+  // coinage. wolf_mem packing is {DSW, IN2, IN1, IN0}.
+  localparam logic [63:0] HANGTIME_INPUTS =
+      64'h7F7D_FFFF_FFFF_FFFF;
 
   logic clk = 1'b0;
   logic rst = 1'b1;
@@ -36,6 +44,8 @@ module tb_wolf_hangtime_boot;
 
   logic snd_data_wr, snd_data_rd, snd_reset;
   logic [7:0] snd_data_o;
+  logic [7:0] snd_rdata;
+  logic [15:0] snd_stat;
   logic pic_wr, pic_reset, watchdog_kick;
   logic [7:0] pic_wdata;
   logic [1:0] gfxbank_o;
@@ -53,22 +63,33 @@ module tb_wolf_hangtime_boot;
   wolf_memsys #(
     .ROM_WORDS(32'h80000), .ROM_PROG_OFF(28'h0),
     .ROM_HEX("../nbahangt_l13_maindata.hex"),
-    .GFX_HEX("../nbahangt_empty_gfx.hex")
+    .GFX_HEX("../../nbahangt_empty_gfx.hex"),
+    .PIC_RESPONSE_BYTES(HANGTIME_PIC_RESPONSE)
   ) u_sys (
     .clk(clk), .rst(rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
     .mem_size(mem_size), .mem_wdata(mem_wdata),
     .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
-    .inputs(64'hFFFF_FFFF_FFFF_FFFF), .int1(int1),
+    .inputs(HANGTIME_INPUTS), .int1(int1),
     .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o),
     .snd_data_rd(snd_data_rd), .snd_reset(snd_reset),
-    .snd_rdata(8'hFF), .snd_stat(16'h0C00),
+    .snd_rdata(snd_rdata), .snd_stat(snd_stat),
     .pic_wr(pic_wr), .pic_wdata(pic_wdata), .pic_reset(pic_reset),
     .pic_rdata(8'h00), .pic_status(4'h0),
     .watchdog_kick(watchdog_kick), .gfxbank_o(gfxbank_o),
     .erase_start(1'b0), .erase_row0(9'h0), .erase_lines(10'h0),
     .erase_busy(erase_busy), .blit_busy(blit_busy)
+  );
+
+  // Host-latch model only. The exact Hangtime DCS ROMs are not present, so
+  // real ADSP execution/audio remains outside this probe. The shared stub is
+  // sufficient to test the Wolf host contract and the common 03,E7 revision
+  // request used by Hangtime's published source.
+  wolf_dcs_stub u_dcs_stub (
+    .clk(clk), .rst(rst), .snd_reset(snd_reset),
+    .snd_data_wr(snd_data_wr), .snd_data_i(snd_data_o),
+    .snd_data_rd(snd_data_rd), .snd_rdata(snd_rdata), .snd_stat(snd_stat)
   );
 
   logic [31:0] gold [0:NGOLD_MAX-1];
@@ -84,10 +105,19 @@ module tb_wolf_hangtime_boot;
   int dma_triggers = 0;
   int ram_records = 0;
   int ram_errors = 0;
+  int reset_asserts = 0;
+  int reset_releases = 0;
+  int max_cycles = 8_000_000;
+  logic fast_settle = 1'b0;
+  logic settle_shortened = 1'b0;
   logic fev_q = 1'b0;
+  logic snd_reset_q = 1'b0;
   logic gold_started = 1'b0;
   logic reset_fetch_seen = 1'b0;
   logic saw_illegal = 1'b0;
+  logic [31:0] first_illegal_next_pc = '0;
+  logic [31:0] first_illegal_opcode_pc = '0;
+  logic [15:0] first_illegal_instr = '0;
   logic [31:0] first_div_got = '0, first_div_exp = '0;
   logic [31:0] max_pc = '0;
   logic [31:0] pc_ring [0:15];
@@ -96,6 +126,28 @@ module tb_wolf_hangtime_boot;
   always @(posedge clk) if (!rst) begin
     cyc <= cyc + 1;
     if (illegal_w) saw_illegal <= 1'b1;
+    // Capture the decode event itself rather than the registered sticky
+    // output. By the time illegal_w becomes visible, the core has already
+    // left CORE_DECODE and instr_word_q may belong to a later phase.
+    if (!saw_illegal && state_w == CORE_DECODE && u_core.decoded.illegal) begin
+      saw_illegal <= 1'b1;
+      first_illegal_next_pc <= pc_w;
+      first_illegal_opcode_pc <= pc_w - 32'h0000_0010;
+      first_illegal_instr <= instr_w;
+      $display("FRONTIER FIRST_ILLEGAL cyc=%0d opcode_pc=%08x next_pc=%08x instr=%04x",
+               cyc, pc_w - 32'h0000_0010, pc_w, instr_w);
+    end
+
+    snd_reset_q <= snd_reset;
+    if (snd_reset != snd_reset_q) begin
+      if (snd_reset) begin
+        reset_asserts <= reset_asserts + 1;
+        $display("MILESTONE DCS_RESET_ASSERT cyc=%0d pc=%08x", cyc, pc_w);
+      end else begin
+        reset_releases <= reset_releases + 1;
+        $display("MILESTONE DCS_RESET_RELEASE cyc=%0d pc=%08x", cyc, pc_w);
+      end
+    end
 
     if (pic_wr) begin
       pic_writes <= pic_writes + 1;
@@ -133,6 +185,22 @@ module tb_wolf_hangtime_boot;
         $display("MILESTONE RAMCHECK_RETURN cyc=%0d records=%0d errors=%0d",
                  cyc, ram_records, ram_errors);
 
+      // POWERCMOS contains a source-coded 500,000-iteration timing-only wait
+      // after the DCS diagnostic-bypass byte. In FAST_SETTLE mode, shorten only
+      // its A1 loop counter; all following command/status/read instructions
+      // still execute through the real Wolf memory interface and DCS stub.
+      if (fast_settle && !settle_shortened && mem_addr == 32'hFFAF_0690) begin
+        settle_shortened <= 1'b1;
+        force u_core.u_regfile.a_regs[1] = 32'd16;
+        fork
+          begin
+            @(negedge clk);
+            release u_core.u_regfile.a_regs[1];
+          end
+        join_none
+        $display("MILESTONE FAST_SETTLE applied cyc=%0d pc=%08x", cyc, mem_addr);
+      end
+
       // The debugger attaches after the reset-vector instruction, so align the
       // MAME ledger when its first recorded PC appears rather than at fetch 0.
       if (!gold_started && mem_addr == gold[0]) begin
@@ -157,13 +225,20 @@ module tb_wolf_hangtime_boot;
 
   initial begin
     for (int i = 0; i < 16; i++) pc_ring[i] = '0;
+    fast_settle = $test$plusargs("FAST_SETTLE");
+    if (fast_settle)
+      $display("CONFIG FAST_SETTLE=1 (POWERCMOS timing loop only)");
+    if ($value$plusargs("MAX_CYCLES=%d", max_cycles))
+      $display("CONFIG MAX_CYCLES=%0d", max_cycles);
     repeat (8) @(posedge clk);
     rst <= 1'b0;
-    while (cyc < MAX_CYCLES) @(posedge clk);
+    while (cyc < max_cycles) @(posedge clk);
     $display("SUMMARY cycles=%0d retired=%0d reset_fetch=%0d mame_matched=%0d/%0d max_pc=%08x final_pc=%08x illegal=%0d",
              cyc, retired, reset_fetch_seen, gi, NGOLD_MAX, max_pc, pc_w, saw_illegal);
     $display("SUMMARY pic_writes=%0d sound_writes=%0d sound_reads=%0d dma_triggers=%0d snd_reset=%0d",
              pic_writes, sound_writes, sound_reads, dma_triggers, snd_reset);
+    $display("SUMMARY reset_asserts=%0d reset_releases=%0d pic_profile=528 inputs=%016x",
+             reset_asserts, reset_releases, HANGTIME_INPUTS);
     $display("SUMMARY ram_records=%0d ram_errors=%0d A8=%08x A9=%08x A11=%08x A12=%08x A13=%08x A14=%08x",
              ram_records, ram_errors,
              u_core.u_regfile.a_regs[8], u_core.u_regfile.a_regs[9],
@@ -171,6 +246,9 @@ module tb_wolf_hangtime_boot;
              u_core.u_regfile.a_regs[13], u_core.u_regfile.a_regs[14]);
     if (first_div_idx >= 0)
       $display("SUMMARY first_div idx=%0d expected=%08x got=%08x", first_div_idx, first_div_exp, first_div_got);
+    if (saw_illegal)
+      $display("SUMMARY first_illegal opcode_pc=%08x next_pc=%08x instr=%04x",
+               first_illegal_opcode_pc, first_illegal_next_pc, first_illegal_instr);
     for (int i = 0; i < 16; i++)
       $display("TAIL_PC %0d %08x", i, pc_ring[(pc_ring_wp + i) & 15]);
     $display("DONE tb_wolf_hangtime_boot");

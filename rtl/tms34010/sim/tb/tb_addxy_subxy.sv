@@ -9,7 +9,8 @@
 //
 // Status bits (graphics clipping):
 //   ADDXY: N=(Xres==0), V=Xres[15], Z=(Yres==0), C=Yres[15].
-//   SUBXY: N=(RsX==RdX), V=(RsX>RdX), Z=(RsY==RdY), C=(RsY>RdY) (unsigned).
+//   SUBXY: N=(RsX==RdX), V=(RsX>RdX), Z=(RsY==RdY), C=(RsY>RdY),
+//          using signed 16-bit screen-coordinate comparisons.
 //
 // Cases taken from TI's example tables; flags captured with GETST.
 // -----------------------------------------------------------------------------
@@ -125,6 +126,14 @@ module tb_addxy_subxy;
     p = place_word(p, subxy_enc(4'd7, 4'd6));
     p = place_word(p, getst_enc(4'd11));
 
+    // NBA Hangtime f603 oracle at FF801790/FF8017F0. Source X/Y zero
+    // are greater than destination FFE0h (-32), so C/V must both set.
+    // The former unsigned comparison produced NCZV=0000 and skipped JRV.
+    p = place_movi_il(p, 4'd12, 32'hFFE0_FFE0);
+    p = place_movi_il(p, 4'd13, 32'h0000_0000);
+    p = place_word(p, subxy_enc(4'd13, 4'd12));
+    p = place_word(p, getst_enc(4'd14));
+
     p = place_word(p, 16'hC0FF);
 
     repeat (3) @(posedge clk);
@@ -140,6 +149,8 @@ module tb_addxy_subxy;
     check_nczv("SUBXY1 NCZV=1010", u_core.u_regfile.a_regs[10], 4'b1010);
     check_reg("SUBXY2: A6 = 0xFFF9FFF9", u_core.u_regfile.a_regs[6], 32'hFFF9_FFF9);
     check_nczv("SUBXY2 NCZV=0101", u_core.u_regfile.a_regs[11], 4'b0101);
+    check_reg("SUBXY signed screen result", u_core.u_regfile.a_regs[12], 32'hFFE0_FFE0);
+    check_nczv("SUBXY signed screen NCZV=0101", u_core.u_regfile.a_regs[14], 4'b0101);
     // Sources unchanged.
     check_reg("ADDXY1: A1 (src) unchanged", u_core.u_regfile.a_regs[1], 32'h0000_0000);
     check_reg("SUBXY2: A7 (src) unchanged", u_core.u_regfile.a_regs[7], 32'h0010_0010);

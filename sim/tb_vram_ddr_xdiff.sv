@@ -79,10 +79,12 @@ module tb_vram_ddr_xdiff;
     integer tb_err = 0;
     integer c_burst_count = 0, burst_before = 0, burst_guard_block_cycles = 0;
     integer scan_wait = 0, burst_mark = 0, hidden_writes = 0;
+    integer publication_fence_count = 0, fence_mark = 0;
     reg c_burst_q = 0;
     always @(posedge clk) begin
         c_burst_q <= u_ddr.c_is_burst;
         if (u_ddr.c_is_burst && !c_burst_q) c_burst_count <= c_burst_count + 1;
+        if (u_ddr.fence_match_evt) publication_fence_count <= publication_fence_count + 1;
         // Count cycles where the pending C RMW read is otherwise issuable but the posted-range
         // hazard keeps L2 idle. An immediate request can contribute at most one pre-NBA sample,
         // so requiring several cycles below cannot false-pass on ordinary request registration.
@@ -305,8 +307,10 @@ module tb_vram_ddr_xdiff;
     task boundary_burst_guard(input [18:0] first_entry,
                               input [1:0] page_lo, input [1:0] page_hi,
                               input [18:0] blocker_entry);
-        integer n, mark, wait_cycles;
+        integer n, mark, wait_cycles, fmark;
         reg [18:0] second_entry;
+        reg [16:0] old_proof_addr;
+        reg [63:0] old_proof_expect;
         begin
             repeat (2100) @(negedge clk);              // start with all four guards expired
             cfg_write_lat=12'd1800; cfg_busy=8'd200; mark=c_burst_count;
@@ -319,18 +323,36 @@ module tb_vram_ddr_xdiff;
                 tb_err=tb_err+1;
                 $display("[xdiff] BOUNDARY-PAGE BURST SETUP ERROR: entry=%h did not produce C_BURST",first_entry);
             end
-            if (!(|u_ddr.scan_page_guard[page_lo]) || !(|u_ddr.scan_page_guard[page_hi])) begin
+            if (!u_ddr.scan_dirty[page_lo] || !u_ddr.scan_dirty[page_hi]) begin
                 tb_err=tb_err+1;
-                $display("[xdiff] BOUNDARY-PAGE GUARD ERROR: entry=%h guards=%h/%h pages=%0d/%0d",
-                         first_entry,u_ddr.scan_page_guard[page_lo],u_ddr.scan_page_guard[page_hi],
+                $display("[xdiff] BOUNDARY-PAGE GUARD ERROR: entry=%h dirty=%b/%b pages=%0d/%0d",
+                         first_entry,u_ddr.scan_dirty[page_lo],u_ddr.scan_dirty[page_hi],
                          page_lo,page_hi);
+            end
+            // Both pages initially use the cross-boundary tail as their ordered proof. Overwrite
+            // that beat with a later page-hi transaction before page-lo is scanned. A dirty page
+            // must advance to the later proof or it will poll the old value forever.
+            old_proof_addr=u_ddr.scan_fence_addr[page_lo];
+            old_proof_expect=u_ddr.scan_fence_expect[page_lo];
+            fb_write({old_proof_addr,2'b00},16'hD00D);
+            fb_drain();
+            if (u_ddr.scan_fence_expect[page_lo] == old_proof_expect) begin
+                tb_err=tb_err+1;
+                $display("[xdiff] CROSS-BOUNDARY PROOF ERROR: page %0d retained overwritten proof",page_lo);
+            end
+            fmark=publication_fence_count;
+            scan_one_timed(first_entry[18:9],first_entry[8:0],3500,wait_cycles);
+            if (publication_fence_count <= fmark) begin
+                tb_err=tb_err+1;
+                $display("[xdiff] CROSS-BOUNDARY PROOF ERROR: first region completed without readback");
             end
             // The burst tail is the first beat in the second region and remains posted. Read it
             // through scanout so an omitted endpoint guard returns an actual stale pixel.
+            fmark=publication_fence_count;
             scan_one_timed(second_entry[18:9],second_entry[8:0],3500,wait_cycles);
-            if (wait_cycles < 1900) begin
+            if (publication_fence_count <= fmark) begin
                 tb_err=tb_err+1;
-                $display("[xdiff] BOUNDARY-PAGE SCAN ERROR: second region waited only %0d cycles",wait_cycles);
+                $display("[xdiff] BOUNDARY-PAGE FENCE ERROR: second region completed without readback");
             end
             cfg_write_lat=12'd0;
         end
@@ -538,16 +560,19 @@ module tb_vram_ddr_xdiff;
             u_sdr.mem[(13<<9)+(i<<2)+2]=16'h7200+i[15:0];
             u_sdr.mem[(13<<9)+(i<<2)+3]=16'h7200+i[15:0];
         end
-        cfg_write_lat=12'd1800; cfg_rlat=8'd6; cfg_maxburst=8'd32; cfg_gapevery=8'd0;
+        // Deliberately exceed the rejected SCANFIX estimate (2047 clocks). An exact same-beat
+        // readback orders publication immediately; the legacy-timer mutation waits, then reads stale.
+        cfg_write_lat=12'd3000; cfg_rlat=8'd6; cfg_maxburst=8'd32; cfg_gapevery=8'd0;
         fb_write({9'd13,9'd1},16'h7E13); fb_drain();
         if (!u_ddrm.pw_v) begin
             tb_err=tb_err+1;
             $display("[xdiff] POSTED-SCAN GATE ERROR: write landed before the overlap probe");
         end
-        scan_one_timed(9'd13,9'd1,3500,scan_wait);
-        if (scan_wait < 1900) begin
+        fence_mark=publication_fence_count;
+        scan_one_timed(9'd13,9'd1,6000,scan_wait);
+        if (publication_fence_count <= fence_mark) begin
             tb_err=tb_err+1;
-            $display("[xdiff] POSTED-SCAN GUARD ERROR: partial-C row fill waited only %0d cycles",scan_wait);
+            $display("[xdiff] PUBLICATION-FENCE ERROR: partial-C row fill completed without readback");
         end
         $display("[xdiff] posted-write cold-row coherence: checked (errors so far=%0d)",tb_err);
         cfg_write_lat=8'd0; cfg_rlat=8'd6;
@@ -567,10 +592,11 @@ module tb_vram_ddr_xdiff;
             tb_err=tb_err+1;
             $display("[xdiff] POSTED-SCAN A-SIDE SETUP ERROR: write landed before the overlap probe");
         end
+        fence_mark=publication_fence_count;
         scan_one_timed(9'd15,9'd1,3500,scan_wait);
-        if (scan_wait < 1900) begin
+        if (publication_fence_count <= fence_mark) begin
             tb_err=tb_err+1;
-            $display("[xdiff] POSTED-SCAN A-SIDE ERROR: row fill waited only %0d cycles",scan_wait);
+            $display("[xdiff] PUBLICATION-FENCE A-SIDE ERROR: row fill completed without readback");
         end
         $display("[xdiff] A-side posted-write scan coherence: checked (errors so far=%0d)",tb_err);
         cfg_write_lat=8'd0;
@@ -587,10 +613,11 @@ module tb_vram_ddr_xdiff;
             tb_err=tb_err+1;
             $display("[xdiff] POSTED-SCAN BURST SETUP ERROR: stimulus did not produce C_BURST");
         end
+        fence_mark=publication_fence_count;
         scan_one_timed(9'd16,9'd8,3500,scan_wait);
-        if (scan_wait < 1900) begin
+        if (publication_fence_count <= fence_mark) begin
             tb_err=tb_err+1;
-            $display("[xdiff] POSTED-SCAN BURST ERROR: row fill waited only %0d cycles",scan_wait);
+            $display("[xdiff] PUBLICATION-FENCE BURST ERROR: row fill completed without readback");
         end
         $display("[xdiff] C-burst posted-write scan coherence: checked (errors so far=%0d)",tb_err);
         cfg_write_lat=8'd0;
@@ -602,32 +629,35 @@ module tb_vram_ddr_xdiff;
         boundary_burst_guard(19'h5FFFC,2'd2,2'd3,19'h03000); // rows 767 -> 768
         $display("[xdiff] four-region boundary decode: checked (errors so far=%0d)",tb_err);
 
-        // Alternating-page traffic is the reason this is not one global timer. Let page 0's
-        // timer expire while every hidden-page write refreshes page 1, then prove page 0 scans
-        // immediately. A global OR guard starves this request and is killed by the mutation gate.
+        // Alternating-page traffic is the reason this is not one global fence. Keep page 1 dirty
+        // while page 0's older write physically lands, then prove a page-0 readback can publish and
+        // scan independently. A global dirty OR retries page 0 forever because page 1 remains dirty.
         u_ddrm.mem[(14<<7)]={4{16'h7400}};
         u_sdr.mem[(14<<9)+0]=16'h7400; u_sdr.mem[(14<<9)+1]=16'h7400;
         u_sdr.mem[(14<<9)+2]=16'h7400; u_sdr.mem[(14<<9)+3]=16'h7400;
         cfg_write_lat=8'd255;
         fb_write({9'd14,9'd1},16'h74E1); fb_drain();
-        hidden_writes=0;
-        while ((|u_ddr.scan_page_guard[0]) && hidden_writes < 512) begin
+        for (hidden_writes=0; hidden_writes<32; hidden_writes=hidden_writes+1) begin
             fb_write({9'd270,hidden_writes[8:0]},16'h7600+hidden_writes[15:0]);
             fb_drain();
-            hidden_writes=hidden_writes+1;
         end
-        if (|u_ddr.scan_page_guard[0]) begin
+        if (!u_ddr.scan_dirty[0]) begin
             tb_err=tb_err+1;
-            $display("[xdiff] CROSS-PAGE SCAN ERROR: visible-page guard did not expire after %0d hidden writes",hidden_writes);
+            $display("[xdiff] CROSS-PAGE SCAN ERROR: visible page lost its pending publication");
         end
-        if (!(|u_ddr.scan_page_guard[1])) begin
+        if (!u_ddr.scan_dirty[1]) begin
             tb_err=tb_err+1;
-            $display("[xdiff] CROSS-PAGE SCAN ERROR: hidden-page traffic did not retain its own guard");
+            $display("[xdiff] CROSS-PAGE SCAN ERROR: hidden-page traffic did not retain its own fence");
         end
         scan_one_timed(9'd14,9'd1,1000,scan_wait);
         if (scan_wait >= 1000) begin
             tb_err=tb_err+1;
             $display("[xdiff] CROSS-PAGE SCAN STARVATION: visible page waited %0d cycles",scan_wait);
+        end
+        if (u_ddr.scan_dirty[0] || !u_ddr.scan_dirty[1]) begin
+            tb_err=tb_err+1;
+            $display("[xdiff] CROSS-PAGE FENCE ERROR: post-scan dirty p0=%b p1=%b",
+                     u_ddr.scan_dirty[0],u_ddr.scan_dirty[1]);
         end
         $display("[xdiff] independent framebuffer-page scan guards: checked (errors so far=%0d)",tb_err);
         cfg_write_lat=8'd0;
@@ -636,15 +666,14 @@ module tb_vram_ddr_xdiff;
         // cases catch the old one-bit decode that aliased region 2->0 and region 3->1.
         cfg_write_lat=8'd255;
         fb_write({10'd14,9'd1},16'h74E2); fb_drain();
-        hidden_writes=0;
-        while ((|u_ddr.scan_page_guard[0]) && hidden_writes < 512) begin
+        for (hidden_writes=0; hidden_writes<32; hidden_writes=hidden_writes+1) begin
             fb_write({10'd526,hidden_writes[8:0]},16'h7700+hidden_writes[15:0]);
-            fb_drain(); hidden_writes=hidden_writes+1;
+            fb_drain();
         end
-        if ((|u_ddr.scan_page_guard[0]) || !(|u_ddr.scan_page_guard[2])) begin
+        if (!u_ddr.scan_dirty[0] || !u_ddr.scan_dirty[2]) begin
             tb_err=tb_err+1;
-            $display("[xdiff] UPPER-PAGE ALIAS ERROR: region2 traffic guards p0=%h p2=%h",
-                     u_ddr.scan_page_guard[0],u_ddr.scan_page_guard[2]);
+            $display("[xdiff] UPPER-PAGE ALIAS ERROR: region2 traffic dirty p0=%b p2=%b",
+                     u_ddr.scan_dirty[0],u_ddr.scan_dirty[2]);
         end
         scan_one_timed(10'd14,9'd1,1000,scan_wait);
         if (scan_wait >= 1000) begin
@@ -660,15 +689,14 @@ module tb_vram_ddr_xdiff;
             u_sdr.mem[(300<<9)+(i<<2)+3]=16'h7800+i[15:0];
         end
         fb_write({10'd300,9'd1},16'h78E1); fb_drain();
-        hidden_writes=0;
-        while ((|u_ddr.scan_page_guard[1]) && hidden_writes < 512) begin
+        for (hidden_writes=0; hidden_writes<32; hidden_writes=hidden_writes+1) begin
             fb_write({10'd782,hidden_writes[8:0]},16'h7900+hidden_writes[15:0]);
-            fb_drain(); hidden_writes=hidden_writes+1;
+            fb_drain();
         end
-        if ((|u_ddr.scan_page_guard[1]) || !(|u_ddr.scan_page_guard[3])) begin
+        if (!u_ddr.scan_dirty[1] || !u_ddr.scan_dirty[3]) begin
             tb_err=tb_err+1;
-            $display("[xdiff] UPPER-PAGE ALIAS ERROR: region3 traffic guards p1=%h p3=%h",
-                     u_ddr.scan_page_guard[1],u_ddr.scan_page_guard[3]);
+            $display("[xdiff] UPPER-PAGE ALIAS ERROR: region3 traffic dirty p1=%b p3=%b",
+                     u_ddr.scan_dirty[1],u_ddr.scan_dirty[3]);
         end
         scan_one_timed(10'd300,9'd1,1000,scan_wait);
         if (scan_wait >= 1000) begin
@@ -683,8 +711,8 @@ module tb_vram_ddr_xdiff;
         scan_retarget_mid_fill;
         $display("[xdiff] scan retarget coherence: checked (errors so far=%0d)", tb_err);
 
-        // The DDR agent survives a core reset. Arm both scan guards on reset so an accepted write
-        // still pending in the agent cannot leak stale data into the first post-reset cold fill.
+        // The DDR agent and its retirement metadata survive core reset. A write accepted while L2
+        // is reset must remain dirty and require the same exact-value publication readback.
         for (i=0;i<128;i=i+1) begin
             u_ddrm.mem[(17<<7)+i]={4{16'h7500+i[15:0]}};
             u_sdr.mem[(17<<9)+(i<<2)+0]=16'h7500+i[15:0];
@@ -704,10 +732,11 @@ module tb_vram_ddr_xdiff;
             tb_err=tb_err+1;
             $display("[xdiff] RESET-POSTED-SCAN SETUP ERROR: orphaned write was not posted");
         end
+        fence_mark=publication_fence_count;
         scan_one_timed(9'd17,9'd1,3500,scan_wait);
-        if (scan_wait < 1900) begin
+        if (publication_fence_count <= fence_mark) begin
             tb_err=tb_err+1;
-            $display("[xdiff] RESET-ORPHAN GUARD ERROR: post-reset row fill waited only %0d cycles",scan_wait);
+            $display("[xdiff] RESET-ORPHAN FENCE ERROR: post-reset row fill completed without readback");
         end
         $display("[xdiff] reset-overlap posted-write scan coherence: checked (errors so far=%0d)",tb_err);
         cfg_write_lat=8'd0;

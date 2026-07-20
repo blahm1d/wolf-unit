@@ -5,6 +5,7 @@ build_syn/
 /db/
 /incremental_db/
 /build_syn/
+/nbahangt_build/
 /build_id.v
 /greybox_tmp/
 *.qws

@@ -111,12 +111,15 @@ set_multicycle_path -hold -end 1 \
 # DMA blitter per-pixel source-address chain: ix/xstep_c -> dx_w (add/shift/sub) ->
 # 9-bit multiply -> 32-bit add -> o_r, ~11 ns. MEASURED as THE design's timing debt
 # (gfx5 STA path extraction: 191 of the top 200 failing endpoints; worst -1.38).
-# Architecturally >=2 clk_sys between any ix/xstep_c write and the next o_r capture:
+# Architecturally >=2 clk_sys between any ix/xstep_c write and the next o_r or
+# registered source-address capture:
 # real pixels are spaced by the PXB0/PXB1/WR ack waits (>=3 states), and the one
 # back-to-back case (clip-run advances in S_PIX, plus first-entry from S_RPAPP/S_WR)
 # is bubbled by clip_gap in wolf_dma.sv (advance every OTHER cycle) — so multicycle 2
 # is safe by construction, same pattern as the a_q/er_row/regf relaxations here.
-# Scoped tightly: ONLY the ix/xstep_c -> o_r chain; pix_remain/state/fb_addr stay 1-cycle.
+# src_state_addr_r is the local timing boundary before the GFX cache; all paths from
+# it into the cache remain one-cycle. Scoped tightly: ONLY ix/xstep_c -> o_r and
+# ix/xstep_c -> src_state_addr_r; pix_remain/state/fb_addr/cache inputs stay 1-cycle.
 # TIMING-DEBT FOLLOW-UP (2026-07-13 audit, SCALED-blit only — NOT the absent-sprites symptom):
 # the current netlist's worst setup path is `ix[3] -> Mult3~264` (-0.654ns @100C), the DSP
 # multiplier internal register on the SCALE leg (dx_w*bpp_c). This `-to o_r[*]` constraint does
@@ -129,10 +132,10 @@ set_multicycle_path -hold -end 1 \
 # but the live netlist registers the multiply at Mult3, a different endpoint.
 set_multicycle_path -setup -end 2 \
   -from [get_registers {*u_sys|u_dma|ix[*] *u_sys|u_dma|xstep_c[*]}] \
-  -to   [get_registers {*u_sys|u_dma|o_r[*]}]
+  -to   [get_registers {*u_sys|u_dma|o_r[*] *u_sys|u_dma|src_state_addr_r[*]}]
 set_multicycle_path -hold -end 1 \
   -from [get_registers {*u_sys|u_dma|ix[*] *u_sys|u_dma|xstep_c[*]}] \
-  -to   [get_registers {*u_sys|u_dma|o_r[*]}]
+  -to   [get_registers {*u_sys|u_dma|o_r[*] *u_sys|u_dma|src_state_addr_r[*]}]
 
 # DMA blitter setup clipping: regf (WIDTH/HEIGHT/XSTART/YSTART/...) -> width_f/height1
 # -> the S_SETUP state decision + width_c/height_c latch (~12 ns). The CPU programs the
