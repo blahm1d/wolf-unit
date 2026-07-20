@@ -201,6 +201,7 @@ module wolf_top
   // CPU memory interface (clk, advanced by cpu_ce)
   logic cpu_req, cpu_we; logic [ADDR_WIDTH-1:0] cpu_addr; logic [FIELD_SIZE_WIDTH-1:0] cpu_size;
   logic [DATA_WIDTH-1:0] cpu_wdata, cpu_rdata; logic cpu_ack;
+  logic cpu_srt;   // SRT sideband (P0027): asserted with cpu_req, held until cpu_ack
   core_state_t state_w; instr_word_t instr_w;
 
   logic [15:0] dpystrt_w;   // P0024 tap: DPYSTRT -> display double-buffer base row
@@ -210,6 +211,7 @@ module wolf_top
     .clk(clk), .ce_cpu(cpu_ce), .ce_pix(ce_pix), .rst(core_rst_sys),
     .mem_req(cpu_req), .mem_we(cpu_we), .mem_addr(cpu_addr), .mem_size(cpu_size),
     .mem_wdata(cpu_wdata), .mem_rdata(cpu_rdata), .mem_ack(cpu_ack),
+    .mem_srt(cpu_srt),
     .state_o(state_w), .pc_o(pc_dbg), .instr_word_o(instr_w),
     .illegal_opcode_o(illegal_dbg), .dpystrt_o(dpystrt_w),
     .dpyadr_o(dpyadr_w),
@@ -218,6 +220,18 @@ module wolf_top
   // memsys-domain memory interface (clk); fed by the CDC's memsys side
   logic mem_req, mem_we; logic [ADDR_WIDTH-1:0] mem_addr; logic [FIELD_SIZE_WIDTH-1:0] mem_size;
   logic [DATA_WIDTH-1:0] mem_wdata, mem_rdata; logic mem_ack;
+  // SRT sideband follows the request AROUND the sameclock adapter (no donor edit —
+  // yunit_mem_cdc/sameclock are shared with the Y-unit/STV chassis). The adapter
+  // latches its request payload at the cpu_ce edge it accepts c_req; latching the
+  // srt qualifier at EVERY cpu_ce is equivalent, because the core asserts mem_srt
+  // combinationally WITH mem_req and holds it until mem_ack (rtl/tms34010/
+  // changelog.md 'Sideband contract') — so the value registered at the accept edge
+  // is stable by the time wolf_mem samples it with m_req one clk later.
+  logic mem_srt_r;
+  always_ff @(posedge clk) begin
+    if (core_rst_sys) mem_srt_r <= 1'b0;
+    else if (cpu_ce)  mem_srt_r <= cpu_srt;
+  end
 
   yunit_mem_sameclock #(.AW(ADDR_WIDTH), .DW(DATA_WIDTH), .SW(FIELD_SIZE_WIDTH)) u_memcdc (
     .clk_cpu(clk), .ce_cpu(cpu_ce), .rst_cpu(core_rst_sys),
@@ -229,6 +243,8 @@ module wolf_top
 
   // ---- memsys external channels ----------------------------------------------
   logic        src_req;  logic [31:0] src_addr;  logic [7:0] src_data;  logic src_ack;   // wolf: 32-bit gfx src
+  logic        src_active;
+  logic        src_stream;
   logic        cgfx_rd;  logic [25:0] cgfx_addr; logic [7:0] cgfx_data; logic cgfx_ack;
   logic        cgfx_is_rom;   // 1=prog ROM(SDRAM u_arb) 0=gfx(DDR3 u_gfxddr): cgfx read demux key
 `ifdef USE_DDR3_GFX
@@ -331,6 +347,8 @@ module wolf_top
   wire        dbg_blit_trig;   // blit-command capture taps from wolf_dma (via wolf_memsys)
   wire [31:0] dbg_blit_src, dbg_blit_wh;
   wire [15:0] dbg_blit_cmd;
+  wire        dbg_exec_start, dbg_exec_done;
+  wire [31:0] dbg_exec_src;
   wire [31:0] dbg_dl_cksum, dbg_g4_cksum;   // gfx read-back taps from wolf_gfx_ddr_top
   wire [7:0]  dbg_grp_read, dbg_grp_nz;
   wire        dbg_fb_we, dbg_fb_ack;        // blitter VRAM-write taps from wolf_memsys
@@ -344,7 +362,10 @@ module wolf_top
     .clk(clk), .rst(core_rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size),
     .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
-    .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
+    .mem_srt(mem_srt_r),
+    .src_req(src_req), .src_addr(src_addr), .src_active(src_active),
+    .src_stream(src_stream),
+    .src_data(src_data), .src_ack(src_ack),
     .inputs(inputs), .int1(int1),
     // DCS sound: audio DATA/DAC/ADSP-2105 execution is still DEFERRED (separate project,
     // D:/deck/fpga/umk3/dcs-core) but the host-visible STATUS-LATCH half of io_r case4 is now a
@@ -378,6 +399,7 @@ module wolf_top
 `ifdef DIAG_FLIP
     .dbg_blit_trig(dbg_blit_trig), .dbg_blit_src(dbg_blit_src),
     .dbg_blit_wh(dbg_blit_wh), .dbg_blit_cmd(dbg_blit_cmd),
+    .dbg_exec_start(dbg_exec_start), .dbg_exec_done(dbg_exec_done), .dbg_exec_src(dbg_exec_src),
     .dbg_fb_we(dbg_fb_we), .dbg_fb_ack(dbg_fb_ack), .dbg_fb_addr(dbg_fb_addr), .dbg_fb_wdata(dbg_fb_wdata),
 `endif
     // external gfx/ROM read (CPU gfx window) — serves BOTH gfx (empty, deferred) AND prog ROM
@@ -554,15 +576,18 @@ module wolf_top
   wire [28:0] gfx_ddram_addr;  wire [7:0] gfx_ddram_bc;  wire gfx_ddram_rd,  gfx_ddram_we;
   wire [63:0] gfx_ddram_din;   wire [7:0] gfx_ddram_be;  wire gfx_ddram_busy;
   wire [63:0] gfx_ddram_dout;  wire gfx_ddram_dready;
+  wire gfx_dcs_safe;
   // Preserve the proven VRAM/GFX arbiter intact, then add DCS as a second,
   // lower-priority outer client.
   wire [28:0] vg_ddram_addr; wire [7:0] vg_ddram_bc; wire vg_ddram_rd, vg_ddram_we;
   wire [63:0] vg_ddram_din;  wire [7:0] vg_ddram_be; wire vg_ddram_busy;
   wire [63:0] vg_ddram_dout; wire vg_ddram_dready;
 
-  wolf_gfx_ddr_top u_gfxddr (
+  wolf_gfx_ddr_top #(.USE_STREAM_HINT(1'b1)) u_gfxddr (
     .clk(clk), .rst(core_rst), .sdram_por(sdram_por),
-    .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
+    .src_req(src_req), .src_addr(src_addr), .src_active(src_active),
+    .src_stream(src_stream),
+    .src_data(src_data), .src_ack(src_ack), .dcs_safe(gfx_dcs_safe),
     .cg_req(cgfx_rd & ~cgfx_is_rom), .cg_addr(cgfx_addr), .cg_data(gfx_cgfx_data), .cg_ack(gfx_cgfx_ack),
     .dl_wr(gfx_dl_wr), .dl_addr(gfx_dl_addr), .dl_data(gfx_dl_data), .dl_ack(gfx_dl_ack),
     .dl_idle(gfx_dl_idle),
@@ -594,8 +619,8 @@ module wolf_top
     .ddram_din(vg_ddram_din), .ddram_be(vg_ddram_be),
     .ddram_busy(vg_ddram_busy), .ddram_dout(vg_ddram_dout), .ddram_dout_ready(vg_ddram_dready));
 
-  wolf_ddr3_arb u_ddr3arb_dcs (
-    .clk(clk),
+  wolf_ddr3_arb #(.HONOR_B_ALLOW(1'b1)) u_ddr3arb_dcs (
+    .clk(clk), .b_allow(gfx_dcs_safe),
     .a_addr(vg_ddram_addr), .a_burstcnt(vg_ddram_bc), .a_rd(vg_ddram_rd), .a_we(vg_ddram_we),
     .a_din(vg_ddram_din), .a_be(vg_ddram_be),
     .a_busy(vg_ddram_busy), .a_dout(vg_ddram_dout), .a_dout_ready(vg_ddram_dready),
@@ -682,6 +707,58 @@ module wolf_top
   //   status: GREEN = running / not derailed (if PC advances in-region, CPU runs -> video bug);
   //           RED   = derailed (rows 2/3 show the death site).
 `ifdef DIAG_FLIP
+`ifdef DIAG_BACKDROP
+  // NBA Hangtime gameplay backdrop oracle. CODE113L BAKGND.ASM submits
+  // source 0x001f509f once per hidden-page build. Production DMA converts
+  // that bit address to byte source 0x0003ea13 and must consume 12,313 bytes
+  // while accepting 6,864 nontransparent framebuffer writes.
+  logic        bd_active, bd_vblank_q, bd_seen_done;
+  logic [15:0] bd_go_total, bd_exec_total, bd_done_total;
+  logic [15:0] bd_go_frame, bd_exec_frame, bd_go_last, bd_exec_last;
+  logic [15:0] bd_src_count, bd_fb_count, bd_src_last, bd_fb_last;
+  wire bd_go_evt = dbg_blit_trig && (dbg_blit_src == 32'h001f509f);
+  wire bd_exec_evt = dbg_exec_start && (dbg_exec_src == 32'h001f509f);
+  always_ff @(posedge clk) begin
+    if (core_rst_sys) begin
+      bd_active<=1'b0; bd_vblank_q<=1'b0; bd_seen_done<=1'b0;
+      bd_go_total<=16'd0; bd_exec_total<=16'd0; bd_done_total<=16'd0;
+      bd_go_frame<=16'd0; bd_exec_frame<=16'd0; bd_go_last<=16'd0; bd_exec_last<=16'd0;
+      bd_src_count<=16'd0; bd_fb_count<=16'd0; bd_src_last<=16'd0; bd_fb_last<=16'd0;
+      dbg_derailed<=1'b0; dbg_culprit_pc<=32'd0; dbg_culprit_instr<=16'd0; dbg_derail_pc<=32'd0;
+    end else begin
+      bd_vblank_q <= vblank_irq;
+      if (vblank_irq && !bd_vblank_q) begin
+        bd_go_last <= bd_go_frame; bd_exec_last <= bd_exec_frame;
+        bd_go_frame <= 16'd0; bd_exec_frame <= 16'd0;
+      end
+      if (bd_go_evt) begin
+        if (bd_go_total != 16'hffff) bd_go_total <= bd_go_total + 16'd1;
+        if (bd_go_frame != 16'hffff) bd_go_frame <= bd_go_frame + 16'd1;
+      end
+      if (bd_exec_evt) begin
+        bd_active <= 1'b1; bd_src_count <= 16'd0; bd_fb_count <= 16'd0;
+        if (bd_exec_total != 16'hffff) bd_exec_total <= bd_exec_total + 16'd1;
+        if (bd_exec_frame != 16'hffff) bd_exec_frame <= bd_exec_frame + 16'd1;
+      end
+      if (bd_active && src_req && src_ack && bd_src_count != 16'hffff)
+        bd_src_count <= bd_src_count + 16'd1;
+      if (bd_active && dbg_fb_we && dbg_fb_ack && bd_fb_count != 16'hffff)
+        bd_fb_count <= bd_fb_count + 16'd1;
+      if (bd_active && dbg_exec_done) begin
+        bd_active <= 1'b0; bd_seen_done <= 1'b1;
+        bd_src_last <= bd_src_count; bd_fb_last <= bd_fb_count;
+        if (bd_done_total != 16'hffff) bd_done_total <= bd_done_total + 16'd1;
+      end
+      // row1: cumulative issued|launched; row2: last-frame issued|launched
+      // (expected 0101); row3: source bytes|accepted pixels (30191AD0).
+      dbg_culprit_pc    <= {bd_go_total, bd_exec_total};
+      dbg_culprit_instr <= {bd_go_last[7:0], bd_exec_last[7:0]};
+      dbg_derail_pc     <= {bd_src_last, bd_fb_last};
+      dbg_derailed      <= bd_seen_done &&
+                           ((bd_src_last != 16'h3019) || (bd_fb_last != 16'h1ad0));
+    end
+  end
+`else
   // ---- FLIP-RACE diagnostic (+define+DIAG_FLIP) — reuses the DIAG_BOOT overlay verbatim ----
   // Blit engine + scanout are proven correct in sim; the remaining suspect is the double-buffer
   // page-flip racing uncommitted DDR3 writes. blit_busy is COMMIT-GATED (held high until the
@@ -809,6 +886,27 @@ module wolf_top
       dbg_derail_pc     <= wb_hold_max;                         // row3: max consecutive clks vram_wr_busy held high
     end
   end
+`endif
+`elsif DIAG_ILLEGAL
+  // Freeze the first opcode rejected by the TMS34010 decoder. illegal_dbg is
+  // registered in the core during CORE_DECODE. On the following cpu_ce step,
+  // instr_w still holds that opcode and pc_dbg is its already-advanced PC.
+  //   row1 = address of rejected opcode
+  //   row2 = rejected 16-bit opcode
+  //   row3 = PC after its 16-bit fetch
+  always_ff @(posedge clk) if (cpu_ce) begin
+    if (core_rst_sys) begin
+      dbg_derailed      <= 1'b0;
+      dbg_culprit_pc    <= 32'd0;
+      dbg_culprit_instr <= 16'd0;
+      dbg_derail_pc     <= 32'd0;
+    end else if (!dbg_derailed && illegal_dbg) begin
+      dbg_derailed      <= 1'b1;
+      dbg_culprit_pc    <= pc_dbg - 32'h0000_0010;
+      dbg_culprit_instr <= instr_w;
+      dbg_derail_pc     <= pc_dbg;
+    end
+  end
 `elsif DIAG_GFX
   // VRAM READ-BACK (2026-07-12) — is the sprite CONTENT actually in the VRAM scanout reads? Count
   // non-background VRAM indices (pal_raddr != 0) over the active frame. Compare cab-SELECT vs the
@@ -831,6 +929,55 @@ module wolf_top
       dbg_culprit_pc    <= vram_nz_last;   // row1: non-bg VRAM pixels/frame (the READ-BACK)
       dbg_culprit_instr <= 16'd0;          // row2 overridden by emu-top DIAG_GFX route (gfx pushes)
       dbg_derail_pc     <= 32'd0;          // row3 overridden by emu-top DIAG_GFX route (gfx committed)
+    end
+  end
+`elsif DIAG_SRT
+  // ---- SRT sideband instrument (+define+DIAG_SRT; rides the DIAG_BOOT overlay like
+  // DIAG_FLIP/DIAG_ILLEGAL — the emu top auto-enables DIAG_BOOT and passes these rows
+  // through verbatim). Taps the CPU-side memory bus at wolf_top (cpu_req/cpu_ack/
+  // cpu_we/cpu_srt at cpu_ce steps): one count per ACKED SRT-converted access.
+  //   row1 dbg_culprit_pc    = {latches_LAST_frame[15:0], transfers_LAST_frame[15:0]}
+  //        NBA Hangtime DIRQ expectation: 0001|007F once per displayed frame.
+  //   row2 dbg_culprit_instr = {14'd0, srt_seen_sticky, srt_now}
+  //        srt_seen_sticky = an SRT access has been ACKED since reset — the sticky
+  //        "DPYCTL bit 11 seen" indicator (the core only converts while bit11=1; the
+  //        raw DPYCTL value itself is internal to the core, so this proxy is the
+  //        HW-observable form: 0 here with a black hidden page = the game never
+  //        enabled SRT / the conversion never fired; 1 = the sideband is live).
+  //   row3 dbg_derail_pc     = {latch_total[15:0], transfer_total[15:0]} (running).
+  //   row4 (overlay live PC) = CPU liveness.
+  // Status stays GREEN (dbg_derailed=0) — this is a counter instrument, not a trap.
+  logic        srt_vb_q, srt_seen;
+  logic [15:0] srt_l_frame, srt_t_frame, srt_l_last, srt_t_last;
+  logic [15:0] srt_l_total, srt_t_total;
+  wire         srt_evt = cpu_req && cpu_ack && cpu_srt;  // acked SRT access (once per op:
+                                                         // c_ack clears at the next cpu_ce)
+  always_ff @(posedge clk) begin
+    if (core_rst_sys) begin
+      srt_vb_q<=1'b0; srt_seen<=1'b0;
+      srt_l_frame<=16'd0; srt_t_frame<=16'd0; srt_l_last<=16'd0; srt_t_last<=16'd0;
+      srt_l_total<=16'd0; srt_t_total<=16'd0;
+      dbg_derailed<=1'b0; dbg_culprit_pc<=32'd0; dbg_culprit_instr<=16'd0; dbg_derail_pc<=32'd0;
+    end else begin
+      srt_vb_q <= vblank_irq;
+      if (vblank_irq && !srt_vb_q) begin
+        srt_l_last  <= srt_l_frame;  srt_t_last  <= srt_t_frame;
+        srt_l_frame <= 16'd0;        srt_t_frame <= 16'd0;
+      end
+      if (cpu_ce && srt_evt) begin
+        srt_seen <= 1'b1;
+        if (!cpu_we) begin
+          if (srt_l_frame != 16'hFFFF) srt_l_frame <= srt_l_frame + 16'd1;
+          if (srt_l_total != 16'hFFFF) srt_l_total <= srt_l_total + 16'd1;
+        end else begin
+          if (srt_t_frame != 16'hFFFF) srt_t_frame <= srt_t_frame + 16'd1;
+          if (srt_t_total != 16'hFFFF) srt_t_total <= srt_t_total + 16'd1;
+        end
+      end
+      dbg_derailed      <= 1'b0;
+      dbg_culprit_pc    <= {srt_l_last, srt_t_last};
+      dbg_culprit_instr <= {14'd0, srt_seen, cpu_srt};
+      dbg_derail_pc     <= {srt_l_total, srt_t_total};
     end
   end
 `else

@@ -114,6 +114,20 @@ module wolf_mem
   input  logic [31:0] mem_wdata,
   output logic [31:0] mem_rdata,
   output logic        mem_ack,
+  // SRT sideband (TMS34010 P0027, rtl/tms34010/changelog.md 'Sideband contract'):
+  // asserted WITH mem_req when DPYCTL bit 11 converts a graphics PIXEL access.
+  //   mem_srt && !mem_we (LATCH):    copy 1024 consecutive FULL 16-bit VRAM ENTRIES
+  //     (palette-high bytes INCLUDED — midtunit_v.cpp:330-333 to_shiftreg memcpy of
+  //     2*512 u16 at entry index bitaddr>>3) starting at entry 2*(mem_addr>>4) into
+  //     the row buffer; ack with rdata = the normal CPU-visible word read at mem_addr
+  //     (A0033: MAME returns m_shiftreg[0]; the game discards the PIXT result).
+  //   mem_srt && mem_we (TRANSFER):  copy the row buffer to 1024 entries at
+  //     2*(mem_addr>>4); mem_wdata/mem_size DISCARDED (midtunit_v.cpp:336-339);
+  //     ack only when the copy has RETIRED to the backing store (a subsequent CPU
+  //     access must see it). Raw addresses, no extra row alignment. SRT on any
+  //     non-VRAM region executes as a NORMAL access (+ a sim warning — the game
+  //     never does it). Legacy hosts may leave this port unconnected (z-guarded).
+  input  logic        mem_srt,
 
   // Blitter VRAM write port (yunit_dma fb_*): writes a full 16-bit
   // {palette,pixel} local_videoram word at a PIXEL index, bypassing the
@@ -290,6 +304,9 @@ module wolf_mem
 `ifndef USE_SDRAM_VRAM
   (* ramstyle = "no_rw_check" *) logic [15:0] vram [0:VRAM_WORDS-1]; // 512x512 {palette_hi, pixel_lo}
 `endif
+`ifndef YM_VRAM_HW
+  logic [15:0] srt_fbuf [0:1023];    // SRT row-pair buffer (functional model, sim-only path)
+`endif
   (* ramstyle = "no_rw_check" *) logic [15:0] pal  [0:PAL_WORDS-1];  // palette RAM (xRGB1555)
 `ifndef USE_EXT_GFX
   logic  [7:0] gfx  [0:GFX_PIXELS-1];    // unpacked gfx ROM (1 byte/pixel, 6bpp); CPU window @0x02000000
@@ -331,6 +348,9 @@ module wolf_mem
 `endif
 `ifndef USE_SDRAM_VRAM
     for (int i = 0; i < VRAM_WORDS; i++) vram[i] = 16'h0000;
+`endif
+`ifndef YM_VRAM_HW
+    for (int i = 0; i < 1024; i++) srt_fbuf[i] = 16'h0000;
 `endif
     for (int i = 0; i < PAL_WORDS;  i++) pal[i]  = 16'h0000;
     for (int i = 0; i < CMOS_WORDS; i++) nvram[i] = 16'h0000;
@@ -412,7 +432,12 @@ module wolf_mem
                          // non-BRAM (INPUT/PROT/CTRL) read extract pipeline stage
                          M_RDLY=5'd14,
                          // registered external-byte window -> field extract
-                         M_GFIN=5'd16;
+                         M_GFIN=5'd16,
+                         // SRT sideband engines (P0027 Phase 2):
+                         //   M_SRB  = sequential 1024-entry latch/transfer over the
+                         //            2-port BRAM VRAM (USE_HW_VRAM)
+                         //   M_SRTD = DDR3 D-lane op in flight (USE_DDR3_VRAM)
+                         M_SRB=5'd17, M_SRTD=5'd18;
   logic [4:0] state;
 `ifdef YM_EXT_RD
   logic [25:0] gfx_base;      // byte addr of the first word in the field window
@@ -443,6 +468,7 @@ module wolf_mem
   logic        we_q;
   logic [31:0] wd_q;
   logic  [5:0] sz_q;
+  logic        srt_q;    // SRT sideband qualifier, latched with the request (P0027)
 
   // region + geometry from the latched address
   wire [27:0] widx  = a_q[31:4];
@@ -483,6 +509,10 @@ module wolf_mem
 `else
   wire is_sdram_ram = 1'b0;
 `endif
+
+  // ---- SRT sideband geometry (P0027 Phase 2; see the mem_srt port contract) ----
+  // Entry base = 2 * (bit_addr >> 4) = widx << 1 (one CPU word = entries 2W, 2W+1).
+  wire [28:0] srt_base = {widx, 1'b0};
 
   // Read one word from the selected region at global word index gw (backed
   // regions only; others / OOB return 0). Function form (continuous-assign
@@ -588,6 +618,19 @@ module wolf_mem
   wire [47:0] rmask = (48'd1 << sz) - 48'd1;         // sz low bits
   wire [47:0] smask = rmask << boff;                 // field in place
   wire [5:0]  lastb = boff + sz - 6'd1;              // top bit (<=46)
+
+  // SRT latch-ack rdata (A0033): the normal CPU-visible word read at mem_addr, formed
+  // from the two base entries' videobank byte lane and field-extracted like a read.
+  // (MAME returns m_shiftreg[0]; the game discards the PIXT result — either is safe,
+  // this choice keeps the ack self-consistent with vram_r. Bits beyond the base word
+  // extract as 0 — a >16-bit SRT pixel read never occurs in the game.)
+  function automatic logic [31:0] srt_rdata_f(input logic [15:0] e0, input logic [15:0] e1);
+    logic [15:0] w;
+    begin
+      w = videobank ? {e1[7:0], e0[7:0]} : {e1[15:8], e0[15:8]};
+      srt_rdata_f = 32'((({32'h0, w} >> boff) & rmask));
+    end
+  endfunction
 `ifdef YM_EXT_RD
   assign gfx_raddr = gfx_base + 26'(gfx_cnt);        // current fetch byte address
   // Select which (if any) read-only region routes through the external fetch, and
@@ -814,11 +857,32 @@ module wolf_mem
   wire [17:0] ae_dst = {er_row, er_x};
   wire ae_dowr = (er_row != 9'd510) && (er_row != 9'd511);
 
-  // ---- 2-port arbiter: CPU field > fb_we > autoerase --------------------------
+  // ---- SRT sequential engine (M_SRB): 1024 FULL entries over the 2-port BRAM ----
+  // Two clocks per entry (ph0 = issue the vram/buffer read, ph1 = capture/commit),
+  // referencing the retained AE engine pattern below — autoerase itself stays inert.
+  // The counter spans 1024 entries (the full 2-row pair), NOT 512.
+  (* ramstyle = "no_rw_check" *) logic [15:0] srt_bbuf [0:1023];  // SRT row-pair buffer
+  logic [10:0] sr_i;        // entry counter 0..1023
+  logic        sr_ph;       // 0 = address/issue, 1 = capture/commit
+  logic [15:0] sr_bq;       // registered buffer read (transfer write data)
+  logic [15:0] sr_e0, sr_e1;
+  wire  [28:0] sr_idx29 = srt_base + {18'd0, sr_i};
+  wire  [18:0] sr_idx   = sr_idx29[18:0];
+  wire         sr_v     = (sr_idx29 < {1'b0, VRAMW});
+  // buffer ports (one always block per port for M10K inference)
+  always @(posedge clk) sr_bq <= srt_bbuf[sr_i[9:0]];
+  always @(posedge clk) if ((state == M_SRB) && sr_ph && !we_q)
+    srt_bbuf[sr_i[9:0]] <= sr_v ? va_q : 16'h0000;
+
+  // ---- 2-port arbiter: CPU field > SRT engine > fb_we > autoerase -------------
+  // (M_SRB is a CPU op — the CPU is blocked on its ack — so it inherits the CPU's
+  // slot ahead of fb_we; the game only runs SRT in DIRQ while the blitter is idle.)
   always_comb begin
     va_addr=18'd0; vb_addr=18'd0; va_we=1'b0; vb_we=1'b0; va_wd=16'd0; vb_wd=16'd0;
     if (cpu_vram_active) begin
       va_addr=cv_aa; vb_addr=cv_ba; va_we=cv_awe; vb_we=cv_bwe; va_wd=cv_awd; vb_wd=cv_bwd;
+    end else if (state == M_SRB) begin
+      va_addr=sr_idx; va_we=we_q & sr_ph & sr_v; va_wd=sr_bq;
     end else if (fb_we) begin
       va_addr=fb_addr; va_we=1'b1; va_wd=fb_wdata;               // blitter single-entry write
     end else if (ae_grant && er_ph==2'd0) begin
@@ -842,6 +906,10 @@ module wolf_mem
   // SDRAM (0 here — a dedicated sim model; the unified controller sets the real base).
   logic        vsd_req; logic vsd_done; logic [31:0] vsd_rdata;
 `ifdef USE_DDR3_VRAM
+  // SRT sideband -> stv_vram_ddr_top D lane (P0027 Phase 2). Pulse req; M_SRTD waits done.
+  logic        vsrt_req;
+  logic        vsrt_done;
+  logic [31:0] vsrt_e0e1;
   // VRAM in HPS DDR3: same accessor interface (req/done/fb/erase/scan), but the memory
   // channel is the DDRAM_* Avalon master (row-burst scanout + single-beat CPU/fb/autoerase,
   // 4:1 packed). Reset = sdram_por (P0022). This LIFTS the scanout+CPU-VRAM traffic OFF the
@@ -851,6 +919,8 @@ module wolf_mem
     .clk(clk), .rst(rst), .sdram_por(sdram_por),
     .req(vsd_req), .we(we_q), .widx(widx), .boff(boff), .sz(sz_q), .wd(wd_q),
     .videobank(videobank), .dma_palette(dma_palette), .rdata(vsd_rdata), .done(vsd_done),
+    .srt_req(vsrt_req), .srt_we(we_q), .srt_entry(srt_base[18:0]),
+    .srt_done(vsrt_done), .srt_e0e1(vsrt_e0e1),
     .fb_we(fb_we), .fb_addr(fb_addr), .fb_wdata(fb_wdata), .fb_ack(fb_ack), .wr_busy(fb_wr_busy),
     .dbg_cst(dbg_vram_cst),
     .erase_start(erase_start), .erase_row0(erase_row0), .erase_lines(erase_lines),
@@ -967,10 +1037,16 @@ module wolf_mem
 `endif
 `ifdef USE_HW_VRAM
       er_ph      <= 2'd0;
+      sr_i       <= 11'd0;
+      sr_ph      <= 1'b0;
 `endif
 `ifdef USE_SDRAM_VRAM
       vsd_req    <= 1'b0;
+`ifdef USE_DDR3_VRAM
+      vsrt_req   <= 1'b0;
 `endif
+`endif
+      srt_q      <= 1'b0;
 `ifdef USE_SDRAM_RAM
       rsd_req    <= 1'b0;
 `endif
@@ -1076,10 +1152,21 @@ module wolf_mem
             we_q  <= mem_we;
             wd_q  <= mem_wdata;
             sz_q  <= mem_size;
+`ifdef SYNTHESIS
+            srt_q <= mem_srt;
+`else
+            srt_q <= (mem_srt === 1'b1);   // legacy hosts leave the port unconnected (z)
+`endif
             state <= M_ACK;
           end
         end
         M_ACK: begin
+`ifndef SYNTHESIS
+          // SRT on any non-VRAM region: execute as a NORMAL access + warn (game never does it).
+          if (srt_q && region != R_VRAM)
+            $display("[wolf_mem] WARNING: SRT-converted %s to non-VRAM region %0d (addr=%08h) — executing as a NORMAL access",
+                     we_q ? "write" : "read", region, a_q);
+`endif
 `ifdef YM_EXT_RD
           // External read-only fetch (R_GFX and/or R_ROM): fetch only the bytes
           // covered by {boff,size}. An aligned 16-bit opcode needs 2 bytes; the
@@ -1112,15 +1199,71 @@ module wolf_mem
           end else if (is_hwvram) begin
             mem_ack <= 1'b0;
 `ifdef USE_SDRAM_VRAM
+`ifdef USE_DDR3_VRAM
+            // VRAM in DDR3: SRT ops go to the stv_vram_ddr_top D lane (M_SRTD). The
+            // D-lane burst engine requires a beat-aligned entry base (entry[1:0]==0,
+            // i.e. even widx) — every game/contract SRT address is row-aligned. A
+            // misaligned SRT op (never generated) executes as a NORMAL access + warns.
+            if (srt_q && !widx[0]) begin
+              vsrt_req <= 1'b1;
+              state    <= M_SRTD;
+            end else begin
+`ifndef SYNTHESIS
+              if (srt_q)
+                $display("[wolf_mem] WARNING: non-beat-aligned SRT op (addr=%08h) — executing as a NORMAL access", a_q);
+`endif
+              // VRAM -> DDR3 engine (normal field access). Pulse req; M_VSD waits done.
+              vsd_req <= 1'b1;
+              state   <= M_VSD;
+            end
+`else
+`ifndef SYNTHESIS
+            // Legacy SDRAM VRAM path (vram_sdram_top, non-DDR3): NO SRT engine — the
+            // shipping Hangtime/UMK3 config is USE_DDR3_VRAM. Execute as normal + warn.
+            if (srt_q)
+              $display("[wolf_mem] WARNING: SRT op on the legacy SDRAM VRAM path (addr=%08h) — no SRT engine here, executing as a NORMAL access", a_q);
+`endif
             // VRAM -> SDRAM engine (vram_sdram_top). Pulse req; M_VSD waits for done.
             vsd_req <= 1'b1;
             state   <= M_VSD;
+`endif
 `else
             // VRAM -> clocked 2-port BRAM engine. M_ACK issues the e0/e1 read (via
             // the arbiter); reads go to M_VRD, writes to M_VWR0 (read-modify-write).
-            state   <= we_q ? M_VWR0 : M_VRD;
+            // SRT ops divert to the sequential 1024-entry engine (M_SRB).
+`ifdef USE_HW_VRAM
+            if (srt_q) begin
+              sr_i  <= 11'd0;
+              sr_ph <= 1'b0;
+              state <= M_SRB;
+            end else state <= we_q ? M_VWR0 : M_VRD;
+`else
+            state <= we_q ? M_VWR0 : M_VRD;
+`endif
 `endif
           end else begin
+`ifndef YM_VRAM_HW
+          if (srt_q && region == R_VRAM) begin
+            // SRT memcpy (functional model; midtunit_v.cpp:330-339): 1024 FULL 16-bit
+            // entries — palette-high bytes INCLUDED — at entry base srt_base. Acks in
+            // one cycle like every other functional access.
+            if (!we_q) begin
+              for (int si = 0; si < 1024; si++)
+                srt_fbuf[si] <= ((srt_base + si) < {1'b0, VRAMW}) ? vram[srt_base[18:0] + si]
+                                                                  : 16'h0000;
+              mem_rdata <= srt_rdata_f(
+                  ( srt_base          < {1'b0, VRAMW}) ? vram[srt_base[18:0]]       : 16'h0000,
+                  ((srt_base + 29'd1) < {1'b0, VRAMW}) ? vram[srt_base[18:0] + 1'b1] : 16'h0000);
+            end else begin
+              for (int si = 0; si < 1024; si++)
+                if ((srt_base + si) < {1'b0, VRAMW})
+                  vram[srt_base[18:0] + si] <= srt_fbuf[si];   // wd_q/sz_q DISCARDED
+              mem_rdata <= 32'h0;
+            end
+            mem_ack <= 1'b1;
+            state   <= M_IDLE;
+          end else begin
+`endif
           // Sample the 3-word window FRESH from committed memory this cycle.
           win_s    = {read_word(region, widx + 28'd2),
                       read_word(region, widx + 28'd1),
@@ -1276,6 +1419,9 @@ module wolf_mem
             state     <= M_IDLE;
 `endif
           end
+`ifndef YM_VRAM_HW
+          end  // else (non-SRT functional access)
+`endif
           end  // else (functional single-cycle path for non-BRAM regions)
 `ifdef YM_EXT_RD
           end  // else (non-external / write path)
@@ -1370,6 +1516,25 @@ module wolf_mem
           mem_ack <= 1'b1;
           state   <= M_IDLE;
         end
+        M_SRB: begin
+          // SRT sequential engine: 2 clocks per entry over 1024 entries. ph0 issues
+          // the vram read (latch) / buffer read (transfer) via the arbiter arm; ph1
+          // captures va_q into srt_bbuf (latch; separate buffer-port always) or
+          // commits sr_bq into vram (transfer; va_we in the arbiter arm).
+          if (!sr_ph) sr_ph <= 1'b1;
+          else begin
+            sr_ph <= 1'b0;
+            if (!we_q) begin
+              if (sr_i == 11'd0) sr_e0 <= sr_v ? va_q : 16'h0000;
+              if (sr_i == 11'd1) sr_e1 <= sr_v ? va_q : 16'h0000;
+            end
+            if (sr_i == 11'd1023) begin
+              mem_rdata <= we_q ? 32'h0 : srt_rdata_f(sr_e0, sr_e1);
+              mem_ack   <= 1'b1;
+              state     <= M_IDLE;
+            end else sr_i <= sr_i + 11'd1;
+          end
+        end
 `endif  // USE_HW_VRAM
 `ifdef USE_SDRAM_VRAM
         M_VSD: begin                              // VRAM access via vram_sdram_top
@@ -1380,6 +1545,22 @@ module wolf_mem
             state     <= M_IDLE;
           end
         end
+`endif
+`ifdef USE_SDRAM_VRAM
+`ifdef USE_DDR3_VRAM
+        M_SRTD: begin                             // SRT op via the stv_vram_ddr_top D lane
+          vsrt_req <= 1'b0;                       // req was a 1-cycle pulse (latched)
+          if (vsrt_done) begin
+            // Latch: A0033 rdata from the two base entries returned by the D lane.
+            // Transfer: rdata is 0 and the D lane only acks after the burst write has
+            // fully retired to the agent (a subsequent CPU access is ordered behind it).
+            mem_rdata <= we_q ? 32'h0
+                              : srt_rdata_f(vsrt_e0e1[15:0], vsrt_e0e1[31:16]);
+            mem_ack   <= 1'b1;
+            state     <= M_IDLE;
+          end
+        end
+`endif
 `endif
 `ifdef USE_SDRAM_RAM
         M_RSD: begin                              // main-RAM access via ram_sdram (mirrors M_VSD)

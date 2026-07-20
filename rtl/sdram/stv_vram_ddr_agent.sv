@@ -27,19 +27,27 @@
 module stv_vram_ddr_agent #(
     parameter [28:0] VRAM_DDR_BASE = 29'h6400000   // byte 0x32000000, region {4'd3,...}
 )(
-    input             clk,          // = clk_sys (96 MHz); DDR port shares this domain (no CDC)
-    input             sdram_por,    // P0022 power-on reset (active high), NOT core rst
+    input wire             clk,          // = clk_sys (96 MHz); DDR port shares this domain (no CDC)
+    input wire             sdram_por,    // P0022 power-on reset (active high), NOT core rst
 
     // ---- request interface (single-OUTSTANDING; writes now BURST-capable) ----
-    input             tst_wr_req,   // pulse: write BURST of tst_burstcnt beats @ (BASE+tst_addr)
-    input             tst_rd_req,   // pulse: read tst_burstcnt beats from (VRAM_DDR_BASE+tst_addr)
-    input      [25:0] tst_addr,     // beat offset within the VRAM DDR window
-    input      [63:0] tst_wdata,    // 64-bit write payload
-    input      [ 7:0] tst_be,       // byte-enable for the write (8'hFF = full word)
-    input      [ 7:0] tst_burstcnt, // burst length for READ or WRITE (>=1; 1 = single beat)
+    input wire             tst_wr_req,   // pulse: write BURST of tst_burstcnt beats @ (BASE+tst_addr)
+    input wire             tst_rd_req,   // pulse: read tst_burstcnt beats from (VRAM_DDR_BASE+tst_addr)
+    input wire      [25:0] tst_addr,     // beat offset within the VRAM DDR window
+    input wire      [63:0] tst_wdata,    // 64-bit write payload
+    input wire      [ 7:0] tst_be,       // byte-enable for the write (8'hFF = full word)
+    input wire      [ 7:0] tst_burstcnt, // burst length for READ or WRITE (>=1; 1 = single beat)
     output reg [63:0] tst_rdata,    // captured read beat (updated each returned beat)
     output reg        tst_rd_valid, // 1-cycle pulse when tst_rdata holds a fresh beat
     output reg        tst_busy,     // agent mid-transaction (write pending OR read draining)
+    // Persistent write-retirement metadata. These signals are reset only by sdram_por, like the
+    // agent itself, so the scan publication tracker cannot lose a write when core rst interrupts
+    // L2 after the bridge has accepted the command. tst_wr_done means bridge acceptance, not DRAM
+    // publication; the caller must still read back the final address/data before exposing scanout.
+    output reg        tst_wr_done,
+    output reg [25:0] tst_wr_base,
+    output reg [ 7:0] tst_wr_count,
+    output reg [63:0] tst_wr_last_data,
     // WRITE-BURST streaming (Avalon requires a valid beat every !busy cycle): the caller
     // presents the CURRENT beat on tst_wdata (FWFT/show-ahead); each tst_wnext pulse = that
     // beat was accepted -> present the NEXT beat by the following cycle. Only meaningful
@@ -53,9 +61,9 @@ module stv_vram_ddr_agent #(
     output reg        ddram_we,       // write request, held until !busy (objld S_WR)
     output wire[63:0] ddram_din,      // write data (comb from tst_wdata during a burst)
     output reg [ 7:0] ddram_be,       // write byte-enable
-    input             ddram_busy,     // Avalon waitrequest: master must not change cmd while high
-    input      [63:0] ddram_dout,     // read data, valid only when ddram_dout_ready
-    input             ddram_dout_ready// read data-valid, one pulse per beat
+    input wire             ddram_busy,     // Avalon waitrequest: master must not change cmd while high
+    input wire      [63:0] ddram_dout,     // read data, valid only when ddram_dout_ready
+    input wire             ddram_dout_ready// read data-valid, one pulse per beat
 );
 
     localparam ST_IDLE=3'd0, ST_WR=3'd1, ST_RD_REQ=3'd2, ST_RD_RCV=3'd3, ST_WRB=3'd4;
@@ -75,17 +83,22 @@ module stv_vram_ddr_agent #(
             ddram_addr <= 29'd0; ddram_burstcnt <= 8'd1;
             ddram_rd <= 1'b0; ddram_we <= 1'b0; ddram_din_r <= 64'd0; ddram_be <= 8'hFF;
             tst_rdata <= 64'd0; tst_rd_valid <= 1'b0; tst_busy <= 1'b0;
+            tst_wr_done <= 1'b0; tst_wr_base <= 26'd0; tst_wr_count <= 8'd1;
+            tst_wr_last_data <= 64'd0;
         end else begin
             // defaults (re-raised inside states as needed) — matches NS objddr:121 / objld:58
             ddram_rd     <= 1'b0;
             ddram_we     <= 1'b0;
             tst_rd_valid <= 1'b0;
+            tst_wr_done  <= 1'b0;
             case (state)
                 ST_IDLE: begin
                     if (tst_wr_req) begin
                         ddram_addr <= VRAM_DDR_BASE + {3'd0, tst_addr};
                         ddram_be   <= tst_be;
                         tst_busy   <= 1'b1;
+                        tst_wr_base  <= tst_addr;
+                        tst_wr_count <= (tst_burstcnt == 8'd0) ? 8'd1 : tst_burstcnt;
                         if (tst_burstcnt <= 8'd1) begin        // single beat (backward compat)
                             ddram_din_r    <= tst_wdata;
                             ddram_burstcnt <= 8'd1;
@@ -112,6 +125,7 @@ module stv_vram_ddr_agent #(
                     ddram_we <= 1'b1;
                     if (ddram_we && !ddram_busy) begin
                         ddram_we <= 1'b0; tst_busy <= 1'b0; state <= ST_IDLE;
+                        tst_wr_last_data <= ddram_din_r; tst_wr_done <= 1'b1;
                     end
                 end
                 ST_WRB: begin                             // WRITE BURST: hold WE, one beat / !busy cycle
@@ -127,6 +141,7 @@ module stv_vram_ddr_agent #(
                     if (ddram_we && !ddram_busy) begin     // slave took ddram_din(=tst_wdata head) THIS cycle
                         if (beat == bcnt - 8'd1) begin     // last beat accepted
                             ddram_we <= 1'b0; tst_busy <= 1'b0; state <= ST_IDLE;
+                            tst_wr_last_data <= tst_wdata; tst_wr_done <= 1'b1;
                         end
                         beat <= beat + 8'd1;               // tst_wnext (comb) already popped the source
                     end

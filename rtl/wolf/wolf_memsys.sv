@@ -100,11 +100,18 @@ module wolf_memsys
   input  logic [31:0] mem_wdata,
   output logic [31:0] mem_rdata,
   output logic        mem_ack,
+  // SRT sideband (TMS34010 P0027): request qualifier, asserted WITH mem_req when
+  // DPYCTL bit 11 converts a graphics pixel access. Passed through to wolf_mem
+  // (contract there). Never asserted for the R_DMA register region by the game;
+  // wolf_mem z-guards it, so legacy hosts may leave the port unconnected.
+  input  logic        mem_srt,
 
   // Unpacked-gfx source (to external gfx ROM / SDRAM): 1 byte/pixel. 32-bit byte
   // index (wolf_dma packed-gfx offset space is 32-bit, vs Y-unit 24).
   output logic        src_req,
   output logic [31:0] src_addr,
+  output logic        src_active,
+  output logic        src_stream,
   input  logic  [7:0] src_data,
   input  logic        src_ack,
 
@@ -152,6 +159,9 @@ module wolf_memsys
   , output logic [31:0] dbg_blit_src
   , output logic [31:0] dbg_blit_wh
   , output logic [15:0] dbg_blit_cmd
+  , output logic        dbg_exec_start
+  , output logic        dbg_exec_done
+  , output logic [31:0] dbg_exec_src
   , output logic        dbg_fb_we       // blitter VRAM WRITE tap (destination side)
   , output logic        dbg_fb_ack      // write-accept handshake (count ACKED writes, not held cycles)
   , output logic [18:0] dbg_fb_addr
@@ -265,6 +275,7 @@ module wolf_memsys
     .mem_req(mem_req_m), .mem_we(mem_we), .mem_addr(mem_addr),
     .mem_size(mem_size), .mem_wdata(mem_wdata),
     .mem_rdata(mem_rdata_m), .mem_ack(mem_ack_m),
+    .mem_srt(mem_srt),
     .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
     .dma_palette(dma_palette),
     .inputs(inputs),
@@ -316,11 +327,13 @@ module wolf_memsys
   assign dbg_vram_cst = 3'd0;   // no VRAM-SDRAM C-lane drain FSM to report in this config
 `endif
 
-  wolf_dma u_dma (
+  wolf_dma #(.TIMED_IRQ_PUMP(1'b1), .DRAIN_QUEUED_ON_STOP(1'b1)) u_dma (
     .clk(clk), .rst(rst),
     .reg_we(dma_reg_we), .reg_addr(dma_reg_addr),
     .reg_wdata(dma_reg_wdata), .reg_rdata(dma_reg_rdata),
-    .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
+    .src_req(src_req), .src_addr(src_addr), .src_active(src_active),
+    .src_stream(src_stream),
+    .src_data(src_data), .src_ack(src_ack),
     .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
     .fb_ack(dma_fb_ack),   // SDRAM: wolf_mem.fb_ack (blitter self-paces); BRAM: 1'b1
     .wr_busy(dma_wr_busy), // blit "done" waits for the write path to commit (not just accept)
@@ -329,6 +342,7 @@ module wolf_memsys
 `ifdef DIAG_FLIP
     , .dbg_blit_trig(dbg_blit_trig), .dbg_blit_src(dbg_blit_src)
     , .dbg_blit_wh(dbg_blit_wh), .dbg_blit_cmd(dbg_blit_cmd)
+    , .dbg_exec_start(dbg_exec_start), .dbg_exec_done(dbg_exec_done), .dbg_exec_src(dbg_exec_src)
 `endif
   );
 `ifdef DIAG_FLIP

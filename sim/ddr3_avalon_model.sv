@@ -27,27 +27,27 @@ module ddr3_avalon_model #(
     parameter integer INIT_MEM = 1,        // disable when a testbench supplies its own pattern
     parameter integer CFG_W = 8            // widen in focused tests that outlast production guards
 )(
-    input             clk,
-    input             rst,             // models f2sdram_safe_terminator draining/reset on sdram_por
+    input wire             clk,
+    input wire             rst,             // models f2sdram_safe_terminator draining/reset on sdram_por
     // ---- Avalon slave (faces the agent's master) ----
-    input      [28:0] addr,
-    input      [ 7:0] burstcnt,
-    input             rd,
-    input             we,
-    input      [63:0] din,
-    input      [ 7:0] be,
+    input wire      [28:0] addr,
+    input wire      [ 7:0] burstcnt,
+    input wire             rd,
+    input wire             we,
+    input wire      [63:0] din,
+    input wire      [ 7:0] be,
     output reg        busy,
     output reg [63:0] dout,
     output reg        dout_ready,
     // ---- runtime config + violation counter ----
-    input      [CFG_W-1:0] cfg_busy,         // backpressure cycles per transaction (>=1)
-    input      [ 7:0] cfg_rlat,             // read first-word latency
+    input wire      [CFG_W-1:0] cfg_busy,         // backpressure cycles per transaction (>=1)
+    input wire      [ 7:0] cfg_rlat,             // read first-word latency
     // FAITHFULNESS: the real HPS f2sdram is NOT a gapless full-length-burst slave. cfg_maxburst
     // models a controller that only returns min(burstcnt,maxburst) beats per read (NS used 32-
     // beat bursts on HW; a longer burst may under-deliver). cfg_gapevery inserts a DOUT_READY gap
     // every N beats (refresh / bank management). Both default 0 = old gapless behavior.
-    input      [ 7:0] cfg_maxburst,         // 0 = unlimited; else cap beats-returned to this
-    input      [ 7:0] cfg_gapevery,         // 0 = no gaps; else 1 idle DOUT_READY cycle every N beats
+    input wire      [ 7:0] cfg_maxburst,         // 0 = unlimited; else cap beats-returned to this
+    input wire      [ 7:0] cfg_gapevery,         // 0 = no gaps; else 1 idle DOUT_READY cycle every N beats
     // FAITHFULNESS (write side): the real HPS f2h_sdram1 is NOT guaranteed to honor per-byte
     // write-enables (BE) on a SINGLE-BEAT burst — some Avalon f2sdram bridges only apply BE on
     // full-width/multi-beat transfers and write the WHOLE 64-bit din on a 1-beat masked write.
@@ -55,14 +55,14 @@ module ddr3_avalon_model #(
     // = the BE-honoring behavior a correct DDR would give. This is the write-side twin of
     // cfg_maxburst: a charitable BE-honoring oracle passes sim then paints the cab white/purple
     // (masked lane writes clobber their 3 neighbor entries in the shared beat).
-    input             cfg_ignore_be,         // 0 = honor BE (correct DDR); 1 = write full din (BE dropped)
+    input wire             cfg_ignore_be,         // 0 = honor BE (correct DDR); 1 = write full din (BE dropped)
     // FAITHFULNESS (posted writes): the real f2h_sdram1 ACCEPTS a write before the data is committed to
     // DRAM, so a READ issued shortly after (a separate transaction to the same beat) can return STALE
     // data. cfg_write_lat=N holds each accepted write "in flight" (not yet in mem) until the NEXT write
     // accepts (flush) or N cycles elapse (backstop) — a read in between sees the pre-write value. This
     // is the exact hazard that failed the cab VRAM self-test: a per-entry read-modify-write re-reads
     // the beat for the next entry and gets the neighbor's stale value. Default 0 = commit-on-accept.
-    input      [CFG_W-1:0] cfg_write_lat,
+    input wire      [CFG_W-1:0] cfg_write_lat,
     output reg [31:0] err_count
 );
     localparam integer WORDS = (1<<SW);
@@ -185,6 +185,15 @@ module ddr3_avalon_model #(
             end
             M_RACC: begin                            // busy==0 -> master (RD && !busy) accepts, drops RD
                 chk_stable_rd;
+                // An exact single-beat readback is the ordered publication primitive used by the
+                // VRAM scan fence. The bridge may post a write relative to unrelated/burst reads,
+                // but a RAW access to that same beat must retire the write before returning data.
+                // Completion therefore remains meaningful when old and new data are numerically equal.
+                if (cB <= 8'd1 && pw_v && (pw_i == (cA - BASE))) begin
+                    for (i=0;i<8;i=i+1)
+                        if (cfg_ignore_be || pw_be[i]) mem[pw_i][8*i +: 8] <= pw_d[8*i +: 8];
+                    pw_v <= 1'b0;
+                end
                 // beats returned = min(burstcnt, cfg_maxburst) -- a real bridge with a max burst
                 // UNDER-DELIVERS a longer request (the exact silicon behavior my gapless model missed).
                 aidx <= cA - BASE;

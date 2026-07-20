@@ -282,6 +282,27 @@ wire [7:0] ov_r, ov_g, ov_b; wire ov_hs, ov_vs, ov_hb, ov_vb, ov_de;
     `define DIAG_BOOT
   `endif
 `endif
+// DIAG_ILLEGAL freezes the first opcode the TMS34010 decoder rejects.
+`ifdef DIAG_ILLEGAL
+  `ifndef DIAG_BOOT
+    `define DIAG_BOOT
+  `endif
+`endif
+// DIAG_SRT: SRT (shift-register-transfer) sideband counters — latches/transfers per
+// frame + sticky bit11-seen. Rows computed in wolf_top's DIAG_SRT arm; rides the
+// same boot overlay.
+`ifdef DIAG_SRT
+  `ifndef DIAG_BOOT
+    `define DIAG_BOOT
+  `endif
+`endif
+// The Hangtime backdrop ledger reuses the existing DIAG_FLIP tap bundle and
+// boot overlay, but selects its own counters inside wolf_top.
+`ifdef DIAG_BACKDROP
+  `ifndef DIAG_FLIP
+    `define DIAG_FLIP
+  `endif
+`endif
 // DIAG_FLIP (blit-busy vs DPYSTRT-flip race) rides the DIAG_BOOT overlay too — auto-enable it.
 `ifdef DIAG_FLIP
   `ifndef DIAG_BOOT
@@ -860,7 +881,11 @@ smashtv_diag2_overlay u_diag2 (
 	//   row2 = words ACCEPTED into the yunit_top FIFO / 16  (0 on HW = FIFO got nothing)
 	//   row3 = {rst_during_dl, 0, emu remap-FSM emit count} — 8xxxxxxx=(b) reset froze FIFO,
 	//          000xxxxx>0=FSM fired (wiring break if row2 still 0), 00000000=(a) FSM never fired
-`ifdef DIAG_GFX
+`ifdef DIAG_ILLEGAL
+	// First illegal decode: exact opcode address, opcode word, and already-advanced PC.
+	.culprit_instr(dbg_culprit_instr),
+	.derail_pc(dbg_derail_pc),
+`elsif DIAG_GFX
 	// gfx-DDR3 pipeline audit variant: row2 = gfx bytes pushed >>10 (full download shows
 	// 0x5000); row3 = {ioctl index seen (expect 01), DDR3 byte-writes >>10 (full = 0x5000,
 	// same as row2 when nothing dropped), blitter reads low nibble, cgfx reads low nibble
@@ -870,6 +895,12 @@ smashtv_diag2_overlay u_diag2 (
 `elsif DIAG_FLIP
 	// FLIP-race: row2 = {13'd0, raced_sticky, busy_ever, blit_busy_now};
 	//   row3 = busy_total (free-running blit_busy-high cycle count; 00000000 = blit_busy STUCK LOW).
+	.culprit_instr(dbg_culprit_instr),
+	.derail_pc(dbg_derail_pc),
+`elsif DIAG_SRT
+	// SRT sideband: row1 = {latches_last_frame, transfers_last_frame} (DIRQ expectation
+	// 0001|007F); row2 = {14'd0, srt_seen_sticky (bit11-seen proxy), srt_now};
+	// row3 = {latch_total, transfer_total}. Computed in wolf_top's DIAG_SRT arm.
 	.culprit_instr(dbg_culprit_instr),
 	.derail_pc(dbg_derail_pc),
 `else
