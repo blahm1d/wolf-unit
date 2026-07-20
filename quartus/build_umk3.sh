@@ -3,6 +3,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUTNAME="${OUTNAME:-Arcade-UMK3_SRT_ERASE}"
+MRA="${MRA:-$ROOT/releases/Arcade-UMK3_SRT_ERASE.mra}"
+export OUTNAME MRA
 DMA_DGO_LOG="$ROOT/sim/build/tb_wolf_dma_dgo_semantics.release.log"
 DMA_RESTART_LOG="$ROOT/sim/build/tb_wolf_dma_dgo_queued_restart.release.log"
 DMA_MATRIX_LOG="$ROOT/sim/build/wolf_dma_matrix.release.log"
@@ -11,6 +14,10 @@ DMA_FIGHT_LOG="$ROOT/sim/build/tb_wolf_peak_fight_budget.release.log"
 DMA_ATTRACT_LOG="$ROOT/sim/build/tb_wolf_peak_attract_budget.release.log"
 DMA_BIO_LOG="$ROOT/sim/build/tb_wolf_peak_bio_budget.release.log"
 VRAM_ABA_LOG="$ROOT/sim/build/wolf_vram_aba_partial.release.log"
+SRT2_LOG="$ROOT/sim/build/tb_wolf_srt2_contract.release.log"
+SRT_XDIFF_LOG="$ROOT/sim/build/tb_wolf_srt2_xdiff.release.log"
+SRT_DLANE_LOG="$ROOT/sim/build/tb_wolf_vram_srt_dlane.release.log"
+SRT_MEM_LOG="$ROOT/sim/build/tb_wolf_mem_srt_units.release.log"
 
 # A release entry point must not inherit diagnostics or unrelated feature defines.
 unset SV2V_EXTRA
@@ -28,6 +35,7 @@ rm -f "$RELEASE_MARKER" "$ROOT/sim/build/gfxdl_e2e/gate.pass" \
       "$ROOT/sim/build/ddr3_contention/control.log" \
       "$DMA_DGO_LOG" "$DMA_RESTART_LOG" "$DMA_MATRIX_LOG" "$DMA_REALGFX_LOG" \
       "$DMA_FIGHT_LOG" "$DMA_ATTRACT_LOG" "$DMA_BIO_LOG" "$VRAM_ABA_LOG" \
+      "$SRT2_LOG" "$SRT_XDIFF_LOG" "$SRT_DLANE_LOG" "$SRT_MEM_LOG" \
       "$ROOT/sim/build/tb_wolf_boot_extrom_rate.vsim.log" "$GATE_HASH"
 : > "$RELEASE_MARKER"
 bash "$ROOT/quartus/hash_build_inputs.sh" write-source "$GATE_HASH"
@@ -38,6 +46,31 @@ if [ "$#" -ne 0 ]; then
 fi
 
 bash "$ROOT/quartus/check_umk3_build.sh" --manifest-only
+bash "$ROOT/sim/run_wolf_srt2_contract.sh" 2>&1 | tee "$SRT2_LOG"
+bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
+{
+  python "$ROOT/sim/golden_srt_entry_level.py"
+  for dump in vram_entries.hex scan_p0.hex scan_p1.hex; do
+    cmp "$ROOT/sim/build/srt2_tb/$dump" "$ROOT/sim/build/srt2_golden/$dump"
+  done
+  for mutation in no-srt pixel-only-copy sr512 wrong-page; do
+    if cmp -s "$ROOT/sim/build/srt2_tb/vram_entries.hex" \
+              "$ROOT/sim/build/srt2_golden_${mutation}/vram_entries.hex" && \
+       cmp -s "$ROOT/sim/build/srt2_tb/scan_p0.hex" \
+              "$ROOT/sim/build/srt2_golden_${mutation}/scan_p0.hex" && \
+       cmp -s "$ROOT/sim/build/srt2_tb/scan_p1.hex" \
+              "$ROOT/sim/build/srt2_golden_${mutation}/scan_p1.hex"; then
+      printf 'FAIL: SRT mutation %s is indistinguishable from the RTL output\n' "$mutation" >&2
+      exit 1
+    fi
+  done
+  printf 'PASS: SRT Tier-2 exact baseline; all four mutations diverge\n'
+} 2>&1 | tee "$SRT_XDIFF_LOG"
+bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
+bash "$ROOT/sim/run_wolf_vram_srt_dlane.sh" 2>&1 | tee "$SRT_DLANE_LOG"
+bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
+bash "$ROOT/sim/run_wolf_mem_srt_units.sh" 2>&1 | tee "$SRT_MEM_LOG"
+bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
 bash "$ROOT/sim/run_wolf_dcs_stub.sh"
 bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
 bash "$ROOT/sim/run_yunit_sdram_adapter_startup.sh"
@@ -81,5 +114,5 @@ bash "$ROOT/sim/run_wolf_gfxdl_full.sh"
 bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
 FRAMES=2 bash "$ROOT/sim/run_wolf_ddr3_contention.sh"
 bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH"
-bash "$ROOT/quartus/build_hw.sh" USE_DDR3_GFX=1,USE_DDR3_VRAM=1 Arcade-UMK3
+bash "$ROOT/quartus/build_hw.sh" USE_DDR3_GFX=1,USE_DDR3_VRAM=1 "$OUTNAME"
 bash "$ROOT/quartus/check_umk3_build.sh"

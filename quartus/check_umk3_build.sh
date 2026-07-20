@@ -2,9 +2,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUTNAME="${OUTNAME:-Arcade-UMK3_Q256_SCANFIX}"
+OUTNAME="${OUTNAME:-Arcade-UMK3_SRT_ERASE}"
 QOUT="${QOUT:-output_files/q256_scanfix}"
-MRA="${MRA:-$ROOT/releases/Arcade-UMK3_Q256_SCANFIX.mra}"
+MRA="${MRA:-$ROOT/releases/Arcade-UMK3_SRT_ERASE.mra}"
 CORE="$ROOT/build_syn/smashtv_core.v"
 RBF="$ROOT/releases/$OUTNAME.rbf"
 RAW_RBF="$ROOT/$QOUT/Arcade-SmashTV.rbf"
@@ -34,6 +34,10 @@ DMA_FIGHT_LOG="$ROOT/sim/build/tb_wolf_peak_fight_budget.release.log"
 DMA_ATTRACT_LOG="$ROOT/sim/build/tb_wolf_peak_attract_budget.release.log"
 DMA_BIO_LOG="$ROOT/sim/build/tb_wolf_peak_bio_budget.release.log"
 VRAM_ABA_LOG="$ROOT/sim/build/wolf_vram_aba_partial.release.log"
+SRT2_LOG="$ROOT/sim/build/tb_wolf_srt2_contract.release.log"
+SRT_XDIFF_LOG="$ROOT/sim/build/tb_wolf_srt2_xdiff.release.log"
+SRT_DLANE_LOG="$ROOT/sim/build/tb_wolf_vram_srt_dlane.release.log"
+SRT_MEM_LOG="$ROOT/sim/build/tb_wolf_mem_srt_units.release.log"
 
 fail() {
   printf 'FAIL: %s\n' "$1" >&2
@@ -47,11 +51,12 @@ MODE="${1:-full}"
 
 [ -f "$MRA" ] || fail "release MRA is missing"
 command -v python >/dev/null 2>&1 || fail "python is required for strict MRA validation"
-python - "$MRA" <<'PY' || exit 1
+python - "$MRA" "$OUTNAME" <<'PY' || exit 1
 import sys
 import xml.etree.ElementTree as ET
 
 path = sys.argv[1]
+expected_rbf = sys.argv[2]
 try:
     root = ET.parse(path).getroot()
 except Exception as exc:
@@ -62,8 +67,8 @@ indexes = sorted(int(node.attrib["index"]) for node in root.findall("rom"))
 if indexes != [0, 1, 2]:
     print(f"FAIL: expected MRA ROM indexes [0, 1, 2], found {indexes}", file=sys.stderr)
     raise SystemExit(1)
-if root.findtext("rbf") != "Arcade-UMK3_Q256_SCANFIX":
-    print("FAIL: MRA rbf name must be Arcade-UMK3_Q256_SCANFIX", file=sys.stderr)
+if root.findtext("rbf") != expected_rbf:
+    print(f"FAIL: MRA rbf name must be {expected_rbf}", file=sys.stderr)
     raise SystemExit(1)
 
 expected = {
@@ -116,7 +121,7 @@ if [ "$MODE" = "--manifest-only" ]; then
 fi
 
 [ -f "$CORE" ] || fail "generated core is missing"
-grep -Eq '^[[:space:]]*wolf_gfx_ddr_top[[:space:]]+u_gfxddr[[:space:]]*\(' "$CORE" || \
+grep -Eq '^[[:space:]]*wolf_gfx_ddr_top.*[[:space:]]u_gfxddr[[:space:]]*\(' "$CORE" || \
   fail "generated core has no active wolf_gfx_ddr_top u_gfxddr instance"
 grep -Eq '^[[:space:]]*stv_vram_ddr_top[[:space:]]*#\(' "$CORE" || \
   fail "generated core has no active parameterized stv_vram_ddr_top instance"
@@ -187,6 +192,18 @@ grep -Fq 'WRITE ORACLE: blits=28 writes=122037 fnv64=d6dd9e257ca4d44b' "$DMA_BIO
 [ -s "$VRAM_ABA_LOG" ] || fail "framebuffer A/B/A hazard log is missing or empty"
 grep -Fq 'GATE: PASS -- forward and guard each cover the posted tail' "$VRAM_ABA_LOG" || \
   fail "framebuffer posted-write A/B/A oracle did not pass"
+[ -s "$SRT2_LOG" ] || fail "SRT Tier-2 integration log is missing or empty"
+grep -Fq 'SRT2 TB: PASS' "$SRT2_LOG" || \
+  fail "SRT Tier-2 integration gate did not pass"
+[ -s "$SRT_XDIFF_LOG" ] || fail "SRT Tier-2 cross-diff log is missing or empty"
+grep -Fq 'PASS: SRT Tier-2 exact baseline; all four mutations diverge' "$SRT_XDIFF_LOG" || \
+  fail "SRT Tier-2 output did not match the blind golden or a mutation survived"
+[ -s "$SRT_DLANE_LOG" ] || fail "SRT DDR D-lane log is missing or empty"
+grep -Fq 'GATE: PASS -- D-lane unit oracles green; both mutants killed' "$SRT_DLANE_LOG" || \
+  fail "SRT DDR D-lane gate did not pass"
+[ -s "$SRT_MEM_LOG" ] || fail "SRT alternate-memory log is missing or empty"
+grep -Fq 'GATE: PASS -- both non-DDR3 SRT backends' "$SRT_MEM_LOG" || \
+  fail "SRT alternate-memory gate did not pass"
 [ -s "$ADAPTER_LOG" ] || fail "SDRAM startup-adapter gate log is missing or empty"
 grep -Fq 'PASS: tb_yunit_sdram_adapter_startup' "$ADAPTER_LOG" || \
   fail "SDRAM startup-adapter gate did not pass cleanly"
@@ -231,6 +248,10 @@ grep -Fq 'RESULT: PASS' "$CONTROL_LOG" || \
 [ "$DMA_ATTRACT_LOG" -nt "$RELEASE_MARKER" ] || fail "DMA attract budget predates this release run"
 [ "$DMA_BIO_LOG" -nt "$RELEASE_MARKER" ] || fail "DMA biography budget predates this release run"
 [ "$VRAM_ABA_LOG" -nt "$RELEASE_MARKER" ] || fail "framebuffer A/B/A gate predates this release run"
+[ "$SRT2_LOG" -nt "$RELEASE_MARKER" ] || fail "SRT Tier-2 gate predates this release run"
+[ "$SRT_XDIFF_LOG" -nt "$RELEASE_MARKER" ] || fail "SRT cross-diff predates this release run"
+[ "$SRT_DLANE_LOG" -nt "$RELEASE_MARKER" ] || fail "SRT DDR D-lane gate predates this release run"
+[ "$SRT_MEM_LOG" -nt "$RELEASE_MARKER" ] || fail "SRT alternate-memory gate predates this release run"
 [ "$ADAPTER_LOG" -nt "$RELEASE_MARKER" ] || fail "SDRAM startup gate predates this release run"
 [ "$VRAM_LOG" -nt "$RELEASE_MARKER" ] || fail "DDR3 VRAM gate predates this release run"
 [ "$VIDEO_DDR_LOG" -nt "$RELEASE_MARKER" ] || fail "Wolf DDR page-flip gate predates this release run"
@@ -253,6 +274,10 @@ bash "$ROOT/quartus/hash_build_inputs.sh" check-source "$GATE_HASH" || \
 [ "$RUN_MARKER" -nt "$DMA_ATTRACT_LOG" ] || fail "hardware build did not follow the DMA attract budget"
 [ "$RUN_MARKER" -nt "$DMA_BIO_LOG" ] || fail "hardware build did not follow the DMA biography budget"
 [ "$RUN_MARKER" -nt "$VRAM_ABA_LOG" ] || fail "hardware build did not follow the framebuffer A/B/A gate"
+[ "$RUN_MARKER" -nt "$SRT2_LOG" ] || fail "hardware build did not follow the SRT Tier-2 gate"
+[ "$RUN_MARKER" -nt "$SRT_XDIFF_LOG" ] || fail "hardware build did not follow the SRT cross-diff"
+[ "$RUN_MARKER" -nt "$SRT_DLANE_LOG" ] || fail "hardware build did not follow the SRT DDR D-lane gate"
+[ "$RUN_MARKER" -nt "$SRT_MEM_LOG" ] || fail "hardware build did not follow the SRT alternate-memory gate"
 [ "$RUN_MARKER" -nt "$ADAPTER_LOG" ] || fail "hardware build did not follow the SDRAM startup gate"
 [ "$RUN_MARKER" -nt "$VRAM_LOG" ] || fail "hardware build did not follow the DDR3 VRAM gate"
 [ "$RUN_MARKER" -nt "$VIDEO_DDR_LOG" ] || fail "hardware build did not follow the Wolf DDR page-flip gate"
@@ -284,6 +309,15 @@ grep -Fq -- '--verilog_macro=USE_DDR3_GFX=1' "$MAP_LOG" || \
   fail "Quartus map log does not record USE_DDR3_GFX=1"
 grep -Fq -- '--verilog_macro=USE_DDR3_VRAM=1' "$MAP_LOG" || \
   fail "Quartus map log does not record USE_DDR3_VRAM=1"
+if grep -Fq -- '--verilog_macro=NBA_HANGTIME' "$MAP_LOG"; then
+  fail "UMK3 map log unexpectedly records NBA_HANGTIME"
+fi
+if grep -Fq -- '--verilog_macro=RAMPAGE_WT' "$MAP_LOG"; then
+  fail "UMK3 map log unexpectedly records RAMPAGE_WT"
+fi
+if grep -Eq -- '--verilog_macro=DIAG_[A-Za-z0-9_]+' "$MAP_LOG"; then
+  fail "UMK3 map log unexpectedly records a diagnostic overlay macro"
+fi
 grep -Fq 'Analysis & Synthesis was successful. 0 errors' "$MAP_LOG" || fail "Quartus map did not pass"
 grep -Fq 'Fitter was successful. 0 errors' "$FIT_LOG" || fail "Quartus fit did not pass"
 grep -Fq 'Timing Analyzer was successful. 0 errors' "$STA_LOG" || fail "TimeQuest did not pass"

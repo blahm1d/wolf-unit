@@ -16,6 +16,7 @@ list_source_inputs() {
     "$ROOT/Arcade-SmashTV.qsf" "$ROOT/Arcade-SmashTV.qpf" "$ROOT/files.qip" \
     "$ROOT/Arcade-SmashTV.sv" \
     "$ROOT/releases/Ultimate Mortal Kombat 3.mra" \
+    "$ROOT/releases/Arcade-UMK3_SRT_ERASE.mra" \
     "$ROOT/sim/ddr3_avalon_model.sv" "$ROOT/sim/make_wolf_gfx_linear_hex.py" \
     "$ROOT/sim/run_ddr3.sh" "$ROOT/sim/tb_vram_ddr_loopback.sv" \
     "$ROOT/sim/tb_vram_ddr_xdiff.sv" \
@@ -34,6 +35,7 @@ list_source_inputs() {
     "$ROOT/sim/run_questa_wolf_boot_extrom_rate.sh" \
     "$ROOT/sim/tb_wolf_boot_extrom_rate.sv" "$ROOT/sim/sdram_model.sv" \
     "$ROOT/sim/make_maindata_hex.py" "$ROOT/sim/build/umk3_maindata.hex" \
+    "$ROOT/sim/build/umk3_gfx.hex" "$ROOT/sim/build/umk3_gfx_linear.bin" \
     "$ROOT/../mame-gospel/trace/umk3_main_pc.ref" \
     "$ROOT/sim/run_yunit_sdram_adapter_startup.sh" \
     "$ROOT/sim/tb_yunit_sdram_adapter_startup.sv" \
@@ -52,6 +54,11 @@ list_source_inputs() {
     "$ROOT/sim/traces/umk3_peak_attract_regs.txt" \
     "$ROOT/sim/traces/umk3_peak_bio_regs.txt" \
     "$ROOT/sim/run_wolf_vram_aba_partial.sh" "$ROOT/sim/tb_wolf_vram_aba_partial.sv"
+  printf '%s\0' \
+    "$ROOT/sim/golden_srt_entry_level.py" \
+    "$ROOT/sim/run_wolf_srt2_contract.sh" "$ROOT/sim/tb_wolf_srt2_contract.sv" \
+    "$ROOT/sim/run_wolf_vram_srt_dlane.sh" "$ROOT/sim/tb_wolf_vram_srt_dlane.sv" \
+    "$ROOT/sim/run_wolf_mem_srt_units.sh" "$ROOT/sim/tb_wolf_mem_srt_units.sv"
 }
 
 list_inputs() {
