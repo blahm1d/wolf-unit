@@ -161,6 +161,8 @@ assign SDRAM_CLK = clk_sdram;
 localparam CONF_STR = {
 	`ifdef NBA_HANGTIME
 	"A.NBA Hangtime;;",
+	`elsif RAMPAGE_WT
+	"A.Rampage World Tour;;",
 	`else
 	"A.UMK3;;",
 	`endif
@@ -182,6 +184,11 @@ localparam CONF_STR = {
 	"R0,Reset;",
 	`ifdef NBA_HANGTIME
 	"J1,Turbo,Shoot / Block,Pass / Steal,Start,Coin;",
+	"jn,A,X,Y,Start,Select;",
+	`elsif RAMPAGE_WT
+	// Order matches the staged MRA <buttons names="Jump,Punch,Kick,Start,Coin">
+	// (MRA-NOTES.md): joystick[4]=Jump(B1) [5]=Punch(B2) [6]=Kick(B3).
+	"J1,Jump,Punch,Kick,Start,Coin;",
 	"jn,A,X,Y,Start,Select;",
 	`else
 	"J1,High Punch,Low Punch,Block,High Kick,Low Kick,Run,Start,Coin;",
@@ -553,6 +560,56 @@ wire [15:0] in2 = ~in2_active;
 // changes the cabinet bit for four-player operation.
 wire [15:0] dsw_base = status[12] ? 16'h7FFD : 16'h7F7D;
 wire [15:0] dsw = test_switch ? (dsw_base & ~16'h0001) : dsw_base;
+`elsif RAMPAGE_WT
+// Rampage World Tour gospel: mame-gospel/midway/midwunit.cpp
+// INPUT_PORTS_START(rmpgwt):437-527 (D:/deck/fpga/rampageworldtour/DRIVER-SPEC.md §4).
+// 3 players x 3 buttons, ACTIVE-LOW. IN0: [3:0]=P1 U/D/L/R, [4]=P1 Punch(BUTTON2),
+// [5]=P1 Kick(BUTTON3), [6]=P1 Jump(BUTTON1), [7] unused; P2 mirrors on [14:8],
+// [15] unused. IN1: P3 same layout on [6:0], [15:7] unused (0xff80 -> read 1s).
+// CONF_STR "J1,Jump,Punch,Kick,Start,Coin" puts Jump/Punch/Kick at joystick[4]/[5]/[6],
+// Start=[7], Coin=[8] (framework: buttons start at bit4 in J1-list order) — the MRA
+// buttons element assumes exactly this wiring (MRA-NOTES.md): B1(Jump)->io bit6,
+// B2(Punch)->io bit4, B3(Kick)->io bit5.
+wire p1_up=joystick_0[3], p1_dn=joystick_0[2], p1_lf=joystick_0[1], p1_rt=joystick_0[0];
+wire p1_jump=joystick_0[4], p1_punch=joystick_0[5], p1_kick=joystick_0[6];
+wire p1_start=joystick_0[7], p1_coin=joystick_0[8];
+wire p2_up=joystick_1[3], p2_dn=joystick_1[2], p2_lf=joystick_1[1], p2_rt=joystick_1[0];
+wire p2_jump=joystick_1[4], p2_punch=joystick_1[5], p2_kick=joystick_1[6];
+wire p2_start=joystick_1[7], p2_coin=joystick_1[8];
+wire p3_up=joystick_2[3], p3_dn=joystick_2[2], p3_lf=joystick_2[1], p3_rt=joystick_2[0];
+wire p3_jump=joystick_2[4], p3_punch=joystick_2[5], p3_kick=joystick_2[6];
+wire p3_start=joystick_2[7], p3_coin=joystick_2[8];
+
+wire [15:0] in0 = ~{1'b0, p2_jump, p2_kick, p2_punch, p2_rt, p2_lf, p2_dn, p2_up,
+                    1'b0, p1_jump, p1_kick, p1_punch, p1_rt, p1_lf, p1_dn, p1_up};
+wire [15:0] in1 = ~{9'd0, p3_jump, p3_kick, p3_punch, p3_rt, p3_lf, p3_dn, p3_up};
+wire test_switch    = status[8];
+wire service_credit = status[9]  | (test_switch & p1_start);
+wire vol_down       = status[10] | (test_switch & p1_dn);
+wire vol_up         = status[11] | (test_switch & p1_up);
+// IN2 (midwunit.cpp:511-526): COIN1/2=bits0-1, START1=bit2, TILT=bit3, SERVICE
+// (test toggle)=bit4, START2=bit5, SERVICE1(credit)=bit6, COIN3/4=bits7-8,
+// START3=bit9, START4=bit10 (harness has 4 slots; only 3 players wired), VOL-=11,
+// VOL+=12, INTERLOCK=13, BILL1=15. Same bit positions as the Hangtime harness.
+wire [15:0] in2_active =
+	(p1_coin        ? 16'h0001 : 16'h0000) |
+	(p2_coin        ? 16'h0002 : 16'h0000) |
+	(p1_start       ? 16'h0004 : 16'h0000) |
+	(p2_start       ? 16'h0020 : 16'h0000) |
+	(service_credit ? 16'h0040 : 16'h0000) |
+	(p3_coin        ? 16'h0080 : 16'h0000) |
+	(p3_start       ? 16'h0200 : 16'h0000) |
+	(vol_down       ? 16'h0800 : 16'h0000) |
+	(vol_up         ? 16'h1000 : 16'h0000);
+wire [15:0] in2 = ~in2_active;
+// DSW live idle value, per-field gospel defaults OR'd with the active-low
+// IPT_UNUSED bits (an inactive active-low input READS 1), midwunit.cpp:466-508:
+//   CoinageSource=CMOS(bit0=0) | Coinage=USA-1(0x003E) | Counters=Two(bit6=0)
+//   | UNUSED bit7(0x0080) | BillValidator=Off(0x0100) | UNUSED bit9(0x0200)
+//   | PowerupTest=Off(bit10=0) | UNUSED bits14:11(0x7800) | TestSwitch=Off(0x8000)
+//   = 0xFBBE.  NOTE: Test Switch is DSW bit 15 here (openice/hangtime-family
+// layout), NOT bit 0 as on mk3 — the donor-audit point from MRA-NOTES.md §4.
+wire [15:0] dsw = test_switch ? (16'hFBBE & ~16'h8000) : 16'hFBBE;
 `else
 // UMK3 gospel:
 // mame-gospel/midway/midwunit.cpp INPUT_PORTS_START(mk3):136-215 (umk3 shares the "mk3"
@@ -790,6 +847,13 @@ assign {ov_r,ov_g,ov_b,ov_hs,ov_vs,ov_hb,ov_vb,ov_de} = '0;
 `ifdef NBA_HANGTIME
 localparam logic [127:0] GAME_PIC_RESPONSE =
 	128'h0000_4A0E_A018_4580_0614_C3B2_0301_8444; // accepted game-528 dev PIC
+`elsif RAMPAGE_WT
+// rmpgwt = wunit_picemu serial 465 (midwunit.cpp:1767; dump 465_rampage_wt.u64).
+// 16-byte table captured live from MAME 0.280 (two fresh-NVRAM runs byte-identical):
+// idx0..F = 5B 08 03 10 10 41 0D D7 61 7F 19 25 CD 69 09 8C, byte0 in [7:0].
+// Gospel: D:/deck/fpga/rampageworldtour/gospel/rmpgwt_pic_response_table.txt.
+localparam logic [127:0] GAME_PIC_RESPONSE =
+	128'h8C09_69CD_2519_7F61_D70D_4110_1003_085B; // captured RWT 465 picemu
 `else
 localparam logic [127:0] GAME_PIC_RESPONSE =
 	128'h2B1E_4A0E_0217_6C60_B408_2509_DB01_9AF6; // captured UMK3 PIC

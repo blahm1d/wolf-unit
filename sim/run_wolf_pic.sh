@@ -19,6 +19,12 @@ OUT=sim/build/tb_wolf_pic.vvp
 LOG=sim/build/tb_wolf_pic.log
 mkdir -p sim/build
 
+# T5 input: regenerate the RWT captured-exchange event list from the gospel
+# (fails loudly if the exchange shape is not the captured 37W/17R).
+RWT_GOSPEL="${RWT_PIC_GOSPEL:-D:/deck/fpga/rampageworldtour/gospel/rmpgwt_pic_exchange_run1.txt}"
+python sim/make_rwt_pic_events.py "$RWT_GOSPEL" sim/build/rwt_pic_events.txt \
+  || { echo "FATAL: make_rwt_pic_events.py failed"; exit 1; }
+
 $IVERILOG -g2012 -o "$OUT" rtl/wolf/wolf_pic.sv sim/tb_wolf_pic.sv \
   || { echo "FATAL: iverilog compile failed"; exit 1; }
 
