@@ -47,7 +47,8 @@ module tms34010_io_regs
   input  wire logic                  we,       // 1 = write, 0 = read
   input  wire logic [ADDR_WIDTH-1:0] addr,     // full 32-bit bit-address
   input  wire logic [FIELD_SIZE_WIDTH-1:0] size,// field width in bits
-  input  wire logic [15:0]           wdata,
+  input  wire logic [DATA_WIDTH-1:0] wdata,    // full field (low 16 for contained
+                                               // writes; hi bits span into idx+1)
 
   // Pixel-clock ENABLE for the video-timing counters (u_video). Threaded from
   // the emu (Arcade-SmashTV.sv ce_pix = 96 MHz / 12 = 8 MHz) through the core.
@@ -175,17 +176,39 @@ module tms34010_io_regs
                : field_contained ? (selected_rdata >> addr[3:0])
                : selected_rdata;
 
-  // I/O locations use bit-addressed field semantics for fields wholly within
-  // one 16-bit register. Wolf-unit code relies on a one-bit store to INTENB+1
-  // to set X1E without changing the other enables. Cross-register I/O fields
-  // retain the legacy one-register behavior and are not implemented here.
-  logic [15:0] io_write_mask;
-  logic [15:0] io_write_data;
+  // I/O locations use bit-addressed field semantics. A field wholly within one
+  // 16-bit register uses the contained path (Wolf-unit code relies on a one-bit
+  // store to INTENB+1 to set X1E without disturbing the other enables). A field
+  // whose bits CROSS the 16-bit boundary (FS>16, or an unaligned field with
+  // addr[3:0]+size>16) writes io_reg[idx] (its low bits) AND io_reg[idx+1] (its
+  // high bits). This single-boundary span is exactly what the Wolf CRTC init
+  // needs: HESYNC..VTOTAL are programmed by an FS=32, register-aligned block
+  // copy (SETF 20h; MOVE *B0+,*B2+ to C0000000+), so each 32-bit store must land
+  // two adjacent 16-bit IO registers (1988 UG §6 bit-addressed I/O field
+  // semantics; MOVE field size 1..32). A >2-register field (offset+size>32) is
+  // still not implemented (unused by the Wolf title set).
+  logic        io_span;                 // field crosses idx -> idx+1
+  logic [5:0]  io_lo_bits;              // field bits landing in io_reg[idx] (1..16)
+  logic [15:0] io_write_mask, io_write_data;   // -> io_reg[idx]
+  logic [15:0] io_hi_mask,    io_hi_data;      // -> io_reg[idx+1] (span only)
   always_comb begin
-    io_write_mask = 16'hFFFF;
-    if (field_contained)
-      io_write_mask = (17'h1FFFF >> (17 - size)) << addr[3:0];
-    io_write_data = field_contained ? (wdata << addr[3:0]) : wdata;
+    io_lo_bits = 6'd16 - {2'b00, addr[3:0]};
+    // Restrict spanning to FS>16 fields (the CRTC block copy). Fields of size<=16
+    // — contained OR unaligned boundary-crossing — keep their exact prior behavior,
+    // so no UMK3/Wolf IO write changes (UMK3 issues only <=16-bit IO writes).
+    io_span = is_io
+            && (size > FIELD_SIZE_WIDTH'(16))
+            && (({2'b00, addr[3:0]} + size) <= FIELD_SIZE_WIDTH'(32));
+    // low register (io_reg[idx])
+    io_write_mask = field_contained ? ((17'h1FFFF >> (17 - size)) << addr[3:0])
+                  : io_span         ? (16'hFFFF << addr[3:0])
+                  :                    16'hFFFF;
+    io_write_data = (field_contained || io_span) ? 16'(wdata[15:0] << addr[3:0])
+                                                 :  wdata[15:0];
+    // high register (io_reg[idx+1]): the (size-io_lo_bits) field bits above the
+    // boundary, right-justified at bit 0.
+    io_hi_mask = io_span ? (16'hFFFF >> (6'd16 - (size - io_lo_bits))) : 16'h0;
+    io_hi_data = io_span ? 16'(wdata >> io_lo_bits)                    : 16'h0;
   end
 
   // Dedicated graphics taps.
@@ -213,6 +236,13 @@ module tms34010_io_regs
       if (req && we && is_io) begin
         io_reg[idx] <= (io_reg[idx] & ~io_write_mask)
                      | (io_write_data & io_write_mask);
+        // Cross-boundary span: also land the high bits in the next register.
+        // Guard idx+1 in range (idx==31 has no successor; never a CRTC target).
+        if (io_span && (idx != IO_REG_IDX_W'(IO_REG_COUNT-1))) begin
+          io_reg[idx + IO_REG_IDX_W'(1)] <=
+              (io_reg[idx + IO_REG_IDX_W'(1)] & ~io_hi_mask)
+            | (io_hi_data & io_hi_mask);
+        end
       end else if (nmi_clear) begin
         // The device automatically clears HSTCTLH.NMI when it takes the NMI
         // (1988 UG §8). A normal I/O write takes precedence (the else-if order):

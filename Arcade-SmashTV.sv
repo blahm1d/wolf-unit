@@ -167,7 +167,7 @@ localparam CONF_STR = {
 	"A.UMK3;;",
 	`endif
 	"O1,Aspect Ratio,4:3,16:9;",
-	"OA,Direct Video,Off,On;",
+	"O3,Direct Video,Off,On;",
 	`ifdef DCS_ONLY_TEST
 	"O2,DCS Test Audio,DCS,Tone;",
 	`endif
@@ -351,6 +351,9 @@ wire       av_hb = !dcs_v_visible;
 wire       av_vb = (dcs_v_vcnt >= 9'd240);
 `else
 `ifdef DIAG_BOOT
+wire [7:0] av_r = ov_r, av_g = ov_g, av_b = ov_b;
+wire       av_hs = ov_hs, av_vs = ov_vs, av_hb = ov_hb, av_vb = ov_vb;
+`elsif DIAG_GEOM
 wire [7:0] av_r = ov_r, av_g = ov_g, av_b = ov_b;
 wire       av_hs = ov_hs, av_vs = ov_vs, av_hb = ov_hb, av_vb = ov_vb;
 `else
@@ -974,6 +977,15 @@ smashtv_diag2_overlay u_diag2 (
 	.culprit_instr(dbg_iol_wrs[19:4]), .derail_pc(dl_diag),
 `endif
 	// game video in -> overlay COMPOSITES (diag in top-left quadrant, game shows elsewhere)
+	.g_r(r), .g_g(g), .g_b(b),
+	.g_hs(hsync), .g_vs(vsync), .g_hb(hblank), .g_vb(vblank), .g_de(de),
+	.vid_r(ov_r), .vid_g(ov_g), .vid_b(ov_b),
+	.hsync(ov_hs), .vsync(ov_vs), .hblank(ov_hb), .vblank(ov_vb), .de(ov_de));
+`elsif DIAG_GEOM
+// ---- geometry instrument (+define+DIAG_GEOM): screen-as-ruler for the squished-screen
+// localization (active-width / graticule / content-extent). Self-contained: only the core raster.
+wolf_diag_geom_overlay u_diag_geom (
+	.clk(clk_sys), .ce_pix(ce_pix), .rst(reset),
 	.g_r(r), .g_g(g), .g_b(b),
 	.g_hs(hsync), .g_vs(vsync), .g_hb(hblank), .g_vb(vblank), .g_de(de),
 	.vid_r(ov_r), .vid_g(ov_g), .vid_b(ov_b),

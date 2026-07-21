@@ -2401,7 +2401,7 @@ module tms34010_core
     .we       (mem_we_int),    // the access's write intent
     .addr     (mem_addr),
     .size     (mem_size),
-    .wdata    (mem_wdata[15:0]),
+    .wdata    (mem_wdata),          // full field; io_regs spans FS>16 into idx+1
     .rdata    (io_rdata16),
     .is_io    (io_is_io),
     .psize_o  (io_psize),
