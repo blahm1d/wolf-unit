@@ -56,6 +56,7 @@ module wolf_top
                                   // holds RESET high across the download -> the black-screen root cause.
 
   input  logic [63:0] inputs,     // {DSW, IN2, IN1, IN0}, active-low
+  input  logic [31:0] status,     // OSD menu status (bit 7 = CRT geometry enable, etc.)
 
   // ioctl ROM download -> SDRAM word writes (gfx@GFXW_BASE, prog ROM@ROMW_BASE).
   // The MRA/loader presents a linear WORD address matching the SDRAM layout.
@@ -437,6 +438,8 @@ module wolf_top
 
   // ---- video subsystem -------------------------------------------------------
   logic [14:0] pal_raddr; logic [15:0] pal_rdata;
+  logic [7:0] vid_r_pre, vid_g_pre, vid_b_pre;
+  logic hsync_pre, vsync_pre, hblank_pre, vblank_pre, de_pre;
   wolf_video_top #(
     .H_ACT(H_ACT), .H_FP(H_FP), .H_SYNC(H_SYNC), .H_BP(H_BP),
     .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP),
@@ -458,8 +461,8 @@ module wolf_top
                               // publish only after DMA generation and VRAM draining both finish
     .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
-    .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
-    .hsync(hsync), .vsync(vsync), .hblank(hblank), .vblank(vblank), .de(de),
+    .vid_r(vid_r_pre), .vid_g(vid_g_pre), .vid_b(vid_b_pre),
+    .hsync(hsync_pre), .vsync(vsync_pre), .hblank(hblank_pre), .vblank(vblank_pre), .de(de_pre),
     .vblank_irq(vblank_irq));
 
   // ---- palette mirror (video read port) --------------------------------------
@@ -468,6 +471,53 @@ module wolf_top
     .we_a(palv_we_a), .aa(palv_aa), .awd(palv_awd),
     .we_b(palv_we_b), .ba(palv_ba), .bwd(palv_bwd),
     .raddr(pal_raddr), .rdata(pal_rdata));
+
+  // ---- CRT geometry offset (H/V adjustment) -----
+  // Inline H/V pixel delay for CRT geometry adjustment. For MVP: offsets = 0 (disabled).
+  logic [7:0] rgb_r_h[16], rgb_g_h[16], rgb_b_h[16];
+  logic de_h[16];
+  wire [4:0] h_off = status[7] ? 5'sd0 : 5'sd0;  // Future: wire from OSD menu
+  wire [4:0] h_idx = h_off + 5'd8;
+  always_ff @(posedge clk) if (ce_pix) begin
+    rgb_r_h[0] <= vid_r_pre;
+    rgb_g_h[0] <= vid_g_pre;
+    rgb_b_h[0] <= vid_b_pre;
+    de_h[0] <= de_pre && !hblank_pre;
+    for (int i = 1; i < 16; i++) begin
+      rgb_r_h[i] <= rgb_r_h[i-1];
+      rgb_g_h[i] <= rgb_g_h[i-1];
+      rgb_b_h[i] <= rgb_b_h[i-1];
+      de_h[i] <= de_h[i-1];
+    end
+  end
+  wire [7:0] rgb_r_delayed = rgb_r_h[h_idx[3:0]];
+  wire [7:0] rgb_g_delayed = rgb_g_h[h_idx[3:0]];
+  wire [7:0] rgb_b_delayed = rgb_b_h[h_idx[3:0]];
+  wire de_delayed = de_h[h_idx[3:0]];
+
+  // Sync passthrough (delayed 3 stages to align with H-offset pipeline)
+  logic hsync_r1, hsync_r2, hsync_r3;
+  logic vsync_r1, vsync_r2, vsync_r3;
+  logic hblank_r1, hblank_r2, hblank_r3;
+  logic vblank_r1, vblank_r2, vblank_r3;
+  always_ff @(posedge clk) if (ce_pix) begin
+    hsync_r1 <= hsync_pre;  vsync_r1 <= vsync_pre;
+    hblank_r1 <= hblank_pre;  vblank_r1 <= vblank_pre;
+    hsync_r2 <= hsync_r1;  vsync_r2 <= vsync_r1;
+    hblank_r2 <= hblank_r1;  vblank_r2 <= vblank_r1;
+    hsync_r3 <= hsync_r2;  vsync_r3 <= vsync_r2;
+    hblank_r3 <= hblank_r2;  vblank_r3 <= vblank_r2;
+  end
+
+  // Final output (V-offset gating deferred to Phase 2B; for now: passthrough)
+  assign vid_r = rgb_r_delayed;
+  assign vid_g = rgb_g_delayed;
+  assign vid_b = rgb_b_delayed;
+  assign hsync = hsync_r3;
+  assign vsync = vsync_r3;
+  assign hblank = hblank_r3;
+  assign vblank = vblank_r3;
+  assign de = de_delayed;
 
   // ---- SDRAM arbiter + physical controller -----------------------------------
   logic [24:0] sd_addr; logic [15:0] sd_din, sd_dout; logic [1:0] sd_be; logic sd_rd, sd_wr, sd_ack;

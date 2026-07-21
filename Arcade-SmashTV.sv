@@ -167,10 +167,12 @@ localparam CONF_STR = {
 	"A.UMK3;;",
 	`endif
 	"O1,Aspect Ratio,4:3,16:9;",
+	"OA,Direct Video,Off,On;",
 	`ifdef DCS_ONLY_TEST
 	"O2,DCS Test Audio,DCS,Tone;",
 	`endif
 	"O46,Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
+	"O7,CRT Geometry Adjust,Off,On;",
 	"-;",
 	"DIP;",
 	"O8,Test Switch,Off,On;",
@@ -869,6 +871,7 @@ wolf_top #(.ROM_HEX(""), .PIC_RESPONSE_BYTES(GAME_PIC_RESPONSE)) wolf_top
 	.sdram_por(sdram_por),
 
 	.inputs(inputs),
+	.status(status),
 
 	.ioctl_download(game_download),
 	.ioctl_wr(yt_ioctl_wr),
