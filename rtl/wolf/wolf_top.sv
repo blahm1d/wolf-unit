@@ -214,6 +214,9 @@ module wolf_top
   logic [15:0] dpystrt_w;   // P0024 tap: DPYSTRT -> display double-buffer base row
   logic [15:0] dpyadr_w;    // live display address; game writes this to apply the flip now
   logic        tms_vblank_start; // exact internal-raster DPYADR load edge
+  // Phase 2B: dynamic display geometry from TMS34010
+  logic [15:0] disp_heblnk, disp_hsblnk, disp_veblnk, disp_vsblnk;
+
   tms34010_core u_core (
     .clk(clk), .ce_cpu(cpu_ce), .ce_pix(ce_pix), .rst(core_rst_sys),
     .mem_req(cpu_req), .mem_we(cpu_we), .mem_addr(cpu_addr), .mem_size(cpu_size),
@@ -222,7 +225,9 @@ module wolf_top
     .state_o(state_w), .pc_o(pc_dbg), .instr_word_o(instr_w),
     .illegal_opcode_o(illegal_dbg), .dpystrt_o(dpystrt_w),
     .dpyadr_o(dpyadr_w),
-    .vblank_start_o(tms_vblank_start), .lint1_in(int1));
+    .vblank_start_o(tms_vblank_start), .lint1_in(int1),
+    .heblnk_o(disp_heblnk), .hsblnk_o(disp_hsblnk),
+    .veblnk_o(disp_veblnk), .vsblnk_o(disp_vsblnk));
 
   // memsys-domain memory interface (clk); fed by the CDC's memsys side
   logic mem_req, mem_we; logic [ADDR_WIDTH-1:0] mem_addr; logic [FIELD_SIZE_WIDTH-1:0] mem_size;
@@ -473,6 +478,15 @@ module wolf_top
     .raddr(pal_raddr), .rdata(pal_rdata));
 
   // ---- CRT geometry offset (H/V adjustment) -----
+  // Phase 2B: Dynamic display geometry from TMS34010 registers
+  // Rampage reprograms HEBLNK/HSBLNK/VEBLNK/VSBLNK at runtime; use actual values
+  // instead of hardcoded 400×254 to prevent image squishing.
+  wire [15:0] actual_h_act_w = disp_hsblnk - disp_heblnk;  // true active width
+  wire [15:0] actual_v_act_w = disp_vsblnk - disp_veblnk;  // true active height
+  // Fallback to defaults if registers are 0 (uninitialized): UMK3 geometry
+  wire [15:0] h_act_eff = (disp_hsblnk == 16'h0) ? 16'd400 : actual_h_act_w;
+  wire [15:0] v_act_eff = (disp_vsblnk == 16'h0) ? 16'd254 : actual_v_act_w;
+
   // Inline H/V pixel delay for CRT geometry adjustment. For MVP: offsets = 0 (disabled).
   logic [7:0] rgb_r_h[16], rgb_g_h[16], rgb_b_h[16];
   logic de_h[16];
@@ -509,12 +523,12 @@ module wolf_top
     hblank_r3 <= hblank_r2;  vblank_r3 <= vblank_r2;
   end
 
-  // V-offset: line gating for full ±16 range (Phase 2B)
-  // Track current line within active frame; gate output based on V-offset window
+  // V-offset: line gating for full ±16 range + dynamic geometry (Phase 2B)
+  // Track current line within active frame; gate output based on V-offset window AND actual geometry
   logic [8:0] vline_cnt;
   wire [4:0] v_off = status[7] ? 5'sd0 : 5'sd0;  // Future: wire from OSD menu (±16 range)
   wire [8:0] v_active_start = (v_off >= 0) ? 9'd0 : (0 - v_off);  // Positive offset: start at 0
-  wire [8:0] v_active_end = v_active_start + V_ACT;  // Active window: [start, start+254)
+  wire [8:0] v_active_end = v_active_start + v_act_eff[8:0];  // Dynamic active window: [start, start+v_act_eff)
   wire vline_en = !vblank_r3 && (vline_cnt >= v_active_start) && (vline_cnt < v_active_end);
 
   always_ff @(posedge clk) if (ce_pix) begin
@@ -524,11 +538,22 @@ module wolf_top
       vline_cnt <= vline_cnt + 9'd1;
   end
 
-  // Final output: RGB + DE gated by V-offset window; sync passed through
-  assign vid_r = vline_en ? rgb_r_delayed : 8'h00;
-  assign vid_g = vline_en ? rgb_g_delayed : 8'h00;
-  assign vid_b = vline_en ? rgb_b_delayed : 8'h00;
-  assign de = de_delayed && vline_en;  // Gate DE by V-offset window
+  // H-offset: track pixel position within line for dynamic geometry gating
+  logic [11:0] hpix_cnt;  // pixel counter within active line
+  wire hpix_en = (hpix_cnt < h_act_eff[11:0]) && !hblank_r3;  // Within dynamic active width
+
+  always_ff @(posedge clk) if (ce_pix) begin
+    if (hblank_r3 || hpix_cnt >= h_act_eff[11:0])
+      hpix_cnt <= 12'd0;
+    else if (!vblank_r3)
+      hpix_cnt <= hpix_cnt + 12'd1;
+  end
+
+  // Final output: RGB + DE gated by dynamic geometry + V-offset window; sync passed through
+  assign vid_r = (hpix_en && vline_en) ? rgb_r_delayed : 8'h00;
+  assign vid_g = (hpix_en && vline_en) ? rgb_g_delayed : 8'h00;
+  assign vid_b = (hpix_en && vline_en) ? rgb_b_delayed : 8'h00;
+  assign de = de_delayed && hpix_en && vline_en;  // Gate DE by dynamic geometry + offset windows
   assign hsync = hsync_r3;
   assign vsync = vsync_r3;
   assign hblank = hblank_r3;

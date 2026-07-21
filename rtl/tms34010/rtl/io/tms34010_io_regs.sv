@@ -80,7 +80,15 @@ module tms34010_io_regs
   // INTPEND.X1P bit REFLECTS the pin level (it is not a latch and cannot be
   // cleared by writing INTPEND) -- so it is OR-mirrored into the INTPEND view
   // (both the dedicated intpend_o tap and CPU reads of the register).
-  input  wire logic                  lint1_in
+  input  wire logic                  lint1_in,
+
+  // Dynamic display geometry (Phase 2B): expose display timing registers for runtime
+  // video geometry adaptation (Rampage reprograms these at runtime). Video module
+  // reads actual geometry instead of hardcoded parameters.
+  output logic [15:0]           heblnk_o, // Horizontal end of blanking
+  output logic [15:0]           hsblnk_o, // Horizontal start of blanking
+  output logic [15:0]           veblnk_o, // Vertical end of blanking
+  output logic [15:0]           vsblnk_o  // Vertical start of blanking
 );
 
   // I/O-space decode: two MSBs = 11 and bits[29:9] = 0 (range C0000000-
@@ -236,6 +244,12 @@ module tms34010_io_regs
       end
     end
   end
+
+  // Output assignments: display geometry registers (Phase 2B)
+  assign heblnk_o = io_reg[IO_IDX_HEBLNK];
+  assign hsblnk_o = io_reg[IO_IDX_HSBLNK];
+  assign veblnk_o = io_reg[IO_IDX_VEBLNK];
+  assign vsblnk_o = io_reg[IO_IDX_VSBLNK];
 
 endmodule : tms34010_io_regs
 

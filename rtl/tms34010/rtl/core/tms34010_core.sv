@@ -93,6 +93,12 @@ module tms34010_core
   output logic [15:0]                         dpyadr_o,    // live DPYADR page, including software override
   output logic                                vblank_start_o, // exact DPYADR<-DPYSTRT frame boundary
 
+  // Phase 2B: dynamic display geometry (video timing registers for runtime adaptation)
+  output logic [15:0]                         heblnk_o,    // Horizontal end of blanking
+  output logic [15:0]                         hsblnk_o,    // Horizontal start of blanking
+  output logic [15:0]                         veblnk_o,    // Vertical end of blanking
+  output logic [15:0]                         vsblnk_o,    // Vertical start of blanking
+
   // P0016: external interrupt pin LINT1 (level; e.g. Y-unit DMA-done). Mirrored
   // into INTPEND.X1P by the io_regs block. X/Z-safe there, so legacy TBs that
   // leave this port unconnected keep working (unconnected == not asserted).
@@ -2412,7 +2418,12 @@ module tms34010_core
     .hstctlh_o(io_hstctlh),
     .nmi_clear(nmi_clear),
     .wvp_set  (wvp_set),
-    .lint1_in (lint1_in)      // P0016: external LINT1 pin -> INTPEND.X1P mirror
+    .lint1_in (lint1_in),     // P0016: external LINT1 pin -> INTPEND.X1P mirror
+    // Phase 2B: dynamic display geometry
+    .heblnk_o (heblnk_o),
+    .hsblnk_o (hsblnk_o),
+    .veblnk_o (veblnk_o),
+    .vsblnk_o (vsblnk_o)
   );
 
   // ---- Maskable-interrupt priority encoder (Task 0100) --------------------
