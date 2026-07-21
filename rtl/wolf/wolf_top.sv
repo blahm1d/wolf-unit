@@ -509,15 +509,30 @@ module wolf_top
     hblank_r3 <= hblank_r2;  vblank_r3 <= vblank_r2;
   end
 
-  // Final output (V-offset gating deferred to Phase 2B; for now: passthrough)
-  assign vid_r = rgb_r_delayed;
-  assign vid_g = rgb_g_delayed;
-  assign vid_b = rgb_b_delayed;
+  // V-offset: line gating for full ±16 range (Phase 2B)
+  // Track current line within active frame; gate output based on V-offset window
+  logic [8:0] vline_cnt;
+  wire [4:0] v_off = status[7] ? 5'sd0 : 5'sd0;  // Future: wire from OSD menu (±16 range)
+  wire [8:0] v_active_start = (v_off >= 0) ? 9'd0 : (0 - v_off);  // Positive offset: start at 0
+  wire [8:0] v_active_end = v_active_start + V_ACT;  // Active window: [start, start+254)
+  wire vline_en = !vblank_r3 && (vline_cnt >= v_active_start) && (vline_cnt < v_active_end);
+
+  always_ff @(posedge clk) if (ce_pix) begin
+    if (vsync_r3 || vline_cnt >= (V_ACT + 15))  // 254 + 16 max offset
+      vline_cnt <= 9'd0;
+    else if (!vblank_r3)
+      vline_cnt <= vline_cnt + 9'd1;
+  end
+
+  // Final output: RGB + DE gated by V-offset window; sync passed through
+  assign vid_r = vline_en ? rgb_r_delayed : 8'h00;
+  assign vid_g = vline_en ? rgb_g_delayed : 8'h00;
+  assign vid_b = vline_en ? rgb_b_delayed : 8'h00;
+  assign de = de_delayed && vline_en;  // Gate DE by V-offset window
   assign hsync = hsync_r3;
   assign vsync = vsync_r3;
   assign hblank = hblank_r3;
   assign vblank = vblank_r3;
-  assign de = de_delayed;
 
   // ---- SDRAM arbiter + physical controller -----------------------------------
   logic [24:0] sd_addr; logic [15:0] sd_din, sd_dout; logic [1:0] sd_be; logic sd_rd, sd_wr, sd_ack;

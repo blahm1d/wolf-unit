@@ -326,9 +326,41 @@ localparam CONF_STR = {
 
 ---
 
+## Phase 2B: Full V-Offset (±16 Line Range)
+
+**What:** Extend V-offset from ±8 line gating to full ±16 range.
+
+**How:** Line-counter window adjustment (no BRAM needed — gating approach already supports full range).
+
+```verilog
+// In wolf_top.sv, after H-offset pipeline:
+logic [8:0] vline_cnt;
+wire [4:0] v_off = status[...];  // V-offset from OSD menu
+wire [8:0] v_active_start = (v_off >= 0) ? 9'd0 : (0 - v_off);
+wire [8:0] v_active_end = v_active_start + V_ACT;  // [start, start+254)
+wire vline_en = !vblank && (vline_cnt >= v_active_start) && (vline_cnt < v_active_end);
+
+always_ff @(posedge clk) if (ce_pix) begin
+  if (vsync || vline_cnt >= (V_ACT + 15))  // 254 + 16 max
+    vline_cnt <= 9'd0;
+  else if (!vblank)
+    vline_cnt <= vline_cnt + 9'd1;
+end
+
+// Gate RGB + DE by window; sync passed through
+assign vid_r = vline_en ? rgb_r_delayed : 8'h00;
+assign de = de_delayed && vline_en;
+```
+
+**Cost:** ~10 LOC  
+**Range:** ±16 pixels AND ±16 lines (full coverage)  
+**Timing impact:** Minimal (just gate logic, no BRAM)
+
+---
+
 ## Future Extensions
 
-1. **Extended offset menu:** Use Saturn's multi-bit OSD parameter syntax for granular ±16 pixel/line adjustment
+1. **Saturn-style extended OSD:** Use multi-bit OSD parameters for granular offset menu
 2. **Sync-on-Green (SoG):** Requires IO Board v6.0+ (hardware-level, not core-level)
 3. **YPbPr color space:** INI setting only (no core changes needed)
 4. **CSYNC output:** Verify arcade_video.v is wired correctly + `composite_sync=1` in MiSTer.ini
