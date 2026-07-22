@@ -32,10 +32,10 @@ SV+=( "$ROOT/rtl/wolf/wolf_mem.sv" "$ROOT/rtl/wolf/wolf_dma.sv" "$ROOT/rtl/wolf/
       "$ROOT/rtl/wolf/wolf_memsys.sv" "$ROOT/rtl/wolf/wolf_dcs_stub.sv" \
       "$ROOT/rtl/dcs/adsp2105.sv" "$ROOT/rtl/wolf/wolf_dcs_board.sv" \
       "$ROOT/rtl/wolf/wolf_video.sv" "$ROOT/rtl/yunit/yunit_scanline.sv" \
-      "$ROOT/rtl/wolf/wolf_video_top.sv" "$ROOT/rtl/wolf/wolf_palram.sv" \
+      "$ROOT/rtl/wolf/wolf_video_top.sv" "$ROOT/rtl/wolf/wolf_palram.sv" "$ROOT/rtl/wolf/wolf_video_post.sv" \
       "$ROOT/rtl/sdram/yunit_sdram_arb.sv" "$ROOT/rtl/sdram/sdram_stock.sv" "$ROOT/rtl/sdram/yunit_sdram_adapter.sv" \
       "$ROOT/rtl/yunit/yunit_mem_cdc.sv" "$ROOT/rtl/wolf/wolf_gfxdl_guard.sv" "$ROOT/rtl/wolf/wolf_top.sv" \
-      "$ROOT/rtl/diag/smashtv_diag2_overlay.sv" )
+      "$ROOT/rtl/diag/smashtv_diag2_overlay.sv" "$ROOT/rtl/diag/wolf_diag_geom_overlay.sv" )
 # emu.sv (Arcade-SmashTV.sv) is Quartus-native SV (NOT sv2v'd): it instantiates
 # wolf_top from this blob + smashtv_diag2_overlay + sys/ modules by name; in files.qip.
 

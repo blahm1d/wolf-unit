@@ -477,87 +477,17 @@ module wolf_top
     .we_b(palv_we_b), .ba(palv_ba), .bwd(palv_bwd),
     .raddr(pal_raddr), .rdata(pal_rdata));
 
-  // ---- CRT geometry offset (H/V adjustment) -----
-  // Phase 2B: Dynamic display geometry from TMS34010 registers
-  // Rampage reprograms HEBLNK/HSBLNK/VEBLNK/VSBLNK at runtime; use actual values
-  // instead of hardcoded 400×254 to prevent image squishing.
-  wire [15:0] actual_h_act_w = disp_hsblnk - disp_heblnk;  // true active width
-  wire [15:0] actual_v_act_w = disp_vsblnk - disp_veblnk;  // true active height
-  // Fallback to defaults if registers are 0 (uninitialized): UMK3 geometry
-  wire [15:0] h_act_eff = (disp_hsblnk == 16'h0) ? 16'd400 : actual_h_act_w;
-  wire [15:0] v_act_eff = (disp_vsblnk == 16'h0) ? 16'd254 : actual_v_act_w;
-
-  // Inline H/V pixel delay for CRT geometry adjustment. For MVP: offsets = 0 (disabled).
-  logic [7:0] rgb_r_h[16], rgb_g_h[16], rgb_b_h[16];
-  logic de_h[16];
-  wire [4:0] h_off = status[7] ? 5'sd0 : 5'sd0;  // Future: wire from OSD menu
-  wire [4:0] h_idx = h_off + 5'd8;
-  always_ff @(posedge clk) if (ce_pix) begin
-    rgb_r_h[0] <= vid_r_pre;
-    rgb_g_h[0] <= vid_g_pre;
-    rgb_b_h[0] <= vid_b_pre;
-    de_h[0] <= de_pre && !hblank_pre;
-    for (int i = 1; i < 16; i++) begin
-      rgb_r_h[i] <= rgb_r_h[i-1];
-      rgb_g_h[i] <= rgb_g_h[i-1];
-      rgb_b_h[i] <= rgb_b_h[i-1];
-      de_h[i] <= de_h[i-1];
-    end
-  end
-  wire [7:0] rgb_r_delayed = rgb_r_h[h_idx[3:0]];
-  wire [7:0] rgb_g_delayed = rgb_g_h[h_idx[3:0]];
-  wire [7:0] rgb_b_delayed = rgb_b_h[h_idx[3:0]];
-  wire de_delayed = de_h[h_idx[3:0]];
-
-  // Sync passthrough (delayed 3 stages to align with H-offset pipeline)
-  logic hsync_r1, hsync_r2, hsync_r3;
-  logic vsync_r1, vsync_r2, vsync_r3;
-  logic hblank_r1, hblank_r2, hblank_r3;
-  logic vblank_r1, vblank_r2, vblank_r3;
-  always_ff @(posedge clk) if (ce_pix) begin
-    hsync_r1 <= hsync_pre;  vsync_r1 <= vsync_pre;
-    hblank_r1 <= hblank_pre;  vblank_r1 <= vblank_pre;
-    hsync_r2 <= hsync_r1;  vsync_r2 <= vsync_r1;
-    hblank_r2 <= hblank_r1;  vblank_r2 <= vblank_r1;
-    hsync_r3 <= hsync_r2;  vsync_r3 <= vsync_r2;
-    hblank_r3 <= hblank_r2;  vblank_r3 <= vblank_r2;
-  end
-
-  // V-offset: line gating for full ±16 range + dynamic geometry (Phase 2B)
-  // Track current line within active frame; gate output based on V-offset window AND actual geometry
-  logic [8:0] vline_cnt;
-  wire [4:0] v_off = status[7] ? 5'sd0 : 5'sd0;  // Future: wire from OSD menu (±16 range)
-  wire [8:0] v_active_start = (v_off >= 0) ? 9'd0 : (0 - v_off);  // Positive offset: start at 0
-  wire [8:0] v_active_end = v_active_start + v_act_eff[8:0];  // Dynamic active window: [start, start+v_act_eff)
-  wire vline_en = !vblank_r3 && (vline_cnt >= v_active_start) && (vline_cnt < v_active_end);
-
-  always_ff @(posedge clk) if (ce_pix) begin
-    if (vsync_r3 || vline_cnt >= (V_ACT + 15))  // 254 + 16 max offset
-      vline_cnt <= 9'd0;
-    else if (!vblank_r3)
-      vline_cnt <= vline_cnt + 9'd1;
-  end
-
-  // H-offset: track pixel position within line for dynamic geometry gating
-  logic [11:0] hpix_cnt;  // pixel counter within active line
-  wire hpix_en = (hpix_cnt < h_act_eff[11:0]) && !hblank_r3;  // Within dynamic active width
-
-  always_ff @(posedge clk) if (ce_pix) begin
-    if (hblank_r3 || hpix_cnt >= h_act_eff[11:0])
-      hpix_cnt <= 12'd0;
-    else if (!vblank_r3)
-      hpix_cnt <= hpix_cnt + 12'd1;
-  end
-
-  // Final output: RGB + DE gated by dynamic geometry + V-offset window; sync passed through
-  assign vid_r = (hpix_en && vline_en) ? rgb_r_delayed : 8'h00;
-  assign vid_g = (hpix_en && vline_en) ? rgb_g_delayed : 8'h00;
-  assign vid_b = (hpix_en && vline_en) ? rgb_b_delayed : 8'h00;
-  assign de = de_delayed && hpix_en && vline_en;  // Gate DE by dynamic geometry + offset windows
-  assign hsync = hsync_r3;
-  assign vsync = vsync_r3;
-  assign hblank = hblank_r3;
-  assign vblank = vblank_r3;
+  // The abandoned CRT-offset stage used to blank 15 of every 269 PIXELS because
+  // its vline counter advanced at pixel rate. The resulting gaps walked across the
+  // 506-pixel raster as the cabinet's diagonal black dashes. No offset was selectable
+  // (both controls were hard-wired zero), so use the shipped-UMK3 transparent handoff.
+  wolf_video_post #(.H_ACT(H_ACT), .V_ACT(V_ACT)) u_video_post (
+    .clk(clk), .ce_pix(ce_pix),
+    .vid_r_pre(vid_r_pre), .vid_g_pre(vid_g_pre), .vid_b_pre(vid_b_pre),
+    .hsync_pre(hsync_pre), .vsync_pre(vsync_pre),
+    .hblank_pre(hblank_pre), .vblank_pre(vblank_pre), .de_pre(de_pre),
+    .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
+    .hsync(hsync), .vsync(vsync), .hblank(hblank), .vblank(vblank), .de(de));
 
   // ---- SDRAM arbiter + physical controller -----------------------------------
   logic [24:0] sd_addr; logic [15:0] sd_din, sd_dout; logic [1:0] sd_be; logic sd_rd, sd_wr, sd_ack;

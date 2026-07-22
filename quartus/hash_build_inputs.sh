@@ -6,7 +6,27 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODE="${1:-}"
 MANIFEST="${2:-$ROOT/build_syn/hw_inputs.sha256}"
 
-list_source_inputs() {
+# Build-set profile: which core's regression corpus this worktree pins into the
+# gate. Default "umk3" preserves the full Wolf/UMK3 input set for every existing
+# UMK3 / NBA-Hangtime tree (their manifests are unchanged, byte for byte, so
+# their check / check-source gates still pass). A forked core worktree (e.g.
+# Rampage) commits quartus/hw_build_profile naming itself, which excludes the
+# UMK3-only regression corpus that does not exist in — and is not built by — that
+# fork. This is an explicit, committed opt-out: the core source set below is
+# ALWAYS required, so a deleted RTL/constraint/project file still breaks the gate
+# in every worktree. Only the fork-irrelevant UMK3 sim/release corpus is dropped,
+# and only where the worktree declares it.
+PROFILE_FILE="$ROOT/quartus/hw_build_profile"
+BUILD_PROFILE="umk3"
+if [ -f "$PROFILE_FILE" ]; then
+  BUILD_PROFILE="$(head -1 "$PROFILE_FILE" | tr -d '[:space:]')"
+  [ -n "$BUILD_PROFILE" ] || BUILD_PROFILE="umk3"
+fi
+
+list_core_inputs() {
+  # Files that actually determine the synthesized bitstream: RTL, constraints,
+  # project, and build-flow scripts. Required in EVERY worktree regardless of
+  # profile — a deleted or changed source file must make the manifest differ.
   find "$ROOT/sys" "$ROOT/rtl" -type f \
     \( -name '*.sv' -o -name '*.v' -o -name '*.vhd' -o -name '*.vhdl' \
        -o -name '*.vh' -o -name '*.svh' -o -name '*.qip' -o -name '*.tcl' \
@@ -14,7 +34,15 @@ list_source_inputs() {
   find "$ROOT/quartus" -maxdepth 1 -type f -name '*.sh' -print0
   printf '%s\0' \
     "$ROOT/Arcade-SmashTV.qsf" "$ROOT/Arcade-SmashTV.qpf" "$ROOT/files.qip" \
-    "$ROOT/Arcade-SmashTV.sv" \
+    "$ROOT/Arcade-SmashTV.sv"
+}
+
+list_umk3_regression_inputs() {
+  # UMK3 / Wolf-lineage verification corpus: release MRAs, sim runners + TBs,
+  # MAME-gospel traces, and generated fixtures. These do not feed synthesis;
+  # they pin the proof corpus that validated the UMK3 / Hangtime bitstream. A
+  # forked core has its own corpus and excludes this set via BUILD_PROFILE.
+  printf '%s\0' \
     "$ROOT/releases/Ultimate Mortal Kombat 3.mra" \
     "$ROOT/releases/Arcade-UMK3_SRT_ERASE.mra" \
     "$ROOT/sim/ddr3_avalon_model.sv" "$ROOT/sim/make_wolf_gfx_linear_hex.py" \
@@ -59,6 +87,15 @@ list_source_inputs() {
     "$ROOT/sim/run_wolf_srt2_contract.sh" "$ROOT/sim/tb_wolf_srt2_contract.sv" \
     "$ROOT/sim/run_wolf_vram_srt_dlane.sh" "$ROOT/sim/tb_wolf_vram_srt_dlane.sv" \
     "$ROOT/sim/run_wolf_mem_srt_units.sh" "$ROOT/sim/tb_wolf_mem_srt_units.sv"
+}
+
+list_source_inputs() {
+  list_core_inputs
+  # Add the UMK3 regression corpus only where the worktree pins it (default).
+  # A fork's profile (e.g. "rampage") excludes it — see BUILD_PROFILE above.
+  case "$BUILD_PROFILE" in
+    umk3) list_umk3_regression_inputs ;;
+  esac
 }
 
 list_inputs() {
