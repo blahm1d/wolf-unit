@@ -1,0 +1,105 @@
+`timescale 1ns/1ps
+`default_nettype none
+
+module tb_wolf_nvram_bridge;
+  logic clk = 1'b0;
+  always #5 clk = ~clk;
+
+  logic rst_pon = 1'b1;
+  logic ioctl_download = 1'b0, ioctl_upload = 1'b0, ioctl_wr = 1'b0;
+  logic [7:0] ioctl_index = 8'd0;
+  logic [24:0] ioctl_addr = 25'd0;
+  logic [7:0] ioctl_dout = 8'd0, ioctl_din;
+  logic ioctl_upload_req;
+  logic autosave = 1'b0, manual_save = 1'b0, clear_nvram = 1'b0;
+  logic osd_status = 1'b0, cpu_write_pulse = 1'b0;
+  logic nvram_ext_en, nvram_ext_wr;
+  logic [15:0] nvram_ext_addr;
+  logic [7:0] nvram_ext_wdata, nvram_ext_rdata = 8'd0;
+  logic nvram_busy, nvram_dirty;
+  logic [7:0] mem [0:7];
+
+  wolf_nvram_bridge #(.NVRAM_BYTES(8)) dut (
+    .clk, .rst_pon, .ioctl_download, .ioctl_upload, .ioctl_wr,
+    .ioctl_index, .ioctl_addr, .ioctl_dout, .ioctl_din,
+    .ioctl_upload_req, .autosave, .manual_save, .clear_nvram,
+    .osd_status, .cpu_write_pulse, .nvram_ext_en, .nvram_ext_wr,
+    .nvram_ext_addr, .nvram_ext_wdata, .nvram_ext_rdata,
+    .nvram_busy, .nvram_dirty
+  );
+
+  always_ff @(posedge clk) begin
+    if (nvram_ext_en) begin
+      if (nvram_ext_wr && nvram_ext_addr < 8)
+        mem[nvram_ext_addr] <= nvram_ext_wdata;
+      if (nvram_ext_addr < 8)
+        nvram_ext_rdata <= mem[nvram_ext_addr];
+      else
+        nvram_ext_rdata <= 8'h00;
+    end
+  end
+
+  task automatic tick(input integer count);
+    repeat (count) @(posedge clk);
+    #1;
+  endtask
+
+  initial begin
+    for (integer i = 0; i < 8; i++) mem[i] = 8'hA0 + i[7:0];
+    tick(2);
+    rst_pon = 1'b0;
+    tick(1);
+
+    ioctl_index = 8'd4;
+    ioctl_download = 1'b1;
+    ioctl_wr = 1'b1;
+    for (integer i = 0; i < 8; i++) begin
+      ioctl_addr = i;
+      ioctl_dout = 8'h10 + i[7:0];
+      tick(1);
+      if (!nvram_busy || !nvram_ext_en || !nvram_ext_wr)
+        $fatal(1, "download side-port control missing at byte %0d", i);
+    end
+    ioctl_download = 1'b0;
+    ioctl_wr = 1'b0;
+    tick(1);
+    for (integer i = 0; i < 8; i++)
+      if (mem[i] !== 8'h10 + i[7:0])
+        $fatal(1, "download mismatch at byte %0d", i);
+    if (nvram_dirty) $fatal(1, "restored NVRAM must start clean");
+
+    cpu_write_pulse = 1'b1;
+    tick(1);
+    cpu_write_pulse = 1'b0;
+    autosave = 1'b1;
+    osd_status = 1'b1;
+    tick(1);
+    if (!nvram_dirty || !ioctl_upload_req)
+      $fatal(1, "dirty autosave did not request an upload");
+
+    ioctl_upload = 1'b1;
+    ioctl_addr = 25'd3;
+    tick(2);
+    if (nvram_busy || !nvram_ext_en || ioctl_din !== 8'h13)
+      $fatal(1, "upload byte mismatch: got %02h", ioctl_din);
+    if (ioctl_upload_req || nvram_dirty)
+      $fatal(1, "accepted upload did not clear pending/dirty state");
+    ioctl_upload = 1'b0;
+    tick(1);
+
+    clear_nvram = 1'b1;
+    tick(1);
+    clear_nvram = 1'b0;
+    while (nvram_busy) tick(1);
+    tick(1);
+    for (integer i = 0; i < 8; i++)
+      if (mem[i] !== 8'h00) $fatal(1, "clear mismatch at byte %0d", i);
+    if (!nvram_dirty || !ioctl_upload_req)
+      $fatal(1, "clear did not dirty and request save");
+
+    $display("PASS tb_wolf_nvram_bridge");
+    $finish;
+  end
+endmodule
+
+`default_nettype wire

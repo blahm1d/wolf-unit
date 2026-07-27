@@ -190,7 +190,7 @@ module tb_wolf_dma_normal_queue_wrap;
     issue_fill(16'h0120, 16'h0090, 16'd1, 16'd1, 16'h0220);
     wr_busy = 1'b1;
     guard = 0;
-    while (u_dma.state != 26 && guard < 10000) begin
+    while (u_dma.state != 27 && guard < 10000) begin
       @(posedge clk);
       guard = guard + 1;
     end
@@ -220,7 +220,7 @@ module tb_wolf_dma_normal_queue_wrap;
     issue_fill(16'h0130, 16'h0090, 16'd1, 16'd1, 16'h0230);
     wr_busy = 1'b1;
     guard = 0;
-    while (u_dma.state != 26 && guard < 10000) begin
+    while (u_dma.state != 27 && guard < 10000) begin
       @(posedge clk);
       guard = guard + 1;
     end
@@ -246,7 +246,7 @@ module tb_wolf_dma_normal_queue_wrap;
     @(posedge clk);
     reg_we <= 1'b0;
     @(negedge clk);
-    if ((u_dma.state != 26) || (u_dma.normal_q_count != 1))
+    if ((u_dma.state != 27) || (u_dma.normal_q_count != 1))
       $display("FAIL: drained S_DONE GO bypassed queue (state=%0d q=%0d)",
                u_dma.state, u_dma.normal_q_count);
     @(posedge clk);
@@ -266,7 +266,7 @@ module tb_wolf_dma_normal_queue_wrap;
     issue_fill(16'h0140, 16'h0090, 16'd1, 16'd1, 16'h0240);
     wr_busy = 1'b1;
     guard = 0;
-    while (u_dma.state != 26 && guard < 10000) begin
+    while (u_dma.state != 27 && guard < 10000) begin
       @(posedge clk);
       guard = guard + 1;
     end
@@ -283,7 +283,7 @@ module tb_wolf_dma_normal_queue_wrap;
     if (held_q_count != 2)
       $display("FAIL: queued STOP setup expected q=2, got q=%0d", held_q_count);
     dma_write(4'h1, 16'h0000);
-    if (!u_dma.paused_r || (u_dma.state != 26) ||
+    if (!u_dma.paused_r || (u_dma.state != 27) ||
         (u_dma.normal_q_count != held_q_count) ||
         (u_dma.normal_q_rptr != held_rptr) || (setup_count != held_setup_count))
       $display("FAIL: STOP consumed queued work paused=%0d state=%0d q=%0d rptr=%0d setup=%0d",

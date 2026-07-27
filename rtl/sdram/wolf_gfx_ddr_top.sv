@@ -223,10 +223,19 @@ module wolf_gfx_ddr_top #(
     logic [21:0] pf_target;
     logic [2:0]  pf_left;
     logic [2:0]  pf_goal;
-    logic        line_valid;
-    logic [21:0] line_tag;        // byte_addr[24:3] (one beat)
-    logic [63:0] line_data;       // 1 beat
-    wire src_hit = line_valid && (src_addr[24:3] == line_tag);
+    // Keep the DMA and CPU demand lines independent.  Open Ice reads graphics
+    // metadata through cgfx while the DMA is consuming long, sequential rink
+    // spans.  A shared demand line lets each CPU miss evict the DMA's current
+    // beat, turning almost every following source byte into another DDR miss.
+    // The physical transaction shape is unchanged: both caches are still
+    // filled by one cabinet-proven 8-byte Avalon read.
+    logic        src_line_valid;
+    logic [21:0] src_line_tag;        // byte_addr[24:3] (one beat)
+    logic [63:0] src_line_data;       // 1 beat
+    logic        cg_line_valid;
+    logic [21:0] cg_line_tag;
+    logic [63:0] cg_line_data;
+    wire src_hit = src_line_valid && (src_addr[24:3] == src_line_tag);
     logic        src_pf_hit;
     logic [1:0]  src_pf_slot_w;
     logic [63:0] src_pf_data_w;
@@ -242,7 +251,7 @@ module wolf_gfx_ddr_top #(
             end
         end
     end
-    wire cg_hit  = line_valid && (cg_addr[24:3]  == line_tag);
+    wire cg_hit  = cg_line_valid && (cg_addr[24:3] == cg_line_tag);
 
     // TIMING (why the serve path is PIPELINED): packing tag-compare + the 256-bit 32:1
     // byte mux + ack into ONE cycle regressed the build's worst setup slack from -0.765ns
@@ -291,15 +300,15 @@ module wolf_gfx_ddr_top #(
             cg_hit_q   <= cg_hit;
             src_qaddr  <= src_addr[24:0];
             cg_qaddr   <= cg_addr[24:0];
-            src_byte_q <= line_data[src_addr[2:0]*8 +: 8];
-            cg_byte_q  <= line_data[cg_addr[2:0]*8 +: 8];
+            src_byte_q <= src_line_data[src_addr[2:0]*8 +: 8];
+            cg_byte_q  <= cg_line_data[cg_addr[2:0]*8 +: 8];
             // The cabinet-safe line is now one 64-bit beat, so the DMA's 8:1
             // byte selection can be registered directly on a hit. This removes
             // the obsolete 32-byte-cache pipeline delay while keeping ack/data
             // registered. CPU gfx-window reads retain the guarded two-stage path.
             if (!src_pend && src_req && !src_ack && !src_cool) begin
                 if (src_hit || src_pf_hit) begin
-                    src_data <= src_hit ? line_data[src_addr[2:0]*8 +: 8]
+                    src_data <= src_hit ? src_line_data[src_addr[2:0]*8 +: 8]
                                         : src_pf_data_w[src_addr[2:0]*8 +: 8];
                     src_ack  <= 1'b1;
                     // The owner promotes a directly-served prefetch on the
@@ -310,12 +319,12 @@ module wolf_gfx_ddr_top #(
                     dbg_srd  <= dbg_srd + 16'd1;
 `ifdef DIAG_FLIP
                     dbg_grp_read[src_addr[24:22]] <= 1'b1;                          // region read
-                    if ((src_hit ? line_data[src_addr[2:0]*8 +: 8]
+                    if ((src_hit ? src_line_data[src_addr[2:0]*8 +: 8]
                                  : src_pf_data_w[src_addr[2:0]*8 +: 8]) != 8'd0)
                         dbg_grp_nz[src_addr[24:22]] <= 1'b1;                        // returned data
                     if (src_addr[24:22] == 3'd5)
                         dbg_g4_cksum <= dbg_g4_cksum +
-                            {24'd0, (src_hit ? line_data[src_addr[2:0]*8 +: 8]
+                            {24'd0, (src_hit ? src_line_data[src_addr[2:0]*8 +: 8]
                                                : src_pf_data_w[src_addr[2:0]*8 +: 8])};
 `endif
                 end else src_pend <= 1'b1;
@@ -328,7 +337,8 @@ module wolf_gfx_ddr_top #(
                 end else if (!cg_hit) cg_pend <= 1'b1;
             end
             if (src_pend && src_done) begin
-                // post-fill serve: line_data settled last cycle; use the registered byte
+                // Post-fill serve: the selected demand line settled last
+                // cycle; use the registered byte.
                 // path too (src_byte_q was computed from the freshly-filled line last edge)
                 src_data <= src_byte_q;
                 src_ack  <= 1'b1; src_pend <= 1'b0;
@@ -382,7 +392,6 @@ module wolf_gfx_ddr_top #(
     // are registered below after measured timing failures on the live cone.
     wire src_live_miss_w = src_req && !src_hit && !src_pf_hit;
     wire cg_live_miss_w  = cg_req && !cg_hit;
-    wire live_miss_w = src_live_miss_w || cg_live_miss_w;
     wire stream_prefetch_w = USE_STREAM_HINT && src_stream;
     logic       pf_pend_hit_w;
     logic [1:0] pf_pend_slot_w;
@@ -425,6 +434,11 @@ module wolf_gfx_ddr_top #(
     assign dcs_safe = !USE_STREAM_HINT || !src_active ||
                       ((pf_left == 3'd0) &&
                        (pf_valid_count_w >= (src_stream ? 3'd3 : 3'd2)));
+    // The CPU gfx window shares this owner with the DMA, unlike DCS which is
+    // gated by the outer arbiter.  Apply the same runway rule here: CPU reads
+    // remain fully available between source runs, and get fair slots during a
+    // long run once the next source beats are safely prefetched.
+    wire cg_safe_w = !USE_STREAM_HINT || !src_active || dcs_safe;
     assign wr_taking = (ost == O_IDLE) && wflush_req;
     always_ff @(posedge clk) begin
         if (sdram_por) begin
@@ -436,7 +450,8 @@ module wolf_gfx_ddr_top #(
                 pf_tag[p] <= 22'd0;
                 pf_data[p] <= 64'd0;
             end
-            line_valid <= 1'b0; line_tag <= 22'd0; line_data <= 64'd0;
+            src_line_valid <= 1'b0; src_line_tag <= 22'd0; src_line_data <= 64'd0;
+            cg_line_valid <= 1'b0; cg_line_tag <= 22'd0; cg_line_data <= 64'd0;
             tst_rd_req <= 1'b0; tst_wr_req <= 1'b0;
             src_done <= 1'b0; cg_done <= 1'b0;
         end else begin
@@ -474,11 +489,11 @@ module wolf_gfx_ddr_top #(
                         // lines, and refill the one consumed slot. A jump into
                         // the window discards the now-behind entries and starts
                         // a fresh four-line runway.
-                        line_data <= pf_data[src_pf_served_slot];
-                        line_valid <= 1'b1;
-                        line_tag <= pf_tag[src_pf_served_slot];
-                        if (line_valid &&
-                            (pf_tag[src_pf_served_slot] == (line_tag + 22'd1))) begin
+                        src_line_data <= pf_data[src_pf_served_slot];
+                        src_line_valid <= 1'b1;
+                        src_line_tag <= pf_tag[src_pf_served_slot];
+                        if (src_line_valid &&
+                            (pf_tag[src_pf_served_slot] == (src_line_tag + 22'd1))) begin
                             pf_valid[src_pf_served_slot] <= 1'b0;
                             pf_goal <= pf_next_goal_w;
                             pf_left <= pf_refill_after_consume_w;
@@ -492,11 +507,11 @@ module wolf_gfx_ddr_top #(
                     else if (src_pend && !src_done) begin
                         o_is_src <= 1'b1; o_line <= src_qaddr[24:3];
                         if (pf_pend_hit_w) begin  // PROMOTE a prefetched line (no DDR3 read)
-                            line_data <= pf_data[pf_pend_slot_w];
-                            line_valid <= 1'b1;
-                            line_tag <= pf_tag[pf_pend_slot_w];
-                            if (line_valid &&
-                                (pf_tag[pf_pend_slot_w] == (line_tag + 22'd1))) begin
+                            src_line_data <= pf_data[pf_pend_slot_w];
+                            src_line_valid <= 1'b1;
+                            src_line_tag <= pf_tag[pf_pend_slot_w];
+                            if (src_line_valid &&
+                                (pf_tag[pf_pend_slot_w] == (src_line_tag + 22'd1))) begin
                                 pf_valid[pf_pend_slot_w] <= 1'b0;
                                 pf_goal <= pf_next_goal_w;
                                 pf_left <= pf_refill_after_consume_w;
@@ -509,10 +524,16 @@ module wolf_gfx_ddr_top #(
                             o_done_pend <= 1'b1; ost <= O_GAP;
                         end else ost <= O_RISSUE;
                     end
-                    else if (cg_pend  && !cg_done)  begin o_is_src <= 1'b0; o_line <= cg_addr[24:3];  ost <= O_RISSUE; end
+                    else if (cg_pend && !cg_done && cg_safe_w) begin
+                        o_is_src <= 1'b0;
+                        o_line <= cg_addr[24:3];
+                        ost <= O_RISSUE;
+                    end
                     // Lowest priority: extend the sequential runway. Each
                     // transaction remains exactly one 8-byte Avalon read.
-                    else if ((pf_left != 3'd0) && !live_miss_w) ost <= O_PISSUE;
+                    else if ((pf_left != 3'd0) && !src_live_miss_w &&
+                             !(cg_live_miss_w && cg_safe_w))
+                        ost <= O_PISSUE;
                 end
                 // flush RMW: read the shared beat...
                 O_FRD:  begin tst_rd_req <= 1'b1; ost <= O_FRDW; end
@@ -529,20 +550,24 @@ module wolf_gfx_ddr_top #(
                     fwd_data  <= wl_data;
                     // a flush may write into the cached line — invalidate (front-ends are
                     // in reset during downloads anyway; this is belt + braces)
-                    if (line_valid && (wl_beat == line_tag)) line_valid <= 1'b0;
+                    if (src_line_valid && (wl_beat == src_line_tag))
+                        src_line_valid <= 1'b0;
+                    if (cg_line_valid && (wl_beat == cg_line_tag))
+                        cg_line_valid <= 1'b0;
                     for (int p = 0; p < PF_DEPTH; p++)
                         if (pf_valid[p] && (wl_beat == pf_tag[p])) pf_valid[p] <= 1'b0;
                     ost <= O_GAP;
                 end
                 O_FWR:  begin tst_wr_req <= 1'b1; ost <= O_FWW; end
-                // line fill: ONE single-beat read into line_data (serves src AND cg hits).
+                // Demand-line fill: ONE single-beat read into the selected
+                // source or CPU cache.
                 // Single-beat is deliberate — the cab-proven transaction shape (see header).
                 O_RISSUE: begin tst_rd_req <= 1'b1; ost <= O_RWAIT; end
                 O_RWAIT: if (tst_rd_valid) begin
-                    line_data   <= tst_rdata;
-                    line_valid  <= 1'b1;
-                    line_tag    <= o_line;
                     if (o_is_src) begin
+                        src_line_data  <= tst_rdata;
+                        src_line_valid <= 1'b1;
+                        src_line_tag   <= o_line;
                         // An uncached demand establishes a new sequential
                         // window; old prefetched lines belong to the preceding
                         // source run and must not consume runway slots.
@@ -550,6 +575,10 @@ module wolf_gfx_ddr_top #(
                         pf_target <= o_line + 22'd1;
                         pf_left <= 3'd1;
                         pf_goal <= 3'd1;
+                    end else begin
+                        cg_line_data  <= tst_rdata;
+                        cg_line_valid <= 1'b1;
+                        cg_line_tag   <= o_line;
                     end
                     o_done_pend <= 1'b1;   // done pulses from O_GAP, one cycle later —
                                            // the pipelined serve path (src/cg_byte_q)
@@ -570,7 +599,8 @@ module wolf_gfx_ddr_top #(
                 O_PISSUE: begin
                     // A request can arrive after O_IDLE selected prefetch but
                     // before the DDR command is issued. Yield without traffic.
-                    if (wflush_req || src_pend || cg_pend || live_miss_w)
+                    if (wflush_req || src_pend || src_live_miss_w ||
+                        ((cg_pend || cg_live_miss_w) && cg_safe_w))
                         ost <= O_IDLE;
                     else begin
                         tst_rd_req <= 1'b1;
@@ -585,9 +615,9 @@ module wolf_gfx_ddr_top #(
                     // that rare bubble keeps live DMA address/tag logic out of
                     // this response register's enable path.
                     if (src_pend && (src_qaddr[24:3] == pf_target)) begin
-                        line_data <= tst_rdata;
-                        line_valid <= 1'b1;
-                        line_tag <= pf_target;
+                        src_line_data <= tst_rdata;
+                        src_line_valid <= 1'b1;
+                        src_line_tag <= pf_target;
                         pf_valid <= '0;
                         pf_target <= pf_target + 22'd1;
                         pf_left <= 3'd1;

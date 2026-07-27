@@ -8,7 +8,7 @@
 //
 // Deltas vs Y-unit (yunit_video_top):
 //   - wolf_video (not yunit_video): 15-bit pal_raddr (NO pen_map6 fold), 400x254 timing.
-//   - disp_row0 is the live 34010 DPYADR double-buffer base (0 or 256). The TMS
+//   - disp_row0 is the live 34010 DPYADR-derived row. The TMS
 //     VSBLNK pulse phase-locks wolf_video; bounded blank-time publication then passes
 //     the same committed page to yunit_scanline so scanout and prefetch change together.
 //   - scan_addr stays [17:0] for the first flash (SDRAM VRAM path); the display reads
@@ -44,6 +44,7 @@ module wolf_video_top
   output logic [18:0] scan_addr,
   input  logic [15:0] scan_data,
   input  logic        scan_ack,
+  output logic [FB_ADDR_W-1:0] active_row0_diag,
   // video output
   output logic [7:0]  vid_r, vid_g, vid_b,
   output logic        hsync, vsync, hblank, vblank, de,
@@ -55,6 +56,7 @@ module wolf_video_top
   // The write queue can drain between transparent/skipped spans while wolf_dma
   // is still painting the page. Publication is safe only after both are idle.
   wire render_busy = (wr_busy === 1'b1) || (blit_busy === 1'b1);
+  assign active_row0_diag = active_row0;
 
   wolf_video #(
     .H_ACT(H_ACT), .H_FP(H_FP), .H_SYNC(H_SYNC), .H_BP(H_BP),
@@ -71,9 +73,16 @@ module wolf_video_top
     .vblank_irq(vblank_irq));
   assign vblank = vblank_i;
 
-  yunit_scanline #(.FB_ADDR_W(FB_ADDR_W), .NCOL(NCOL), .FIRST_ROW(0)) u_scan (
+  yunit_scanline #(
+    .FB_ADDR_W(FB_ADDR_W), .NCOL(NCOL), .FIRST_ROW(0), .ROW_ADDR_W(9)
+  ) u_scan (
     .clk(clk), .rst(rst), .ce_pix(ce_pix), .vblank(vblank_i),
-    .frame_row0(active_row0[FB_ADDR_W-10:0]),
+    // MAME's Wolf scanline callback masks (rowaddr<<9) with 0x3fe00, so the
+    // physical VRAM row and the line-buffer tag are both nine bits. This matters
+    // for Open Ice page 0: DPYADR=000c transforms to rowaddr=0xfff, whose first
+    // displayed physical row is 0x1ff. Passing ten low bits tagged that fetch as
+    // 0x3ff while vram_raddr requested 0x1ff, selecting the wrong prefetched row.
+    .frame_row0(active_row0[8:0]),
     .vram_raddr(vram_raddr), .vram_rdata(vram_rdata),
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack));
 endmodule

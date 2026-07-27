@@ -76,9 +76,9 @@ module wolf_video
 
   // Per-frame display base row derived from the live 34010 DPYADR. The
   // integration point computes base = (DPYADR ^ 0xfffc) >> 4 (get_display_params,
-  // tms34010.cpp:1150-1152; DPYCTL bit10=0 so the XOR is active). Measured to be
-  // only 0 (buffer A) or 256 (buffer B) — the double-buffer swap. Latched at the
-  // game's in-vblank DPYADR override selects the page for the coming active frame.
+  // tms34010.cpp:1150-1152; DPYCTL bit10=0 so the XOR is active). UMK3 uses 0/256;
+  // Open Ice uses 0xfff/0x0fd before the physical row mask. Latched at the game's
+  // in-vblank DPYADR override selects the page for the coming active frame.
   input  logic [FB_ADDR_W-1:0] disp_row0,
   input  logic                 wr_busy,   // VRAM write path draining -> gate the flip (commit-timing)
 
@@ -212,9 +212,9 @@ module wolf_video
   // horizontal jitter remains after this fix.)
   // The & 0x3fe00 mask is transcribed VERBATIM from :848 — it drops rowaddr bits
   // >= 9 (rowaddr >= 0x200), so the row base wraps within the first 0x3fe00 words
-  // of videoram. On UMK3 the game only programs base 0 / 256 (both < 0x200) so the
-  // mask is a no-op in normal play, but MAME masks unconditionally and we match it
-  // (cross-validated against the Python golden model, mask-truncation vectors).
+  // of videoram. It is a no-op for UMK3's normal 0/256 bases but is required for
+  // Open Ice's page-0 rowaddr=0xfff (physical row 511). The line-prefetch wrapper
+  // must use the same nine-bit physical-row identity.
   assign vram_raddr = FB_ADDR_W'((((base_row + s0_y) << FB_ROWSHIFT) & 32'h3fe00)
                                  + ((s0_x + COL_TAP) & 12'h1ff));
 

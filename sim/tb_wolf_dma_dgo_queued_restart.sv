@@ -13,7 +13,7 @@ module tb_wolf_dma_dgo_queued_restart;
   localparam logic [15:0] CMD_GO_C = 16'h8002;
   localparam logic [15:0] CMD_GO_NONE = 16'h8000;
   localparam logic [15:0] CMD_STOP = 16'h0002;
-  localparam logic [4:0]  STATE_DONE = 5'd26;
+  localparam logic [4:0]  STATE_DONE = 5'd27;
 
   logic clk = 1'b0;
   always #5 clk = ~clk;

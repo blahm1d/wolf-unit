@@ -120,22 +120,44 @@ set_multicycle_path -hold -end 1 \
 # src_state_addr_r is the local timing boundary before the GFX cache; all paths from
 # it into the cache remain one-cycle. Scoped tightly: ONLY ix/xstep_c -> o_r and
 # ix/xstep_c -> src_state_addr_r; pix_remain/state/fb_addr/cache inputs stay 1-cycle.
-# TIMING-DEBT FOLLOW-UP (2026-07-13 audit, SCALED-blit only — NOT the absent-sprites symptom):
-# the current netlist's worst setup path is `ix[3] -> Mult3~264` (-0.654ns @100C), the DSP
-# multiplier internal register on the SCALE leg (dx_w*bpp_c). This `-to o_r[*]` constraint does
-# NOT cover a path ending at the Mult3 DSP register, so it stays unrelaxed. It is a functional
-# FALSE-PATH for unscaled blits (the o_r mux selects the plain-add leg; every captured UMK3 blit
-# is unscaled), so it CANNOT cause the absent portraits/fighters. It WOULD corrupt SCALED/zoom
-# blits (fatalities, finishers) at the slow 100C corner. Proper fix (deferred, needs care):
-# multicycle/false-path the ix/xstep_c -> Mult3* DSP endpoints too, or pipeline the scale multiply.
-# Do NOT just widen the o_r glob — the stale timing_debt_paths.txt showed o_r~Duplicate endpoints
-# but the live netlist registers the multiply at Mult3, a different endpoint.
 set_multicycle_path -setup -end 2 \
   -from [get_registers {*u_sys|u_dma|ix[*] *u_sys|u_dma|xstep_c[*]}] \
   -to   [get_registers {*u_sys|u_dma|o_r[*] *u_sys|u_dma|src_state_addr_r[*]}]
 set_multicycle_path -hold -end 1 \
   -from [get_registers {*u_sys|u_dma|ix[*] *u_sys|u_dma|xstep_c[*]}] \
   -to   [get_registers {*u_sys|u_dma|o_r[*] *u_sys|u_dma|src_state_addr_r[*]}]
+
+# Scaled look-ahead multiplier operands only: ix/xstep_c/bpp_c ->
+# sc_mul_args_w -> the fitter-selected register boundary. Quartus may keep the
+# logical destination at src_state_addr_r or legally pack/retime it into this
+# one multiplier's DSP input DFFs. The exclusive kept alias makes the
+# exception independent of inferred Mult* names while preventing it from
+# touching the separate o_r-update multiplier or any current-address path.
+set dma_scaled_arg_nets [get_nets -no_duplicates {*u_sys|u_dma|sc_mul_args_w*}]
+set_multicycle_path -setup -end 2 \
+  -from [get_registers {*u_sys|u_dma|ix[*] *u_sys|u_dma|xstep_c[*] *u_sys|u_dma|bpp_c[*]}] \
+  -through $dma_scaled_arg_nets \
+  -to [get_registers {*u_sys|u_dma|*}]
+set_multicycle_path -hold -end 1 \
+  -from [get_registers {*u_sys|u_dma|ix[*] *u_sys|u_dma|xstep_c[*] *u_sys|u_dma|bpp_c[*]}] \
+  -through $dma_scaled_arg_nets \
+  -to [get_registers {*u_sys|u_dma|*}]
+
+# Scaled look-ahead address only: o_r/bpp_c -> sc_next_o_w -> src_state_addr_r.
+# S_RPGAP provides a full intervening edge after S_RPAPP; drawn pixels have
+# S_PIX (plus any source wait) between S_WR updates; and clipped S_PIX updates
+# are separated by clip_gap. Thus every sensitizable path through
+# sc_next_o_w has >=2 cycles. The ordinary current-address ROWCHK/ROWPREP path
+# does not pass through this kept net and remains a normal single-cycle path.
+set dma_scaled_next_o_nets [get_nets -no_duplicates {*u_sys|u_dma|sc_next_o_w*}]
+set_multicycle_path -setup -end 2 \
+  -from [get_registers {*u_sys|u_dma|o_r[*] *u_sys|u_dma|bpp_c[*]}] \
+  -through $dma_scaled_next_o_nets \
+  -to [get_registers {*u_sys|u_dma|src_state_addr_r[*]}]
+set_multicycle_path -hold -end 1 \
+  -from [get_registers {*u_sys|u_dma|o_r[*] *u_sys|u_dma|bpp_c[*]}] \
+  -through $dma_scaled_next_o_nets \
+  -to [get_registers {*u_sys|u_dma|src_state_addr_r[*]}]
 
 # DMA blitter setup clipping: regf (WIDTH/HEIGHT/XSTART/YSTART/...) -> width_f/height1
 # -> the S_SETUP state decision + width_c/height_c latch (~12 ns). The CPU programs the

@@ -33,9 +33,10 @@
 //      backlogged FIFO merges the pair into one flush and the case tests nothing):
 //      ONE even-offset byte, 150 idle cycles (> the 64-cycle WFLUSH_IDLE so it
 //      timeout-flushes ALONE, < the 255-cycle posting window so the partner's
-//      flush fires INSIDE it), then its odd-offset partner — served correctly
-//      only by the owner's same-beat write FORWARDING (STV P1.6; a re-read of
-//      the just-posted beat returns STALE data and erases the first byte).
+//      flush fires INSIDE it), then its odd-offset partner. The production owner
+//      forwards the first write; the current faithful model also specifies exact
+//      single-beat RAW ordering, so its same-address RMW read publishes the pending
+//      write even when the forwarding fast path is disabled.
 //
 // PASS = zero mismatches (full src readback + cg sample) + no hang + ack==push
 //        + FIFO accepted every push + zero model protocol violations.
@@ -257,8 +258,8 @@ module tb_wolf_gfxdl_e2e;
     // (verifier Finding 2), and the gate missed a real posted-write stale-read bug
     // (Finding 1). So: DRAIN the pipeline first, then split with a gap chosen INSIDE the
     // bridge's posting window (A flushes at ~64, its posted write lands at ~64+255; B's
-    // flush RMW-read fires at ~150+64=214 — stale without the owner's same-beat write
-    // forwarding, exact without it).
+    // flush RMW-read fires at ~150+64=214). The owner normally forwards A; the
+    // model's ordered single-beat RAW rule also makes the fallback RMW exact.
     drain_stall = 0;
     while (ack_cnt < n_push) begin
       @(posedge clk);
@@ -299,8 +300,9 @@ module tb_wolf_gfxdl_e2e;
       $display("[tb] FAIL: reset dropped before fifo/writer idle"); errs = errs + 1;
     end
 
-    // Read the final posted byte immediately. This protects the quiet margin: a
-    // one-cycle guard observes stale DDR before cfg_write_lat expires.
+    // Read the final posted byte immediately. This checks the model's ordered
+    // single-beat RAW publication rule; even a shortened quiet period must return
+    // the accepted final byte rather than stale DDR contents.
     rd_src({7'd0, exp_addr[n_push-1]}, got);
     if (got !== exp_data[n_push-1]) begin
       $display("[tb] MISMATCH immediate-final dest=%07x got=%02x exp=%02x",

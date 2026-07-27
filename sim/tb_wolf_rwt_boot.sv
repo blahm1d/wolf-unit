@@ -37,10 +37,6 @@ module tb_wolf_rwt_boot;
   localparam int MAX_CYCLES = 8_000_000;
   localparam int NGOLD_MAX  = 8000;
 
-  // Captured 465 picemu table (gospel/rmpgwt_pic_response_table.txt):
-  // idx0..F = 5B 08 03 10 10 41 0D D7 61 7F 19 25 CD 69 09 8C, byte0 in [7:0].
-  localparam logic [127:0] RWT_PIC_RESPONSE =
-      128'h8C09_69CD_2519_7F61_D70D_4110_1003_085B;
   localparam logic [63:0] RWT_INPUTS = 64'hFBBE_FFFF_FFFF_FFFF;
 
   logic clk = 1'b0, rst = 1'b1;
@@ -84,15 +80,14 @@ module tb_wolf_rwt_boot;
   wolf_memsys #(
     .ROM_WORDS(32'h80000), .ROM_PROG_OFF(28'h0),
     .ROM_HEX("build/rmpgwt_maindata.hex"),
-    .GFX_HEX("nbahangt_empty_gfx.hex"),
-    .PIC_RESPONSE_BYTES(RWT_PIC_RESPONSE)
+    .GFX_HEX("nbahangt_empty_gfx.hex")
   ) u_sys (
     .clk(clk), .rst(rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
     .mem_size(mem_size), .mem_wdata(mem_wdata),
     .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
-    .inputs(RWT_INPUTS), .int1(int1),
+    .inputs(RWT_INPUTS), .game_profile(3'd6), .int1(int1),
     .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o),
     .snd_data_rd(snd_data_rd), .snd_reset(snd_reset),
     .snd_rdata(snd_rdata), .snd_stat(snd_stat),

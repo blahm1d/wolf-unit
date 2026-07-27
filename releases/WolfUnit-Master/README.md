@@ -1,0 +1,100 @@
+# Midway Wolf Unit master core
+
+This package uses one FPGA core:
+
+- `Arcade-WolfUnit.rbf`
+
+Every MRA sends a one-byte game profile to that same RBF before loading its
+program, graphics, and DCS sound ROMs.
+
+| Profile | Game | Runtime differences |
+| --- | --- | --- |
+| 0 | NHL Open Ice | 2P/4P hockey controls, Open Ice DIP layout, development-528 PIC |
+| 1 | WWF WrestleMania | five buttons, WWF dynamic I/O shuffle, development-528 PIC |
+| 2 | Mortal Kombat 3 | six buttons, MK3 512 KiB tail graphics sockets, development-528 PIC |
+| 3 | Ultimate Mortal Kombat 3 | six buttons, captured UMK3 463 PIC |
+| 4 | NBA Hangtime | 2P/4P basketball controls and DIP layout, development-528 PIC |
+| 5 | NBA Maximum Hangtime | Hangtime controls/DIPs, development-528 PIC |
+| 6 | Rampage World Tour | three players, captured 465 PIC, 16 MHz CPU enable |
+
+The hardware baseline retains the cabinet-proven UMK3 SRT/erase renderer. The
+failed Open Ice scaled-pixel datapath retiming experiment is not present. This
+build instead corrects the software-visible completion cadence for scaled Wolf
+DMA commands so the game's timeout pair cannot truncate a still-rendering
+component.
+
+The game profiles were checked against the original Midway sources and current
+MAME implementation:
+
+- Open Ice's original
+  [PIC code](https://github.com/historicalsource/open-ice/blob/761bb8c92c2038c0f6317307db131e4d7e5df7c6/CODE/HHPIC.ASM#L299-L360)
+  documents the 16-byte command/acknowledge protocol and accepts the development
+  serial 528; its
+  [DIP definitions](https://github.com/historicalsource/open-ice/blob/761bb8c92c2038c0f6317307db131e4d7e5df7c6/CODE/HHDIP.H#L12-L61)
+  put the 2P/4P cabinet selector on bit 12 and Test on bit 15.
+- Hangtime's original
+  [security check](https://github.com/historicalsource/nba-hangtime/blob/7748fbae7bd695bc2316f48f08a3e2b848842850/SRC/DIAG.ASM#L609-L629)
+  accepts 528 for both Hangtime and Maximum Hangtime.
+- MAME's
+  [Wolf Unit machine code](https://github.com/mamedev/mame/blob/c531ffa701750a5345a856ec205c6428057aa63a/src/mame/williams/midwunit_m.cpp#L190-L309),
+  [controls and DIP definitions](https://github.com/mamedev/mame/blob/c531ffa701750a5345a856ec205c6428057aa63a/src/mame/williams/midwunit.cpp#L136-L613),
+  and
+  [DMA implementation](https://github.com/mamedev/mame/blob/c531ffa701750a5345a856ec205c6428057aa63a/src/mame/williams/midtunit_v.cpp#L438-L610)
+  were used to cross-check security profiles, WWF's I/O shuffle, button wiring,
+  DIP defaults, clipping, scaling, and source-address progression.
+
+All seven MRAs use the unmodified MAME 0.280 parent-set ROMs. Their names,
+socket order, gaps, and CRCs were checked against MAME's
+[Wolf Unit parent-set declarations](https://github.com/mamedev/mame/blob/c531ffa701750a5345a856ec205c6428057aa63a/src/mame/williams/midwunit.cpp#L714-L1655).
+In particular, Open Ice deliberately uses the stock revision-1.21 U54/U63
+pair. The earlier cabinet-working `any-u64` pair differs by only 11 bytes
+(version text plus security-bypass edits); the master core supplies the
+accepted development-528 serial response itself, so those ROM patches are no
+longer needed.
+
+Each MRA replaces the generic core button names with the exact game controls
+and default controller mapping. The OSD Sports Cabinet switch affects only
+Open Ice, NBA Hangtime, and NBA Maximum Hangtime; it is ignored by the fixed
+two-player and three-player profiles.
+
+## Install
+
+1. Copy `Arcade-WolfUnit.rbf` to `/media/fat/_Arcade/cores/`.
+2. Copy the seven `.mra` files to `/media/fat/_Arcade/`.
+3. Copy the seven files from `nvram/` to `/media/fat/config/nvram/`.
+   Create `config/nvram` if it does not already exist.
+4. Keep the matching MAME ROM ZIPs in `/media/fat/games/mame/`.
+
+The supplied 49,152-byte NVRAM images were verified from each game's own DCS
+command at cabinet volume 204/255 (`0xCC`, paired with complement `0x33`).
+The original
+[Open Ice sound code](https://github.com/historicalsource/open-ice/blob/761bb8c92c2038c0f6317307db131e4d7e5df7c6/CODE/HHSND.ASM#L1249-L1361)
+and
+[Hangtime sound code](https://github.com/historicalsource/nba-hangtime/blob/7748fbae7bd695bc2316f48f08a3e2b848842850/SRC/SOUNDS.ASM#L512-L579)
+confirm that this is the game's CMOS-backed cabinet volume slider, not an FPGA
+or PCM gain. The same files subsequently retain settings, audits, unlocks, and
+high scores through the MRA index-4 save bridge.
+
+Autosave occurs when the OSD is opened after CMOS has changed. The OSD also
+offers explicit Save NVRAM and Clear NVRAM actions.
+
+The optional MiSTer RTC battery is not involved in this save path; it keeps
+wall-clock time only. Wolf CMOS data is persisted to the SD card in
+`/media/fat/config/nvram/`.
+
+## Build validation
+
+`Arcade-WolfUnit.rbf` is 4,151,848 bytes with SHA-256
+`A18E4E3BAC4CE5FB2ABA690A5DF2CB0F8B3C06D15F028EADCC7835BEAEF79823`.
+
+All four Quartus timing corners report positive setup, hold, recovery, and
+removal margins; the worst setup margin is +0.211 ns and the worst hold margin
+is +0.113 ns. The project retains its inherited "design not fully constrained"
+advisory, so these figures describe every timing domain reported by the
+existing project constraints rather than claiming that advisory was removed.
+
+Regression coverage includes all seven control/DIP profiles, exact game boot
+traces, PIC protocols, WWF I/O shuffle, NVRAM save/restore, 163 DMA cases,
+scaled timeout/cadence behavior, signed startup-audio fading and exact full-gain
+bypass, two-frame SRT liveness, real graphics-download RTL, and a paced
+byte-exact 20 MiB graphics transfer.

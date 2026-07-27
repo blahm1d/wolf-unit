@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="/c/iverilog/bin:/usr/local/bin:/usr/bin:/bin"
 cd "$(dirname "$0")/.."
 IVERILOG="${IVERILOG:-/c/iverilog/bin/iverilog}"
 VVP="${VVP:-/c/iverilog/bin/vvp}"

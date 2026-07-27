@@ -81,6 +81,16 @@ module wolf_memsys
   // captured UMK3 response; game-specific simulation/top levels may override it.
   parameter logic [127:0] PIC_RESPONSE_BYTES =
       128'h2B1E_4A0E_0217_6C60_B408_2509_DB01_9AF6,
+  parameter bit          WWF_IO_SHUFFLE = 1'b0,
+  // Preserve the modeled Wolf/MAME completion cadence used by the
+  // cabinet-working UMK3 SRT renderer. Open Ice's source submits the next rink
+  // descriptor from DIRQ, so queue overflow/high-water telemetry remains
+  // exposed for cabinet validation instead of silently changing IRQ cadence.
+  parameter bit          TIMED_IRQ_PUMP = 1'b1,
+  // MK3/Open Ice/WWF/NBA use MAME's development-PIC/base serial protocol,
+  // whose status bit follows the serial clock immediately. UMK3 and Rampage
+  // use an emulated PIC16C57 and retain the measured firmware turnaround.
+  parameter bit          PIC_STATUS_DELAY = 1'b1,
   // PIC status turnaround (io_r case4 bit12 assert TIMING), MAME-diffed to
   // picstat.txt: COLD = one-shot post-reset PIC-firmware boot (~865k cyc, keeps the
   // fresh-CMOS io-poll spinning through the boot-smoke window); WARM = steady-state
@@ -117,6 +127,10 @@ module wolf_memsys
 
   // Player inputs: packed {port3, port2, port1, port0}, all ACTIVE-LOW.
   input  logic [63:0] inputs,
+  // Runtime game selected by MRA index 3:
+  // 0 Open Ice, 1 WWF, 2 MK3, 3 UMK3, 4 Hangtime, 5 Maximum, 6 Rampage.
+  // Legacy testbenches may leave it open and retain the elaboration parameters.
+  input  logic [2:0]  game_profile,
 
   // DMA-done interrupt line -> TMS34010 LINT1 (wolf_dma.blit_irq; P0016 semantics).
   output logic        int1,
@@ -148,12 +162,28 @@ module wolf_memsys
   input  logic [9:0]  erase_lines,
   output logic        erase_busy,
 
+  // Byte-wide MiSTer/MAME-compatible Wolf CMOS persistence side port.
+  input  logic        nvram_ext_en,
+  input  logic        nvram_ext_wr,
+  input  logic [15:0] nvram_ext_addr,
+  input  logic [7:0]  nvram_ext_wdata,
+  output logic [7:0]  nvram_ext_rdata,
+  output logic        nvram_cpu_write,
+
   // Observability
   output logic        vram_wr_busy,  // VRAM write path draining (accept-level) -> DPYSTRT flip gate
   output logic [2:0]  dbg_vram_cst,  // DIAG: C-lane drain FSM state passthrough (pin the wedge)
   output logic        blit_busy,
   output logic        dbg_dma_q_overflow,
   output logic [8:0]  dbg_dma_q_highwater
+`ifdef DIAG_FACEOFF
+  , output logic        diag_px_evt
+  , output logic [9:0]  diag_px_x
+  , output logic [8:0]  diag_px_y
+  , output logic        diag_px_write
+  , output logic        diag_px_copy_nz
+  , output logic        diag_px_color
+`endif
 `ifdef DIAG_FLIP
   , output logic        dbg_blit_trig   // blit-command capture taps (from wolf_dma)
   , output logic [31:0] dbg_blit_src
@@ -243,6 +273,27 @@ module wolf_memsys
   logic [7:0] pic_rdata_int;   // wolf_pic.resp_data -> wolf_mem R_SECURITY read
   logic       pic_status_raw;  // wolf_pic.status    (immediate clock-bit mirror)
   logic       pic_status_int;  // turnaround-GATED status -> wolf_mem io_r case4 bit12
+  logic       wwf_io_shuffle_active;
+  logic       pic_status_delay_active;
+
+  always_comb begin
+    wwf_io_shuffle_active = WWF_IO_SHUFFLE;
+    pic_status_delay_active = PIC_STATUS_DELAY;
+    case (game_profile)
+      3'd1: begin
+        wwf_io_shuffle_active = 1'b1;
+        pic_status_delay_active = 1'b0;
+      end
+      3'd0, 3'd2, 3'd4, 3'd5:
+        pic_status_delay_active = 1'b0;
+      3'd3, 3'd6:
+        pic_status_delay_active = 1'b1;
+      default: begin
+        wwf_io_shuffle_active = WWF_IO_SHUFFLE;
+        pic_status_delay_active = PIC_STATUS_DELAY;
+      end
+    endcase
+  end
 
   // ---- wolf_dma blitter -------------------------------------------------
   logic        dma_reg_we;
@@ -269,7 +320,8 @@ module wolf_memsys
     .ROM_WORDS(ROM_WORDS), .ROM_PROG_OFF(ROM_PROG_OFF), .RAM_WORDS(RAM_WORDS),
     .ROM_HEX(ROM_HEX), .GFX_HEX(GFX_HEX), .CMOS_HEX(CMOS_HEX),
     .NB_VRAM_HEX(NB_VRAM_HEX), .NB_RAM_HEX(NB_RAM_HEX),
-    .NB_PAL_HEX(NB_PAL_HEX), .NB_CMOS_HEX(NB_CMOS_HEX)
+    .NB_PAL_HEX(NB_PAL_HEX), .NB_CMOS_HEX(NB_CMOS_HEX),
+    .WWF_IO_SHUFFLE(WWF_IO_SHUFFLE)
   ) u_mem (
     .clk(clk), .rst(rst),
     .mem_req(mem_req_m), .mem_we(mem_we), .mem_addr(mem_addr),
@@ -279,6 +331,7 @@ module wolf_memsys
     .fb_we(dma_fb_we), .fb_addr(dma_fb_addr), .fb_wdata(dma_fb_wdata),
     .dma_palette(dma_palette),
     .inputs(inputs),
+    .wwf_io_shuffle_i(wwf_io_shuffle_active),
     .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_data_rd(snd_data_rd),
     .snd_reset(snd_reset),
     .snd_rdata(snd_rdata), .snd_stat(snd_stat),
@@ -287,7 +340,10 @@ module wolf_memsys
     .pic_rdata(pic_rdata_int), .pic_status({3'h0, pic_status_int}),
     .watchdog_kick(watchdog_kick), .gfxbank_o(gfxbank_o),
     .erase_start(erase_start), .erase_row0(erase_row0),
-    .erase_lines(erase_lines), .erase_busy(erase_busy)
+    .erase_lines(erase_lines), .erase_busy(erase_busy),
+    .nvram_ext_en(nvram_ext_en), .nvram_ext_wr(nvram_ext_wr),
+    .nvram_ext_addr(nvram_ext_addr), .nvram_ext_wdata(nvram_ext_wdata),
+    .nvram_ext_rdata(nvram_ext_rdata), .nvram_cpu_write(nvram_cpu_write)
 `ifdef USE_SDRAM_VRAM
     // dbg_vram_cst (VRAM-SDRAM C-lane drain FSM passthrough) only EXISTS on wolf_mem's port
     // list under USE_SDRAM_VRAM (wolf_mem.sv's whole VRAM-SDRAM port block is `ifdef`-guarded);
@@ -327,7 +383,10 @@ module wolf_memsys
   assign dbg_vram_cst = 3'd0;   // no VRAM-SDRAM C-lane drain FSM to report in this config
 `endif
 
-  wolf_dma #(.TIMED_IRQ_PUMP(1'b1), .DRAIN_QUEUED_ON_STOP(1'b1)) u_dma (
+  wolf_dma #(
+    .TIMED_IRQ_PUMP(TIMED_IRQ_PUMP),
+    .DRAIN_QUEUED_ON_STOP(1'b1)
+  ) u_dma (
     .clk(clk), .rst(rst),
     .reg_we(dma_reg_we), .reg_addr(dma_reg_addr),
     .reg_wdata(dma_reg_wdata), .reg_rdata(dma_reg_rdata),
@@ -339,6 +398,11 @@ module wolf_memsys
     .wr_busy(dma_wr_busy), // blit "done" waits for the write path to commit (not just accept)
     .busy(blit_busy), .blit_irq(int1), .dma_palette(dma_palette),  // P0016: -> LINT1
     .dbg_q_overflow(dbg_dma_q_overflow), .dbg_q_highwater(dbg_dma_q_highwater)
+`ifdef DIAG_FACEOFF
+    , .diag_px_evt(diag_px_evt), .diag_px_x(diag_px_x), .diag_px_y(diag_px_y)
+    , .diag_px_write(diag_px_write), .diag_px_copy_nz(diag_px_copy_nz)
+    , .diag_px_color(diag_px_color)
+`endif
 `ifdef DIAG_FLIP
     , .dbg_blit_trig(dbg_blit_trig), .dbg_blit_src(dbg_blit_src)
     , .dbg_blit_wh(dbg_blit_wh), .dbg_blit_cmd(dbg_blit_cmd)
@@ -388,13 +452,66 @@ module wolf_memsys
     end
   end
 
-  wolf_pic #(.RESPONSE_BYTES(PIC_RESPONSE_BYTES)) u_pic (
+  logic [7:0] pic_rdata_param, pic_rdata_dev, pic_rdata_umk3, pic_rdata_rwt;
+  logic       pic_status_param, pic_status_dev, pic_status_umk3, pic_status_rwt;
+
+  // All four tiny protocol engines receive the same bus events. The selected
+  // profile only multiplexes their response ROM, so game identity cannot
+  // perturb the proven serial state/timing machinery.
+  wolf_pic #(.RESPONSE_BYTES(PIC_RESPONSE_BYTES)) u_pic_param (
     .clk(clk), .rst(rst),
     .cmd_we(pic_wr), .cmd_data(pic_wdata),
     .resp_re(pic_resp_re),
     .reset_w(pic_reset_w), .reset_val(pic_reset),
-    .resp_data(pic_rdata_int), .status(pic_status_raw)
+    .resp_data(pic_rdata_param), .status(pic_status_param)
   );
+  wolf_pic #(.RESPONSE_BYTES(
+      128'h0000_4A0E_A018_4580_0614_C3B2_0301_8444)) u_pic_dev528 (
+    .clk(clk), .rst(rst),
+    .cmd_we(pic_wr), .cmd_data(pic_wdata),
+    .resp_re(pic_resp_re),
+    .reset_w(pic_reset_w), .reset_val(pic_reset),
+    .resp_data(pic_rdata_dev), .status(pic_status_dev)
+  );
+  wolf_pic #(.RESPONSE_BYTES(
+      128'h2B1E_4A0E_0217_6C60_B408_2509_DB01_9AF6)) u_pic_umk3 (
+    .clk(clk), .rst(rst),
+    .cmd_we(pic_wr), .cmd_data(pic_wdata),
+    .resp_re(pic_resp_re),
+    .reset_w(pic_reset_w), .reset_val(pic_reset),
+    .resp_data(pic_rdata_umk3), .status(pic_status_umk3)
+  );
+  wolf_pic #(.RESPONSE_BYTES(
+      128'h8C09_69CD_2519_7F61_D70D_4110_1003_085B)) u_pic_rwt (
+    .clk(clk), .rst(rst),
+    .cmd_we(pic_wr), .cmd_data(pic_wdata),
+    .resp_re(pic_resp_re),
+    .reset_w(pic_reset_w), .reset_val(pic_reset),
+    .resp_data(pic_rdata_rwt), .status(pic_status_rwt)
+  );
+
+  always_comb begin
+    pic_rdata_int = pic_rdata_param;
+    pic_status_raw = pic_status_param;
+    case (game_profile)
+      3'd0, 3'd1, 3'd2, 3'd4, 3'd5: begin
+        pic_rdata_int = pic_rdata_dev;
+        pic_status_raw = pic_status_dev;
+      end
+      3'd3: begin
+        pic_rdata_int = pic_rdata_umk3;
+        pic_status_raw = pic_status_umk3;
+      end
+      3'd6: begin
+        pic_rdata_int = pic_rdata_rwt;
+        pic_status_raw = pic_status_rwt;
+      end
+      default: begin
+        pic_rdata_int = pic_rdata_param;
+        pic_status_raw = pic_status_param;
+      end
+    endcase
+  end
 
   // ---- PIC status TURNAROUND gate (io_r case4 bit12 TIMING) ------------------
   // wolf_pic transcribes the BASE serial device, whose status = (data>>4)&1 asserts
@@ -449,7 +566,9 @@ module wolf_memsys
   // io_r case4 bit12 = the gated status. (wolf_pic.status_raw carries the VALUE; the
   // gate carries MAME's assert TIMING.) AND with raw so a wolf_pic reset (status low)
   // forces bit12 low immediately regardless of the counter.
-  assign pic_status_int = pic_gate & pic_status_raw;
+  assign pic_status_int = pic_status_delay_active
+                        ? (pic_gate & pic_status_raw)
+                        : pic_status_raw;
 
   // ---- DMA register access FSM ------------------------------------------
   // The DMA registers are 16-bit at word-aligned bit addresses (reg offset =

@@ -43,7 +43,7 @@ set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION
 set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
 set_global_assignment -name ALM_REGISTER_PACKING_EFFORT HIGH
 set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 3.0
-set_global_assignment -name SEED 5
+set_global_assignment -name SEED 1
 
 # Smash T.V. is a horizontal core — no framebuffer/rotation (MISTER_FB off).
 
@@ -283,3 +283,5 @@ set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to USER_IO[*]
 set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to VGA_EN
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/wolf/wolf_gfx_interleave.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/wolf/wolf_gfxdl_fifo.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/wolf/wolf_game_inputs.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/wolf/wolf_nvram_bridge.sv

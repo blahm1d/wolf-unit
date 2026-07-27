@@ -159,7 +159,15 @@ assign SDRAM_CLK = clk_sdram;
 
 `include "build_id.v"
 localparam CONF_STR = {
-	`ifdef NBA_HANGTIME
+	`ifdef WOLF_MASTER
+	"A.Wolf Unit;;",
+	`elsif OPEN_ICE
+	"A.NHL Open Ice;;",
+	`elsif WWF_MANIA
+	"A.WWF WrestleMania;;",
+	`elsif MK3
+	"A.Mortal Kombat 3;;",
+	`elsif NBA_HANGTIME
 	"A.NBA Hangtime;;",
 	`elsif RAMPAGE_WT
 	"A.Rampage World Tour;;",
@@ -167,24 +175,47 @@ localparam CONF_STR = {
 	"A.UMK3;;",
 	`endif
 	"O1,Aspect Ratio,4:3,16:9;",
+	`ifndef WOLF_MASTER
 	"O3,Direct Video,Off,On;",
+	`endif
 	`ifdef DCS_ONLY_TEST
 	"O2,DCS Test Audio,DCS,Tone;",
 	`endif
 	"O46,Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
+	`ifndef WOLF_MASTER
+	`ifndef OPEN_ICE
 	"O7,CRT Geometry Adjust,Off,On;",
+	`endif
+	`endif
 	"-;",
 	"DIP;",
 	"O8,Test Switch,Off,On;",
 	"O9,Service Credit,Off,On;",
 	"OA,Volume Down,Off,On;",
 	"OB,Volume Up,Off,On;",
-	`ifdef NBA_HANGTIME
+	`ifdef WOLF_MASTER
+	"OC,Sports Cabinet,2 Players,4 Players;",
+	`elsif NBA_HANGTIME
+	"OC,Cabinet,2 Players,4 Players;",
+	`elsif OPEN_ICE
 	"OC,Cabinet,2 Players,4 Players;",
 	`endif
 	"-;",
+	"OD,Autosave NVRAM,On,Off;",
+	"TE,Save NVRAM;",
+	"TF,Clear NVRAM;",
+	"-;",
 	"R0,Reset;",
-	`ifdef NBA_HANGTIME
+	`ifdef WOLF_MASTER
+	"J1,Button 1,Button 2,Button 3,Button 4,Button 5,Button 6,Start,Coin;",
+	"jn,A,B,X,Y,L,R,Start,Select;",
+	`elsif OPEN_ICE
+	"J1,Turbo,Shoot / Block,Pass / Steal,Start,Coin;",
+	"jn,A,X,Y,Start,Select;",
+	`elsif WWF_MANIA
+	"J1,Punch,Defense,Power Punch,Kick,Power Kick,Start,Coin;",
+	"jn,A,X,Y,B,L,Start,Select;",
+	`elsif NBA_HANGTIME
 	"J1,Turbo,Shoot / Block,Pass / Steal,Start,Coin;",
 	"jn,A,X,Y,Start,Select;",
 	`elsif RAMPAGE_WT
@@ -234,7 +265,35 @@ wire [24:0] ioctl_addr;
 wire  [7:0] ioctl_dout;
 wire        ioctl_wr;
 wire        ioctl_download;
+wire        ioctl_upload;
+wire        ioctl_upload_req;
 wire  [7:0] ioctl_index;
+wire  [7:0] ioctl_din;
+// Runtime profile byte supplied by every master MRA at index 3.
+// 0 Open Ice, 1 WWF, 2 MK3, 3 UMK3, 4 Hangtime, 5 Maximum, 6 Rampage.
+`ifdef OPEN_ICE
+localparam logic [2:0] DEFAULT_GAME_PROFILE = 3'd0;
+`elsif WWF_MANIA
+localparam logic [2:0] DEFAULT_GAME_PROFILE = 3'd1;
+`elsif MK3
+localparam logic [2:0] DEFAULT_GAME_PROFILE = 3'd2;
+`elsif NBA_HANGTIME
+localparam logic [2:0] DEFAULT_GAME_PROFILE = 3'd4;
+`elsif NBA_MAXIMUM
+localparam logic [2:0] DEFAULT_GAME_PROFILE = 3'd5;
+`elsif RAMPAGE_WT
+localparam logic [2:0] DEFAULT_GAME_PROFILE = 3'd6;
+`else
+localparam logic [2:0] DEFAULT_GAME_PROFILE = 3'd3;
+`endif
+reg   [2:0] game_profile = DEFAULT_GAME_PROFILE;
+`ifdef WOLF_MASTER
+wire  [2:0] active_game_profile = game_profile;
+`else
+// A dedicated build must never silently inherit another game's PIC/status
+// behavior merely because its MRA omitted or corrupted the master selector.
+wire  [2:0] active_game_profile = DEFAULT_GAME_PROFILE;
+`endif
 
 wire [15:0] joystick_0, joystick_1, joystick_2, joystick_3;
 
@@ -255,6 +314,10 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 	.ioctl_wr(ioctl_wr),
 	.ioctl_wait(combined_ioctl_wait), // SDRAM (index0) OR gfx-DDR3 (index1) FIFO backpressure
 	.ioctl_download(ioctl_download),
+	.ioctl_upload(ioctl_upload),
+	.ioctl_upload_req(ioctl_upload_req),
+	.ioctl_upload_index(8'd4),
+	.ioctl_din(ioctl_din),
 	.ioctl_index(ioctl_index),
 
 	.joystick_0(joystick_0),
@@ -462,7 +525,14 @@ wire [31:0] dl_diag = {dl_rst_during, 11'b0, dl_ytwr_cnt[19:0]};
 ////////////////////////////////////////////////////////////////////////////////
 wire gfx_download = ioctl_download & (ioctl_index == 1);
 wire [24:0] gfx_dest_addr;
-wolf_gfx_interleave u_gfxinterleave (.lin_addr(ioctl_addr[24:0]), .dest_addr(gfx_dest_addr));
+`ifdef MK3
+localparam bit GAME_MK3_GFX_LAYOUT = 1'b1;
+`else
+localparam bit GAME_MK3_GFX_LAYOUT = 1'b0;
+`endif
+wolf_gfx_interleave #(.MK3_LAYOUT(GAME_MK3_GFX_LAYOUT)) u_gfxinterleave
+	(.mk3_layout_i(active_game_profile == 3'd2),
+	 .lin_addr(ioctl_addr[24:0]), .dest_addr(gfx_dest_addr));
 
 // FIFO extracted to rtl/wolf/wolf_gfxdl_fifo.sv (simulable seam). The first cut's
 // gfx_dl_active phase latch is GONE — it dropped in the PLL-lock->download idle gap
@@ -490,7 +560,8 @@ wolf_gfxdl_guard u_gfxdl_guard (
 	.gfx_download(gfx_download),
 	.fifo_idle(gfx_fifo_idle), .writer_idle(gfx_writer_idle),
 	.core_hold(gfx_download_hold));
-wire game_download = gfx_download_hold;
+wire profile_download = ioctl_download & (ioctl_index == 3);
+wire game_download = gfx_download_hold | profile_download;
 
 // latch the raw ioctl_index seen on any non-index-0 download write: confirms on the DIAG
 // overlay whether the MRA <rom index="1"> stream really arrives as ioctl_index==1 (the
@@ -524,7 +595,39 @@ wolf_gfxdl_fifo u_dcsdlfifo (
 
 ////////////////////////////////////////////////////////////////////////////////
 // CONTROLS -> Wolf-unit input word {DSW, IN2, IN1, IN0} (active-low).
-`ifdef NBA_HANGTIME
+`ifdef WOLF_MASTER
+wire [15:0] in0, in1, in2, dsw;
+wolf_game_inputs #(.PROFILE(3), .RUNTIME_SELECT(1'b1)) u_game_inputs (
+	.game_profile(active_game_profile),
+	.joystick_0(joystick_0), .joystick_1(joystick_1),
+	.joystick_2(joystick_2), .joystick_3(joystick_3),
+	.status(status), .in0(in0), .in1(in1), .in2(in2), .dsw(dsw)
+);
+`elsif OPEN_ICE
+wire [15:0] in0, in1, in2, dsw;
+wolf_game_inputs #(.PROFILE(0)) u_game_inputs (
+	.game_profile(3'd0),
+	.joystick_0(joystick_0), .joystick_1(joystick_1),
+	.joystick_2(joystick_2), .joystick_3(joystick_3),
+	.status(status), .in0(in0), .in1(in1), .in2(in2), .dsw(dsw)
+);
+`elsif WWF_MANIA
+wire [15:0] in0, in1, in2, dsw;
+wolf_game_inputs #(.PROFILE(1)) u_game_inputs (
+	.game_profile(3'd1),
+	.joystick_0(joystick_0), .joystick_1(joystick_1),
+	.joystick_2(joystick_2), .joystick_3(joystick_3),
+	.status(status), .in0(in0), .in1(in1), .in2(in2), .dsw(dsw)
+);
+`elsif MK3
+wire [15:0] in0, in1, in2, dsw;
+wolf_game_inputs #(.PROFILE(2)) u_game_inputs (
+	.game_profile(3'd2),
+	.joystick_0(joystick_0), .joystick_1(joystick_1),
+	.joystick_2(joystick_2), .joystick_3(joystick_3),
+	.status(status), .in0(in0), .in1(in1), .in2(in2), .dsw(dsw)
+);
+`elsif NBA_HANGTIME
 // Hangtime: IN0=P1/P2, IN1=P3/P4; each player has Turbo, Shoot/Block,
 // Pass/Steal, Start, and Coin. joystick_2/3 provide the four-player cabinet.
 wire p1_up=joystick_0[3], p1_dn=joystick_0[2], p1_lf=joystick_0[1], p1_rt=joystick_0[0];
@@ -687,6 +790,53 @@ always @(posedge clk_sys) rst_pon <= RESET | ~locked;   // power-on only (sound 
 // does NOT include RESET (rst_pon does), which is the whole point: rst_pon would freeze too.
 reg  sdram_por_m = 1'b1, sdram_por = 1'b1;
 always @(posedge clk_sys) begin sdram_por_m <= ~locked; sdram_por <= sdram_por_m; end
+
+always @(posedge clk_sys) begin
+	if (sdram_por)
+		game_profile <= DEFAULT_GAME_PROFILE;
+	else if (profile_download && ioctl_wr && (ioctl_addr == 0)) begin
+		case (ioctl_dout[2:0])
+			3'd0, 3'd1, 3'd2, 3'd3, 3'd4, 3'd5, 3'd6:
+				game_profile <= ioctl_dout[2:0];
+			default:
+				game_profile <= DEFAULT_GAME_PROFILE;
+		endcase
+	end
+end
+
+wire        nvram_busy;
+wire        nvram_ext_en;
+wire        nvram_ext_wr;
+wire [15:0] nvram_ext_addr;
+wire  [7:0] nvram_ext_wdata;
+wire  [7:0] nvram_ext_rdata;
+wire        nvram_cpu_write;
+wire        nvram_dirty;
+
+wolf_nvram_bridge #(.NVRAM_BYTES(49152)) u_nvram_bridge (
+	.clk(clk_sys),
+	.rst_pon(rst_pon),
+	.ioctl_download(ioctl_download),
+	.ioctl_upload(ioctl_upload),
+	.ioctl_wr(ioctl_wr),
+	.ioctl_index(ioctl_index),
+	.ioctl_addr(ioctl_addr),
+	.ioctl_dout(ioctl_dout),
+	.ioctl_din(ioctl_din),
+	.ioctl_upload_req(ioctl_upload_req),
+	.autosave(~status[13]), // option is displayed On first; status bit means Off
+	.manual_save(status[14]),
+	.clear_nvram(status[15]),
+	.osd_status(OSD_STATUS),
+	.cpu_write_pulse(nvram_cpu_write),
+	.nvram_ext_en(nvram_ext_en),
+	.nvram_ext_wr(nvram_ext_wr),
+	.nvram_ext_addr(nvram_ext_addr),
+	.nvram_ext_wdata(nvram_ext_wdata),
+	.nvram_ext_rdata(nvram_ext_rdata),
+	.nvram_busy(nvram_busy),
+	.nvram_dirty(nvram_dirty)
+);
 
 reg [7:0] sw[2];
 always @(posedge clk_sys)
@@ -852,6 +1002,15 @@ assign {ov_r,ov_g,ov_b,ov_hs,ov_vs,ov_hb,ov_vb,ov_de} = '0;
 `ifdef NBA_HANGTIME
 localparam logic [127:0] GAME_PIC_RESPONSE =
 	128'h0000_4A0E_A018_4580_0614_C3B2_0301_8444; // accepted game-528 dev PIC
+`elsif OPEN_ICE
+localparam logic [127:0] GAME_PIC_RESPONSE =
+	128'h0000_4A0E_A018_4580_0614_C3B2_0301_8444; // accepted game-528 dev PIC
+`elsif WWF_MANIA
+localparam logic [127:0] GAME_PIC_RESPONSE =
+	128'h0000_4A0E_A018_4580_0614_C3B2_0301_8444; // accepted game-528 dev PIC
+`elsif MK3
+localparam logic [127:0] GAME_PIC_RESPONSE =
+	128'h0000_4A0E_A018_4580_0614_C3B2_0301_8444; // accepted game-528 dev PIC
 `elsif RAMPAGE_WT
 // rmpgwt = wunit_picemu serial 465 (midwunit.cpp:1767; dump 465_rampage_wt.u64).
 // 16-byte table captured live from MAME 0.280 (two fresh-NVRAM runs byte-identical):
@@ -863,7 +1022,33 @@ localparam logic [127:0] GAME_PIC_RESPONSE =
 localparam logic [127:0] GAME_PIC_RESPONSE =
 	128'h2B1E_4A0E_0217_6C60_B408_2509_DB01_9AF6; // captured UMK3 PIC
 `endif
-wolf_top #(.ROM_HEX(""), .PIC_RESPONSE_BYTES(GAME_PIC_RESPONSE)) wolf_top
+`ifdef WWF_MANIA
+localparam bit GAME_WWF_IO_SHUFFLE = 1'b1;
+`else
+localparam bit GAME_WWF_IO_SHUFFLE = 1'b0;
+`endif
+// Preserve the Wolf ASIC/MAME completion cadence that feeds each game's
+// software DMA queue. Page publication remains independently fenced on the
+// renderer and downstream VRAM write drain inside wolf_video/wolf_dma.
+localparam bit GAME_TIMED_IRQ_PUMP = 1'b1;
+`ifdef OPEN_ICE
+localparam bit GAME_PIC_STATUS_DELAY = 1'b0;
+`elsif WWF_MANIA
+localparam bit GAME_PIC_STATUS_DELAY = 1'b0;
+`elsif MK3
+localparam bit GAME_PIC_STATUS_DELAY = 1'b0;
+`else
+// Preserve the cabinet-confirmed timing of every established build profile,
+// including NBA Hangtime, Rampage, and UMK3.
+localparam bit GAME_PIC_STATUS_DELAY = 1'b1;
+`endif
+wolf_top #(
+	.ROM_HEX(""),
+	.PIC_RESPONSE_BYTES(GAME_PIC_RESPONSE),
+	.WWF_IO_SHUFFLE(GAME_WWF_IO_SHUFFLE),
+	.PIC_STATUS_DELAY(GAME_PIC_STATUS_DELAY),
+	.TIMED_IRQ_PUMP(GAME_TIMED_IRQ_PUMP)
+) wolf_top
 (
 	.clk(clk_sys),
 	.clk_cpu(clk_cpu),
@@ -875,6 +1060,14 @@ wolf_top #(.ROM_HEX(""), .PIC_RESPONSE_BYTES(GAME_PIC_RESPONSE)) wolf_top
 
 	.inputs(inputs),
 	.status(status),
+	.game_profile(active_game_profile),
+	.nvram_busy(nvram_busy),
+	.nvram_ext_en(nvram_ext_en),
+	.nvram_ext_wr(nvram_ext_wr),
+	.nvram_ext_addr(nvram_ext_addr),
+	.nvram_ext_wdata(nvram_ext_wdata),
+	.nvram_ext_rdata(nvram_ext_rdata),
+	.nvram_cpu_write(nvram_cpu_write),
 
 	.ioctl_download(game_download),
 	.ioctl_wr(yt_ioctl_wr),
@@ -886,7 +1079,10 @@ wolf_top #(.ROM_HEX(""), .PIC_RESPONSE_BYTES(GAME_PIC_RESPONSE)) wolf_top
 	.snd_dl_wr(1'b0),
 	.snd_dl_addr(18'd0),
 	.snd_dl_data(8'd0),
-	.dcs_dl_active(dcs_download),
+	// Hold the Wolf/DCS reset through the outer FIFO tail. The inner DDR
+	// writer's dcs_dl_busy covers the final accepted byte; together these
+	// terms prevent reset chatter between packed sound-ROM beats.
+	.dcs_dl_active(dcs_download | ~dcs_fifo_idle),
 	.dcs_dl_wr(dcsdl_dl_wr),
 	.dcs_dl_addr(dcsdl_dl_addr[21:0]),
 	.dcs_dl_data(dcsdl_dl_data),

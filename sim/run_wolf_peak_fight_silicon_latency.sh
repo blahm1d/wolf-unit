@@ -37,7 +37,7 @@ test -f "$TRACE" || {
   +CBUSY=2 +CRLAT=30 +CGAP=7 +ALLOW_TIMER_OVERRUN=1 \
   +EXPECT_BLITS=198 +EXPECT_WRITES=150546 +EXPECT_HASH=0bc2983e86e3a0ea | tee "$LOG"
 
-grep -q '^TIMED REPLAY: enabled=1 trigger_pulses=198 trig_entries=198 setup_entries=198' "$LOG"
+grep -Eq '^REPLAY: timed=1 .*trigger_pulses=198 trig_entries=198 setup_entries=198 ' "$LOG"
 grep -q '^WRITE ORACLE: blits=198 writes=150546 fnv64=0bc2983e86e3a0ea' "$LOG"
 grep -Eq '^QUEUE TELEMETRY: highwater=[0-9]+ overflow=0' "$LOG"
 grep -q '^PASS: live-fight frame retires' "$LOG"

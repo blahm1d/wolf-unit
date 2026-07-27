@@ -10,13 +10,16 @@
 module yunit_scanline #(
   parameter int FB_ADDR_W = 18,
   parameter int NCOL      = 512,     // entries to prefetch per row (>= visible cols)
-  parameter int FIRST_ROW = 0        // VRAM row displayed at frame top (= DISP_ROW0)
+  parameter int FIRST_ROW = 0,       // VRAM row displayed at frame top (= DISP_ROW0)
+  // Physical Midway VRAM has 512 rows. Keep the line-buffer identity at nine
+  // bits even when a caller widens FB_ADDR_W for CPU/DMA address spill.
+  parameter int ROW_ADDR_W = 9
 )(
   input  logic         clk,
   input  logic         rst,
   input  logic         ce_pix,                 // pixel-clock enable (gates the readout only)
   input  logic         vblank,                 // frame boundary: reprime for the top row
-  input  logic [FB_ADDR_W-10:0] frame_row0,     // committed first row for the frame (DPYSTRT page)
+  input  logic [ROW_ADDR_W-1:0] frame_row0,     // committed physical first row (DPYSTRT page)
   input  logic [FB_ADDR_W-1:0] vram_raddr,     // (row<<9)|col  (from yunit_video)
   output logic [15:0]  vram_rdata,             // registered, 1 ce_pix latency (matches BRAM model)
   output logic         scan_req,
@@ -24,8 +27,8 @@ module yunit_scanline #(
   input  logic [15:0]  scan_data,
   input  logic         scan_ack
 );
-  localparam int ROWW = FB_ADDR_W - 9;
-  wire [ROWW-1:0] req_row = vram_raddr[FB_ADDR_W-1:9];
+  localparam int ROWW = ROW_ADDR_W;
+  wire [ROWW-1:0] req_row = vram_raddr[9+ROWW-1:9];
   wire [8:0]      req_col = vram_raddr[8:0];
 
   (* ramstyle = "no_rw_check, M10K" *) logic [15:0] lb [0:1023];

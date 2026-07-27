@@ -13,7 +13,15 @@ module wolf_dcs_board #(
     parameter integer CLK_HZ = 80000000,
     parameter integer DCS_CORE_HZ = 32000000,
     parameter DCS_PMFILE = "pm.hex",
-    parameter integer PCM_AW = 10       // 1024 samples
+    parameter integer PCM_AW = 10,      // 1024 samples
+    // Fade the first 2^N samples after each board reset. At DCS1's 31.25 kHz
+    // rate the default is 32.768 ms. This is a one-shot de-click envelope,
+    // not a cabinet-volume or permanent PCM gain control.
+    parameter integer STARTUP_RAMP_BITS = 10,
+    // A live Wolf host-reset can arrive while the external DAC is holding a
+    // non-zero sample. Decay that held sample over 2^N DAC slots instead of
+    // cutting it to zero on an arbitrary 80 MHz clock.
+    parameter integer RESET_FADE_BITS = 8
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -152,26 +160,108 @@ module wolf_dcs_board #(
     wire pcm_push = dcs_sample_we && (pcm_used != PCM_N);
     wire pcm_pop  = dac_slot_ce && (pcm_used != 0);
 
+    localparam logic [STARTUP_RAMP_BITS:0] STARTUP_GAIN_FULL =
+        {1'b1, {STARTUP_RAMP_BITS{1'b0}}};
+    logic [STARTUP_RAMP_BITS:0] startup_gain;
+    wire signed [15:0] pcm_head = $signed(pcm_fifo[pcm_rp]);
+    wire signed [STARTUP_RAMP_BITS+1:0] startup_gain_signed =
+        $signed({1'b0, startup_gain});
+    wire signed [STARTUP_RAMP_BITS+17:0] startup_product =
+        pcm_head * startup_gain_signed;
+
+    logic host_reset_d;
+    logic reset_fade_active;
+    logic [15:0] reset_fade_step;
+    localparam logic [16:0] RESET_FADE_ROUND =
+        (17'd1 << RESET_FADE_BITS) - 1'b1;
+    wire [16:0] reset_fade_magnitude =
+        audio[15] ? ({1'b0, ~audio} + 1'b1) : {1'b0, audio};
+    // Ceiling division guarantees bounded convergence even for low-level
+    // samples, while using only a shift and add (no second audio multiplier).
+    wire [16:0] reset_fade_rounded =
+        reset_fade_magnitude + RESET_FADE_ROUND;
+    wire [15:0] reset_fade_step_next =
+        reset_fade_rounded >> RESET_FADE_BITS;
+
     always_ff @(posedge clk) begin
         if (rst) begin
             pcm_wp   <= '0;
             pcm_rp   <= '0;
             pcm_used <= '0;
             audio    <= '0;
+            startup_gain <= '0;
+            host_reset_d <= 1'b0;
+            reset_fade_active <= 1'b0;
+            reset_fade_step <= '0;
         end else begin
-            if (pcm_push) begin
-                pcm_fifo[pcm_wp] <= dcs_sample;
-                pcm_wp <= pcm_wp + 1'b1;
+            host_reset_d <= host_reset;
+
+            // Capture the actual held DAC level on the rising edge.  The
+            // fade continues even if the host-reset strobe is short.
+            if (host_reset && !host_reset_d) begin
+                if (audio != 0) begin
+                    reset_fade_active <= 1'b1;
+                    reset_fade_step <= reset_fade_step_next;
+                end else begin
+                    reset_fade_active <= 1'b0;
+                    reset_fade_step <= '0;
+                end
             end
-            if (pcm_pop) begin
-                audio <= pcm_fifo[pcm_rp];
-                pcm_rp <= pcm_rp + 1'b1;
+
+            if (host_reset) begin
+                pcm_wp   <= '0;
+                pcm_rp   <= '0;
+                pcm_used <= '0;
+                startup_gain <= '0;
+            end else begin
+                if (pcm_push) begin
+                    pcm_fifo[pcm_wp] <= dcs_sample;
+                    pcm_wp <= pcm_wp + 1'b1;
+                end
+                if (pcm_pop) begin
+                    // While the old held sample fades, consume new DSP output
+                    // without publishing it. This keeps the FIFO bounded and
+                    // lets the ordinary startup ramp begin from exact silence.
+                    if (!reset_fade_active) begin
+                        if (startup_gain != STARTUP_GAIN_FULL) begin
+                            audio <= startup_product >>> STARTUP_RAMP_BITS;
+                            startup_gain <= startup_gain + 1'b1;
+                        end else begin
+                            // Full-gain bypass is exact: normal game audio is
+                            // not multiplied or attenuated after startup.
+                            audio <= pcm_head;
+                        end
+                    end
+                    pcm_rp <= pcm_rp + 1'b1;
+                end
+                unique case ({pcm_push, pcm_pop})
+                    2'b10: pcm_used <= pcm_used + 1'b1;
+                    2'b01: pcm_used <= pcm_used - 1'b1;
+                    default: ;
+                endcase
             end
-            unique case ({pcm_push, pcm_pop})
-                2'b10: pcm_used <= pcm_used + 1'b1;
-                2'b01: pcm_used <= pcm_used - 1'b1;
-                default: ;
-            endcase
+
+            // This assignment has priority over a coincident FIFO pop. Audio
+            // therefore changes only at the external 31.25 kHz DAC cadence.
+            if (reset_fade_active && dac_slot_ce) begin
+                if (!audio[15]) begin
+                    if ({1'b0, audio} <= {1'b0, reset_fade_step}) begin
+                        audio <= '0;
+                        reset_fade_active <= 1'b0;
+                    end else begin
+                        audio <= $signed(audio) -
+                                 $signed({1'b0, reset_fade_step});
+                    end
+                end else begin
+                    if (reset_fade_magnitude <= {1'b0, reset_fade_step}) begin
+                        audio <= '0;
+                        reset_fade_active <= 1'b0;
+                    end else begin
+                        audio <= $signed(audio) +
+                                 $signed({1'b0, reset_fade_step});
+                    end
+                end
+            end
         end
     end
 endmodule

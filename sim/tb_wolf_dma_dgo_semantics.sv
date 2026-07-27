@@ -21,7 +21,7 @@ module tb_wolf_dma_dgo_semantics;
   localparam logic [15:0] CMD_STOP_8BPP = 16'h0002;
   localparam logic [4:0]  STATE_IDLE   = 5'd0;
   localparam logic [4:0]  STATE_ROWCHK = 5'd3;
-  localparam logic [4:0]  STATE_WR     = 5'd16;
+  localparam logic [4:0]  STATE_WR     = 5'd17;
 
   localparam int SRC_LATENCY      = 12;
   localparam int HALT_CYCLES      = 64;

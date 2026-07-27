@@ -102,7 +102,10 @@ module wolf_mem
   parameter     NB_VRAM_HEX = "../../mame-gospel/trace/nearblit/vram.hex",
   parameter     NB_RAM_HEX  = "../../mame-gospel/trace/nearblit/ram.hex",
   parameter     NB_PAL_HEX  = "../../mame-gospel/trace/nearblit/pal.hex",
-  parameter     NB_CMOS_HEX = "../../mame-gospel/trace/nearblit/cmos.hex"
+  parameter     NB_CMOS_HEX = "../../mame-gospel/trace/nearblit/cmos.hex",
+  // WWF WrestleMania installs a game-specific physical-to-logical I/O address
+  // shuffler. All other Wolf games retain the reset identity map.
+  parameter bit WWF_IO_SHUFFLE = 1'b0
 )(
   input  logic        clk,
   input  logic        rst,
@@ -142,6 +145,9 @@ module wolf_mem
   // all-ones). MAME io_r cases 0-3 return m_ports[0..3] (IN0/IN1/IN2/DSW). See
   // midwunit.cpp INPUT_PORTS mk3 (IN0 = P1/P2 joy + HP/Blk/HK, IN1 = LP/LK/Run, DSW).
   input  logic [63:0]           inputs,
+  // One-RBF master override. Legacy simulations may leave this open and keep
+  // using the WWF_IO_SHUFFLE elaboration parameter.
+  input  logic                  wwf_io_shuffle_i,
 
   // ---- Sound: DCS byte latch (0x01680000 sound_r/w, midwunit_m.cpp:364/379) ----
   // sound_w -> m_dcs->data_w(data & 0xff); io_w case1 bit4 resets the DCS. sound_r
@@ -190,7 +196,16 @@ module wolf_mem
   input  logic                  erase_start,   // 1-clk pulse: run one sweep
   input  logic [8:0]            erase_row0,    // first DISPLAYED VRAM row
   input  logic [9:0]            erase_lines,   // visible scanline count
-  output logic                  erase_busy
+  output logic                  erase_busy,
+
+  // MiSTer index-4 NVRAM side port. The wrapper holds the game in reset while
+  // this byte port writes CMOS; uploads are read-only and may run live.
+  input  logic                  nvram_ext_en,
+  input  logic                  nvram_ext_wr,
+  input  logic [15:0]           nvram_ext_addr,
+  input  logic [7:0]            nvram_ext_wdata,
+  output logic [7:0]            nvram_ext_rdata,
+  output logic                  nvram_cpu_write
 `ifdef YM_EXT_RD
   // Phase 6 W1: external read-only-region port (SDRAM-backed). The unpacked gfx
   // array (1.5 MB) and program ROM (256 KB) OOM Quartus as on-chip RAM, so the CPU
@@ -316,9 +331,27 @@ module wolf_mem
   logic        videobank = 1'b0;         // CONTROL bit 11: 1 = pixel plane, 0 = palette-base plane
   logic  [1:0] gfxbank   = 2'd0;         // CONTROL bits 9:8: 8MB gfx quadrant (m_gfxbank_offset)
   logic [15:0] control_word = 16'd0;     // last CONTROL word (midwunit_control_r returns it)
+  // MAME midwunit_m.cpp m_ioshuffle[16]. WWF writes selector 0..4 to
+  // physical I/O offset 0; every selector first restores i%8, then overrides
+  // five physical offsets. Keeping the literal table makes reads and writes
+  // share exactly the same mapping.
+  logic [2:0] ioshuffle [0:15];
+  logic       wwf_io_shuffle_active;
+  always_comb begin
+    wwf_io_shuffle_active = WWF_IO_SHUFFLE;
+    case (wwf_io_shuffle_i)
+      1'b1:    wwf_io_shuffle_active = 1'b1;
+      default: wwf_io_shuffle_active = WWF_IO_SHUFFLE;
+    endcase
+  end
   // CMOS one-shot write-enable latch: set by a write to CMOSEN (0x01480000,
   // cmos_enable_w), consumed by the next CMOS write (cmos_w). midwunit_m.cpp:26/32.
   logic        cmos_we   = 1'b0;
+  logic        hw_cmos_write_ok = 1'b0;
+  wire         nvram_ext_active = (nvram_ext_en === 1'b1);
+  wire         nvram_ext_write = nvram_ext_active &&
+                                  (nvram_ext_wr === 1'b1) &&
+                                  (nvram_ext_addr < (CMOS_WORDS * 2));
   assign gfxbank_o = gfxbank;
   // Autoerase: T/Wolf video has NO autoerase_line (midtunit_v.cpp) — this stays 0
   // FOREVER so the retained (Y-unit) autoerase engine never triggers. The frame
@@ -583,7 +616,7 @@ module wolf_mem
         // runs = the cab's endless gfx-window-read / zero-blit black-screen loop.
         // The `inputs` bus packing is {DSW, IN2, IN1, IN0} (wolf_top.sv:56).
         rel = gw - WB_IO;
-        case (rel[2:0])
+        case (wwf_io_shuffle_active ? ioshuffle[rel[3:0]] : rel[2:0])
           3'd0: read_word = inputs[15:0];    // IN0 (m_ports[0])
           3'd1: read_word = inputs[31:16];   // IN1 (m_ports[1])
           3'd2: read_word = inputs[63:48];   // DSW (m_ports[2], midwunit.h:35)
@@ -760,14 +793,19 @@ module wolf_mem
   logic [17:0] ram_aa,ram_ba; logic ram_awe,ram_bwe; logic [15:0] ram_awd,ram_bwd,ram_aq,ram_bq;
   logic [14:0] pal_aa,pal_ba; logic pal_awe,pal_bwe; logic [15:0] pal_awd,pal_bwd,pal_aq,pal_bq;
   logic [14:0] nv_aa, nv_ba;  logic nv_awe, nv_bwe;  logic [15:0] nv_awd, nv_bwd, nv_aq, nv_bq;
+  logic        nvram_ext_lane_q;
   always_comb begin
     // route shared engine ports to the selected array; deselected arrays idle.
     ram_aa=eng_aa[17:0]; ram_ba=eng_ba[17:0]; ram_awd=eng_awd; ram_bwd=eng_bwd;
     pal_aa=eng_aa[14:0]; pal_ba=eng_ba[14:0]; pal_awd=eng_awd; pal_bwd=eng_bwd;
-    nv_aa =eng_aa[14:0]; nv_ba =eng_ba[14:0]; nv_awd =eng_awd; nv_bwd =eng_bwd;
+    nv_aa =eng_aa[14:0];
+    nv_ba =nvram_ext_active ? nvram_ext_addr[15:1] : eng_ba[14:0];
+    nv_awd=eng_awd; nv_bwd=eng_bwd;
     ram_awe=(hsel==2'd0)&eng_awe; ram_bwe=(hsel==2'd0)&eng_bwe;
     pal_awe=(hsel==2'd1)&eng_awe; pal_bwe=(hsel==2'd1)&eng_bwe;
-    nv_awe =(hsel==2'd2)&eng_awe; nv_bwe =(hsel==2'd2)&eng_bwe;
+    // CMOS writes are one-shot gated by CMOSEN. Reads always remain available.
+    nv_awe =(hsel==2'd2)&eng_awe&hw_cmos_write_ok;
+    nv_bwe =(hsel==2'd2)&eng_bwe&hw_cmos_write_ok;
     eng_aq = (hsel==2'd0)?ram_aq : (hsel==2'd1)?pal_aq : nv_aq;
     eng_bq = (hsel==2'd0)?ram_bq : (hsel==2'd1)?pal_bq : nv_bq;
   end
@@ -782,7 +820,20 @@ module wolf_mem
   always @(posedge clk) begin if (pal_awe) pal[pal_aa]  <= pal_awd;  pal_aq <= pal[pal_aa];  end
   always @(posedge clk) begin if (pal_bwe) pal[pal_ba]  <= pal_bwd;  pal_bq <= pal[pal_ba];  end
   always @(posedge clk) begin if (nv_awe)  nvram[nv_aa] <= nv_awd;   nv_aq  <= nvram[nv_aa]; end
-  always @(posedge clk) begin if (nv_bwe)  nvram[nv_ba] <= nv_bwd;   nv_bq  <= nvram[nv_ba]; end
+  always @(posedge clk) begin
+    if (nvram_ext_active) begin
+      if (nvram_ext_write) begin
+        if (nvram_ext_addr[0]) nvram[nv_ba][15:8] <= nvram_ext_wdata;
+        else                   nvram[nv_ba][7:0]  <= nvram_ext_wdata;
+      end
+      nv_bq <= nvram[nv_ba];
+      nvram_ext_lane_q <= nvram_ext_addr[0];
+    end else begin
+      if (nv_bwe) nvram[nv_ba] <= nv_bwd;
+      nv_bq <= nvram[nv_ba];
+    end
+  end
+  assign nvram_ext_rdata = nvram_ext_lane_q ? nv_bq[15:8] : nv_bq[7:0];
 
   // W3: tap palette writes for the video scanout mirror (pal_awe/pal_bwe already
   // include the hsel==PAL select, so they pulse only on real palette writes).
@@ -796,6 +847,13 @@ module wolf_mem
   end
 `else
   wire is_hwram = 1'b0;   // engine disabled: all regions use the functional path
+  always_comb begin
+    if (nvram_ext_addr < (CMOS_WORDS * 2))
+      nvram_ext_rdata = nvram_ext_addr[0]
+                       ? nvram[nvram_ext_addr[15:1]][15:8]
+                       : nvram[nvram_ext_addr[15:1]][7:0];
+    else nvram_ext_rdata = 8'h00;
+  end
 `endif
 
 `ifdef USE_HW_VRAM
@@ -1011,6 +1069,16 @@ module wolf_mem
   // sim_memory_model. This is the functional model; the synthesizable HW memory
   // controller (Phase 6) drops the initial and uses always_ff.
   always @(posedge clk) begin
+`ifndef USE_HW_RAM
+    // Functional/simulation backend for the same byte-wide persistence port.
+    // Restore/clear holds the integrated game in reset, preventing a CPU clash.
+    if (nvram_ext_write) begin
+      if (nvram_ext_addr[0])
+        nvram[nvram_ext_addr[15:1]][15:8] <= nvram_ext_wdata;
+      else
+        nvram[nvram_ext_addr[15:1]][7:0] <= nvram_ext_wdata;
+    end
+`endif
     if (rst) begin
       state     <= M_IDLE;
       mem_ack   <= 1'b0;
@@ -1027,9 +1095,13 @@ module wolf_mem
       pic_reset     <= 1'b0;
       watchdog_kick <= 1'b0;
       cmos_we       <= 1'b0;   // CMOS write disabled until a CMOSEN write arms it
+      hw_cmos_write_ok <= 1'b0;
+      nvram_cpu_write <= 1'b0;
       videobank     <= 1'b0;
       gfxbank       <= 2'd0;
       control_word  <= 16'd0;
+      for (int io_i = 0; io_i < 16; io_i++)
+        ioshuffle[io_i] <= io_i[2:0];
       er_run     <= 1'b0;
 `ifdef YM_EXT_RD
       gfx_rd     <= 1'b0;
@@ -1056,6 +1128,7 @@ module wolf_mem
       snd_data_rd   <= 1'b0;
       pic_wr        <= 1'b0;
       watchdog_kick <= 1'b0;
+      nvram_cpu_write <= 1'b0;
 
       // Blitter VRAM write (independent of the CPU access FSM). The blitter
       // never writes the same pixel the CPU is mid-accessing (the CPU polls
@@ -1194,8 +1267,20 @@ module wolf_mem
             // RAM/PAL/CMOS -> clocked BRAM window engine (multi-cycle). The read
             // of w0/w1 is issued combinationally (eng ports) this cycle; captured
             // in M_HR1. Field math unchanged (hwin/hmerged mirror win_s/merged_s).
-            mem_ack <= 1'b0;
-            state   <= M_HR1;
+            if (region == R_CMOS && nvram_ext_active) begin
+              // Upload borrows CMOS port B. Retry a coincident CPU CMOS access
+              // in M_ACK after the upload ends.
+              mem_ack <= 1'b0;
+              state <= M_ACK;
+            end else begin
+              if (region == R_CMOS && we_q) begin
+                // Capture and consume CMOSEN before the multi-cycle writeback.
+                hw_cmos_write_ok <= cmos_we;
+                cmos_we <= 1'b0;
+              end
+              mem_ack <= 1'b0;
+              state   <= M_HR1;
+            end
           end else if (is_hwvram) begin
             mem_ack <= 1'b0;
 `ifdef USE_SDRAM_VRAM
@@ -1359,6 +1444,7 @@ module wolf_mem
                   if (lastb >= 6'd16 && (wrel+1) < CMOSW) nvram[wrel + 1] <= merged_s[31:16];
                   if (lastb >= 6'd32 && (wrel+2) < CMOSW) nvram[wrel + 2] <= merged_s[47:32];
                   cmos_we <= 1'b0;                       // one-shot consumed
+                  nvram_cpu_write <= 1'b1;
                 end
               end
 `endif
@@ -1396,11 +1482,42 @@ module wolf_mem
             // watchdog strobe (no-op). MAME passes ~D[4] into its active-LOW DCS
             // reset_w input, so its observable held-reset level is D[4].
             if (region == R_IO) begin
-              unique case ((widx - WB_IO) & 28'd7)
-                28'd1: begin snd_reset <= wd_q[4]; pic_reset <= wd_q[5]; end
-                28'd3: watchdog_kick <= 1'b1;            // 1-clk pulse
-                default: ;
-              endcase
+              wrel = widx - WB_IO;
+              if (wwf_io_shuffle_active && (wrel[3:0] == 4'd0)) begin
+                // install_write_handler(0x01800000..0x0180000f):
+                // selector writes replace normal io_w at physical offset 0.
+                for (int io_i = 0; io_i < 16; io_i++)
+                  ioshuffle[io_i] <= io_i[2:0];
+                unique case (wd_q[15:0])
+                  16'd1: begin
+                    ioshuffle[4] <= 3'd0; ioshuffle[8] <= 3'd1;
+                    ioshuffle[1] <= 3'd2; ioshuffle[9] <= 3'd3;
+                    ioshuffle[2] <= 3'd4;
+                  end
+                  16'd2: begin
+                    ioshuffle[8] <= 3'd0; ioshuffle[2] <= 3'd1;
+                    ioshuffle[4] <= 3'd2; ioshuffle[6] <= 3'd3;
+                    ioshuffle[1] <= 3'd4;
+                  end
+                  16'd3: begin
+                    ioshuffle[1] <= 3'd0; ioshuffle[8] <= 3'd1;
+                    ioshuffle[2] <= 3'd2; ioshuffle[10] <= 3'd3;
+                    ioshuffle[5] <= 3'd4;
+                  end
+                  16'd4: begin
+                    ioshuffle[2] <= 3'd0; ioshuffle[4] <= 3'd1;
+                    ioshuffle[1] <= 3'd2; ioshuffle[7] <= 3'd3;
+                    ioshuffle[8] <= 3'd4;
+                  end
+                  default: ; // selector 0 or invalid data = identity map
+                endcase
+              end else begin
+                unique case (wwf_io_shuffle_active ? ioshuffle[wrel[3:0]] : wrel[2:0])
+                  3'd1: begin snd_reset <= wd_q[4]; pic_reset <= wd_q[5]; end
+                  3'd3: watchdog_kick <= 1'b1;            // 1-clk pulse
+                  default: ;
+                endcase
+              end
             end
             mem_rdata <= 32'h0;
             mem_ack   <= 1'b1;         // writes/register-sets complete this cycle
@@ -1472,6 +1589,10 @@ module wolf_mem
             if (lastb >= 6'd32 && hval[2]) begin
               state <= M_HW2;         // need a 3rd write (only 2 ports)
             end else begin
+              if (region == R_CMOS) begin
+                if (hw_cmos_write_ok) nvram_cpu_write <= 1'b1;
+                hw_cmos_write_ok <= 1'b0;
+              end
               mem_ack <= 1'b1;
               state   <= M_IDLE;
             end
@@ -1482,6 +1603,10 @@ module wolf_mem
           end
         end
         M_HW2: begin                  // 3rd-word write (eng_awe drives hidx2)
+          if (region == R_CMOS) begin
+            if (hw_cmos_write_ok) nvram_cpu_write <= 1'b1;
+            hw_cmos_write_ok <= 1'b0;
+          end
           mem_ack <= 1'b1;
           state   <= M_IDLE;
         end

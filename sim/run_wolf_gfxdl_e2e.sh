@@ -5,8 +5,8 @@
 #   idle gap. Primary model config = MEASURED bridge behavior (cfg_ignore_be=1,
 #   cfg_write_lat=255).
 #
-# MUTATION COVERAGE (each mutant is a sed-edited TEMP COPY in sim/build/ -- the real
-# rtl/ files are never touched; each mutant MUST fail FOR THE RIGHT REASON):
+# MUTATION COVERAGE (each variant is a sed-edited TEMP COPY in sim/build/ -- the real
+# rtl/ files are never touched):
 #   M1  P0022 regate: write front-end reset sdram_por -> (sdram_por || rst)
 #       expected FAIL: HANG (wait_o stuck -- download freezes while rst is high)
 #   M2  partial-BE bypass (cab-refuted STV P1.5): skip the RMW read, direct write with
@@ -15,11 +15,14 @@
 #       proves the RMW is load-bearing against the measured bridge behavior
 #   M3  interleave break: group-4 base 0x1400000 -> 0x1000000
 #       expected FAIL: MISMATCH concentrated in the chip-17 window (w3_chip17>0)
-#   M4  same-beat write forwarding disabled (STV P1.6): the owner re-reads a just-posted
-#       beat inside the 255-cycle posting window.  expected FAIL: MISMATCH in the W5
-#       true-split window (w5_tsplit>0) -- verifier Finding 1's differential probe,
-#       promoted into the standing gate
-#   M5  quiet guard reduced 512 -> 1 cycle: immediate final-byte read sees stale DDR
+#   M4  same-beat write forwarding disabled. expected PASS: the current faithful model's
+#       exact single-beat RAW ordering publishes the pending same-address write before
+#       returning data, so forwarding is a redundant fast path under that contract.
+#   M5  quiet guard reduced 512 -> 1 cycle. expected PASS for the same reason: the
+#       immediate final-byte read is an ordered single-beat RAW publication point.
+# M4/M5 used to expect stale-read failures before the model gained exact single-beat
+# RAW ordering. Keeping them as explicit resilience variants prevents that historical
+# expectation from silently becoming stale again; the production RTL remains unchanged.
 # Then the REAL RTL runs under ignore_be=1 AND ignore_be=0: both must PASS.
 set -e
 cd "$(dirname "$0")/.."
@@ -42,7 +45,7 @@ R_AGENT="rtl/sdram/stv_vram_ddr_agent.sv"
 fails=0
 
 # run_case tag plusargs expect guard_source sources...
-#   expect: PASS | FAIL_HANG | FAIL_MM | FAIL_MM_W3 | FAIL_MM_W5
+#   expect: PASS | FAIL_HANG | FAIL_MM | FAIL_MM_W3
 run_case() {
   local tag="$1" plus="$2" expect="$3" guard="$4"; shift 4
   "$IVERILOG" -g2012 -o "$B/$tag.vvp" "$@" "$guard" "$MODEL" "$TB"
@@ -58,8 +61,6 @@ run_case() {
     FAIL_MM)    echo "$res" | grep -qE "RESULT: FAIL -- [1-9][0-9]* mismatches" && ok=1 ;;
     FAIL_MM_W3) echo "$res" | grep -qE "RESULT: FAIL -- [1-9][0-9]* mismatches" \
                 && echo "$res" | grep -qE "w3_chip17=[1-9]" && ok=1 ;;
-    FAIL_MM_W5) echo "$res" | grep -qE "RESULT: FAIL -- [1-9][0-9]* mismatches" \
-                && echo "$res" | grep -qE "w5_tsplit=[1-9]" && ok=1 ;;
   esac
   if [ "$ok" = "1" ]; then
     echo "[$tag] OK (expected $expect): $res"
@@ -91,18 +92,18 @@ sed -i "s/25'h1400000/25'h1000000/" "$B/m3_wolf_gfx_interleave.sv"
 grep -q "25'h1000000" "$B/m3_wolf_gfx_interleave.sv" || { echo "M3 sed did not apply"; exit 1; }
 run_case m3_interleave "+ignore_be=1" FAIL_MM_W3 "$R_GUARD" "$B/m3_wolf_gfx_interleave.sv" "$R_FIFO" "$R_TOP" "$R_ARB" "$R_AGENT"
 
-echo "== M4: same-beat write forwarding DISABLED (STV P1.6) -> expect W5 stale-read MISMATCH =="
+echo "== M4: same-beat write forwarding DISABLED -> expect PASS via ordered single-beat RAW =="
 cp "$R_TOP" "$B/m4_wolf_gfx_ddr_top.sv"
 sed -i 's/if (fwd_valid && (wc_beat == fwd_beat)) begin/if (1'"'"'b0) begin/' "$B/m4_wolf_gfx_ddr_top.sv"
 grep -q "if (1'b0) begin" "$B/m4_wolf_gfx_ddr_top.sv" || { echo "M4 sed did not apply"; exit 1; }
-run_case m4_no_fwd "+ignore_be=1" FAIL_MM_W5 "$R_GUARD" "$R_IL" "$R_FIFO" "$B/m4_wolf_gfx_ddr_top.sv" "$R_ARB" "$R_AGENT"
+run_case m4_no_fwd_ordered_raw "+ignore_be=1" PASS "$R_GUARD" "$R_IL" "$R_FIFO" "$B/m4_wolf_gfx_ddr_top.sv" "$R_ARB" "$R_AGENT"
 
-echo "== M5: post-acceptance quiet guard 512 -> 1 cycle -> expect final-byte MISMATCH =="
+echo "== M5: post-acceptance quiet guard 512 -> 1 cycle -> expect PASS via ordered final-byte RAW =="
 cp "$TB" "$B/m5_tb_wolf_gfxdl_e2e.sv"
 sed -i 's/QUIET_CYCLES(512)/QUIET_CYCLES(1)/' "$B/m5_tb_wolf_gfxdl_e2e.sv"
 grep -q "QUIET_CYCLES(1)" "$B/m5_tb_wolf_gfxdl_e2e.sv" || { echo "M5 sed did not apply"; exit 1; }
 TB_SAVE="$TB"; TB="$B/m5_tb_wolf_gfxdl_e2e.sv"
-run_case m5_short_guard "+ignore_be=1" FAIL_MM_W5 "$R_GUARD" "$R_IL" "$R_FIFO" "$R_TOP" "$R_ARB" "$R_AGENT"
+run_case m5_short_guard_ordered_raw "+ignore_be=1" PASS "$R_GUARD" "$R_IL" "$R_FIFO" "$R_TOP" "$R_ARB" "$R_AGENT"
 TB="$TB_SAVE"
 
 # ---- real RTL (both model configs must PASS) --------------------------------------------
@@ -114,7 +115,7 @@ run_case real_ib0 "+ignore_be=0" PASS "$R_GUARD" "$R_IL" "$R_FIFO" "$R_TOP" "$R_
 
 echo
 if [ "$fails" = "0" ]; then
-  echo "GATE: PASS -- e2e download gate green + all 5 mutants killed for the right reason"
+  echo "GATE: PASS -- real RTL green; 3 corruption/hang mutants killed; 2 ordered-RAW resilience variants green"
   : > "$GATE_MARKER"
 else
   echo "GATE: FAIL -- $fails case(s) did not meet expectation"

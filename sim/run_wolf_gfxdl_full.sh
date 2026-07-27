@@ -52,7 +52,11 @@ if [ -n "$QUESTA_BIN" ]; then
   mkdir -p "$(dirname "$QWORK")"
   "$VLIB" "$QWORK"
   echo "compiling: $TB (Questa)"
-  "$VLOG" -sv -suppress 2892 -work "$QWORK" \
+  # ModelSim ASE 10.5b misclassifies typed SystemVerilog input ports under
+  # `default_nettype none` unless their port kind is selected explicitly.
+  # Modern Questa's relaxed default already chooses var for these ports, so
+  # spelling it out is behavior-preserving and keeps the license-free fallback usable.
+  "$VLOG" -sv -svinputport=var -work "$QWORK" \
     ../rtl/wolf/wolf_gfx_interleave.sv \
     ../rtl/wolf/wolf_gfxdl_fifo.sv \
     ../rtl/sdram/stv_vram_ddr_agent.sv \

@@ -20,6 +20,9 @@ module wolf_top
   parameter ROM_HEX = "umk3_maindata.hex",
   parameter logic [127:0] PIC_RESPONSE_BYTES =
       128'h2B1E_4A0E_0217_6C60_B408_2509_DB01_9AF6,
+  parameter bit WWF_IO_SHUFFLE = 1'b0,
+  parameter bit PIC_STATUS_DELAY = 1'b1,
+  parameter bit TIMED_IRQ_PUMP = 1'b1,
   // video geometry — WOLF (UMK3): 400x254, 34010-programmed raster (wolf_video)
   parameter int H_ACT=400, H_FP=5, H_SYNC=43, H_BP=58,
   parameter int V_ACT=254, V_FP=15, V_SYNC=3, V_BP=17,
@@ -57,6 +60,16 @@ module wolf_top
 
   input  logic [63:0] inputs,     // {DSW, IN2, IN1, IN0}, active-low
   input  logic [31:0] status,     // OSD menu status (bit 7 = CRT geometry enable, etc.)
+  input  logic [2:0]  game_profile, // MRA index-3 runtime Wolf game selector
+
+  // MiSTer index-4 persistence side port for the 48 KiB Wolf CMOS image.
+  input  logic        nvram_busy,
+  input  logic        nvram_ext_en,
+  input  logic        nvram_ext_wr,
+  input  logic [15:0] nvram_ext_addr,
+  input  logic [7:0]  nvram_ext_wdata,
+  output logic [7:0]  nvram_ext_rdata,
+  output logic        nvram_cpu_write,
 
   // ioctl ROM download -> SDRAM word writes (gfx@GFXW_BASE, prog ROM@ROMW_BASE).
   // The MRA/loader presents a linear WORD address matching the SDRAM layout.
@@ -170,7 +183,9 @@ module wolf_top
   // wait until the ROMs are loaded and the gfx is unpacked. DCS ROM download is also
   // held until its byte FIFO and DDR writer are fully drained.
   wire  dcs_dl_busy;
-  wire  core_rst = rst | ~sdram_ready | ioctl_download | dcs_dl_active | dcs_dl_busy | ~unp_done;
+  wire  nvram_busy_active = (nvram_busy === 1'b1);
+  wire  core_rst = rst | ~sdram_ready | ioctl_download | dcs_dl_active |
+                   dcs_dl_busy | ~unp_done | nvram_busy_active;
 
   // ---- CPU on clk + clock-enable (P0019: NO separate async clk_cpu) -----------
   // HISTORY: the CPU used to run on a separate clk_cpu (~24 MHz) PLL tap, with
@@ -186,15 +201,24 @@ module wolf_top
   // the next cpu_ce. No synchronizer delay remains because no domain crossing exists.
   // The long CPU combinational path (~30 MHz max) gets 4 clk periods via a
   // 4:1 multicycle in rtl/sdram.sdc (cpu_ce -> memsys and back).
-  `ifdef RAMPAGE_WT
   logic [2:0] ce_div;
-  always_ff @(posedge clk) if (rst) ce_div <= 3'd0; else ce_div <= (ce_div == 3'd4) ? 3'd0 : ce_div + 3'd1;
-  wire cpu_ce = (ce_div == 3'd0);          // 80 MHz / 5 = 16 MHz for Rampage (timing margin)
-  `else
-  logic [1:0] ce_div;
-  always_ff @(posedge clk) if (rst) ce_div <= 2'd0; else ce_div <= ce_div + 2'd1;
-  wire cpu_ce = (ce_div == 2'd0);          // 80 MHz / 4 = 20 MHz for Hangtime/UMK3
-  `endif
+  logic       rampage_profile;
+  always_comb begin
+    rampage_profile = 1'b0;
+    case (game_profile)
+      3'd6:    rampage_profile = 1'b1;
+      default: rampage_profile = 1'b0;
+    endcase
+  end
+  always_ff @(posedge clk) begin
+    if (rst)
+      ce_div <= 3'd0;
+    else if (ce_div == (rampage_profile ? 3'd4 : 3'd3))
+      ce_div <= 3'd0;
+    else
+      ce_div <= ce_div + 3'd1;
+  end
+  wire cpu_ce = (ce_div == 3'd0); // 20 MHz normally; 16 MHz for Rampage
 
   // Reset synchronizer into clk, shared by the core AND the CDC (both single-clock now).
   // core_rst is a raw combinational term; reclocking its deassertion into clk gives clean
@@ -369,7 +393,10 @@ module wolf_top
 `endif
   wolf_memsys #(
     .ROM_HEX(ROM_HEX), .RAM_WORDS(32'h40000),
-    .PIC_RESPONSE_BYTES(PIC_RESPONSE_BYTES)
+    .PIC_RESPONSE_BYTES(PIC_RESPONSE_BYTES),
+    .WWF_IO_SHUFFLE(WWF_IO_SHUFFLE),
+    .PIC_STATUS_DELAY(PIC_STATUS_DELAY),
+    .TIMED_IRQ_PUMP(TIMED_IRQ_PUMP)
   ) u_sys (
     .clk(clk), .rst(core_rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr), .mem_size(mem_size),
@@ -378,7 +405,7 @@ module wolf_top
     .src_req(src_req), .src_addr(src_addr), .src_active(src_active),
     .src_stream(src_stream),
     .src_data(src_data), .src_ack(src_ack),
-    .inputs(inputs), .int1(int1),
+    .inputs(inputs), .game_profile(game_profile), .int1(int1),
     // DCS sound: audio DATA/DAC/ADSP-2105 execution is still DEFERRED (separate project,
     // D:/deck/fpga/umk3/dcs-core) but the host-visible STATUS-LATCH half of io_r case4 is now a
     // faithful DYNAMIC model (wolf_dcs_stub.sv, instantiated above as u_dcs_stub) instead of a
@@ -406,8 +433,16 @@ module wolf_top
     // SDRAM bandwidth EVERY vblank (scanout-starvation class). Matches all 4 wolf TBs.
     .erase_start(1'b0), .erase_row0(9'd0), .erase_lines(10'd0),
     .erase_busy(erase_busy), .blit_busy(blit_busy), .vram_wr_busy(vram_wr_busy),
+    .nvram_ext_en(nvram_ext_en), .nvram_ext_wr(nvram_ext_wr),
+    .nvram_ext_addr(nvram_ext_addr), .nvram_ext_wdata(nvram_ext_wdata),
+    .nvram_ext_rdata(nvram_ext_rdata), .nvram_cpu_write(nvram_cpu_write),
     .dbg_vram_cst(dbg_vram_cst),
     .dbg_dma_q_overflow(dbg_dma_q_overflow), .dbg_dma_q_highwater(dbg_dma_q_highwater),
+`ifdef DIAG_FACEOFF
+    .diag_px_evt(diag_px_evt), .diag_px_x(diag_px_x), .diag_px_y(diag_px_y),
+    .diag_px_write(diag_px_write), .diag_px_copy_nz(diag_px_copy_nz),
+    .diag_px_color(diag_px_color),
+`endif
 `ifdef DIAG_FLIP
     .dbg_blit_trig(dbg_blit_trig), .dbg_blit_src(dbg_blit_src),
     .dbg_blit_wh(dbg_blit_wh), .dbg_blit_cmd(dbg_blit_cmd),
@@ -445,6 +480,13 @@ module wolf_top
   logic [14:0] pal_raddr; logic [15:0] pal_rdata;
   logic [7:0] vid_r_pre, vid_g_pre, vid_b_pre;
   logic hsync_pre, vsync_pre, hblank_pre, vblank_pre, de_pre;
+  logic [FB_ADDR_W-1:0] active_row0_diag;
+`ifdef DIAG_FACEOFF
+  logic        diag_px_evt;
+  logic [9:0]  diag_px_x;
+  logic [8:0]  diag_px_y;
+  logic        diag_px_write, diag_px_copy_nz, diag_px_color;
+`endif
   wolf_video_top #(
     .H_ACT(H_ACT), .H_FP(H_FP), .H_SYNC(H_SYNC), .H_BP(H_BP),
     .V_ACT(V_ACT), .V_FP(V_FP), .V_SYNC(V_SYNC), .V_BP(V_BP),
@@ -460,12 +502,14 @@ module wolf_top
     .raster_vblank_start(tms_vblank_start),
     // DPYADR double-buffer: row = (DPYADR ^ 0xfffc) >> 4 (MAME get_display_params,
     // tms34010.cpp:1150-1152). Hardware loads it from DPYSTRT at VSBLNK and the game
-    // may override it during blanking; 0xFFFC<->0xEFFC maps to base row 0<->256.
+    // may override it during blanking. UMK3 uses rows 0/256; Open Ice's 000c/f02c
+    // values produce rows 0xfff/0x0fd before MAME's physical 9-bit VRAM-row mask.
     .disp_row0(19'((dpyadr_w ^ 16'hfffc) >> 4)),
     .wr_busy(vram_wr_busy), .blit_busy(blit_busy),
                               // publish only after DMA generation and VRAM draining both finish
     .pal_raddr(pal_raddr), .pal_rdata(pal_rdata),
     .scan_req(scan_req), .scan_addr(scan_addr), .scan_data(scan_data), .scan_ack(scan_ack),
+    .active_row0_diag(active_row0_diag),
     .vid_r(vid_r_pre), .vid_g(vid_g_pre), .vid_b(vid_b_pre),
     .hsync(hsync_pre), .vsync(vsync_pre), .hblank(hblank_pre), .vblank(vblank_pre), .de(de_pre),
     .vblank_irq(vblank_irq));
@@ -477,15 +521,45 @@ module wolf_top
     .we_b(palv_we_b), .ba(palv_ba), .bwd(palv_bwd),
     .raddr(pal_raddr), .rdata(pal_rdata));
 
+`ifdef DIAG_FACEOFF
+  logic [7:0] face_r, face_g, face_b;
+  logic face_hs, face_vs, face_hb, face_vb, face_de;
+  wolf_faceoff_diag_overlay #(
+    .H_ACT(H_ACT), .V_ACT(V_ACT), .COL_TAP(COL_TAP)
+  ) u_faceoff_diag (
+    // Diagnostic RBFs must identify themselves on the screen immediately,
+    // matching the established DIAG_BOOT/DIAG_GEOM delivery contract. Do not
+    // hide the instrument behind a new OSD bit.
+    .clk(clk), .rst(core_rst), .ce_pix(ce_pix), .enable(1'b1),
+    .px_evt(diag_px_evt), .px_x(diag_px_x), .px_y(diag_px_y),
+    .px_write(diag_px_write), .px_copy_nz(diag_px_copy_nz),
+    .px_color(diag_px_color), .active_row0(active_row0_diag),
+    .g_r(vid_r_pre), .g_g(vid_g_pre), .g_b(vid_b_pre),
+    .g_hs(hsync_pre), .g_vs(vsync_pre), .g_hb(hblank_pre),
+    .g_vb(vblank_pre), .g_de(de_pre),
+    .vid_r(face_r), .vid_g(face_g), .vid_b(face_b),
+    .hsync(face_hs), .vsync(face_vs), .hblank(face_hb),
+    .vblank(face_vb), .de(face_de));
+`else
+  wire [7:0] face_r = vid_r_pre;
+  wire [7:0] face_g = vid_g_pre;
+  wire [7:0] face_b = vid_b_pre;
+  wire face_hs = hsync_pre;
+  wire face_vs = vsync_pre;
+  wire face_hb = hblank_pre;
+  wire face_vb = vblank_pre;
+  wire face_de = de_pre;
+`endif
+
   // The abandoned CRT-offset stage used to blank 15 of every 269 PIXELS because
   // its vline counter advanced at pixel rate. The resulting gaps walked across the
   // 506-pixel raster as the cabinet's diagonal black dashes. No offset was selectable
   // (both controls were hard-wired zero), so use the shipped-UMK3 transparent handoff.
   wolf_video_post #(.H_ACT(H_ACT), .V_ACT(V_ACT)) u_video_post (
     .clk(clk), .ce_pix(ce_pix),
-    .vid_r_pre(vid_r_pre), .vid_g_pre(vid_g_pre), .vid_b_pre(vid_b_pre),
-    .hsync_pre(hsync_pre), .vsync_pre(vsync_pre),
-    .hblank_pre(hblank_pre), .vblank_pre(vblank_pre), .de_pre(de_pre),
+    .vid_r_pre(face_r), .vid_g_pre(face_g), .vid_b_pre(face_b),
+    .hsync_pre(face_hs), .vsync_pre(face_vs),
+    .hblank_pre(face_hb), .vblank_pre(face_vb), .de_pre(face_de),
     .vid_r(vid_r), .vid_g(vid_g), .vid_b(vid_b),
     .hsync(hsync), .vsync(vsync), .hblank(hblank), .vblank(vblank), .de(de));
 

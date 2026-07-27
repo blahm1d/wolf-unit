@@ -146,13 +146,27 @@ module wolf_dma
   input  logic        wr_busy,
 
   // Status
-  output logic        busy,          // live COMMAND bit15 as seen by the CPU
+  output logic        busy,          // private physical renderer/write-drain busy;
+                                     // CPU-visible COMMAND[15] is reg_rdata
   output logic        blit_irq,      // set on completion (dma_done :627),
                                      // cleared on any COMMAND write (:715)
   output logic [15:0] dma_palette,   // DMA_PALETTE reg -> wolf_mem vram_w
                                      // byte-lane fold (midtunit_v.cpp:265/283)
   output logic        dbg_q_overflow,
   output logic [8:0]  dbg_q_highwater
+`ifdef DIAG_FACEOFF
+  ,
+  // Opening-faceoff render classifier. One pulse is emitted for every
+  // in-clip destination pixel retired by the walker, including transparent
+  // pixels that intentionally do not enter the framebuffer write FIFO.
+  // Observability only: these outputs do not alter the renderer or its queues.
+  output logic        diag_px_evt,
+  output logic [9:0]  diag_px_x,
+  output logic [8:0]  diag_px_y,
+  output logic        diag_px_write,
+  output logic        diag_px_copy_nz,
+  output logic        diag_px_color
+`endif
 `ifdef DIAG_FLIP
   ,
   // BLIT-COMMAND CAPTURE (2026-07-12): raw taps at the blit trigger so wolf_top can track the
@@ -178,9 +192,11 @@ module wolf_dma
   logic [15:0] regf [DMA_NREGS];
   logic        busy_r;
   logic        cadence_valid_r;
-  logic [9:0]  cadence_width_r;
-  logic [9:0]  cadence_x_r;
-  logic [9:0]  cadence_y_r;
+  logic [17:0] cadence_x_reload_r;
+  logic [17:0] cadence_x_rem_r;
+  logic [17:0] cadence_y_rem_r;
+  logic [15:0] cadence_xstep_r;
+  logic [15:0] cadence_ystep_r;
   logic [6:0]  cadence_phase_r;
   // DMA2.DOC DGO semantics. halt_pending_r seeks the next source-safe walker
   // boundary; walker_halted_r freezes there while queued writes drain;
@@ -265,19 +281,39 @@ module wolf_dma
   wire        stop_w    = stop_w_raw && !timeout_pair_resume_w;
   wire        resume_w  = trig_w || timeout_pair_resume_w;
 
-  // MAME schedules dma_done from output geometry. The overwhelming majority
-  // of measured Hangtime/UMK3 display-list work is unity scale, for which that
-  // geometry is exactly WIDTH*HEIGHT. Restrict the pump to that proven case;
-  // scaled commands fall back to the physical completion below.
-  wire        cadence_unity_w = ((r_scalex == 16'h0000) || (r_scalex == 16'h0100)) &&
-                                ((r_scaley == 16'h0000) || (r_scaley == 16'h0100));
-  wire        cadence_start_w = TIMED_IRQ_PUMP && trig_w && cadence_unity_w &&
-                                (r_width[9:0] != 10'd0) && (r_height[9:0] != 10'd0);
+  // MAME schedules dma_done from the SCALED output geometry:
+  //   ((width << 8) / xstep) * ((height << 8) / ystep)
+  // (midtunit_v.cpp:820-835). Keep the same count without synthesizing two
+  // variable dividers: fixed-point remainders retire floor(width_fp/xstep)
+  // pixel ticks per row and floor(height_fp/ystep) rows. This also keeps the
+  // game's adjacent timeout-stop pair in the compatibility context for large
+  // scaled Motaro/fatality components instead of killing the active blit.
+  wire [15:0] cadence_xstep_w = (r_scalex != 16'h0000) ? r_scalex : 16'h0100;
+  wire [15:0] cadence_ystep_w = (r_scaley != 16'h0000) ? r_scaley : 16'h0100;
+  wire [17:0] cadence_width_fp_w  = {r_width[9:0], 8'h00};
+  wire [17:0] cadence_height_fp_w = {r_height[9:0], 8'h00};
+  wire        cadence_nonzero_w =
+      (cadence_width_fp_w >= {2'b00, cadence_xstep_w}) &&
+      (cadence_height_fp_w >= {2'b00, cadence_ystep_w});
+  wire        cadence_start_w = TIMED_IRQ_PUMP && trig_w && cadence_nonzero_w;
+  // Seed with dimension-step+1. With the <=step terminal comparison this
+  // retires floor(dimension/step) ticks for both divisible and non-divisible
+  // fixed-point dimensions, exactly matching MAME's integer divisions.
+  wire [17:0] cadence_x_init_w =
+      cadence_width_fp_w - {2'b00, cadence_xstep_w} + 18'd1;
+  wire [17:0] cadence_y_init_w =
+      cadence_height_fp_w - {2'b00, cadence_ystep_w} + 18'd1;
+  wire        cadence_immediate_w =
+      TIMED_IRQ_PUMP && trig_w && !cadence_nonzero_w;
   // One geometric pixel consumes 105/32 clocks. Accumulating 32 phase units
   // per clock and retiring a pixel at 105 gives ceil(pixels*105/32) exactly,
   // without putting WIDTH*HEIGHT*105 multipliers on the COMMAND-write path.
   wire [7:0]  cadence_phase_next_w = {1'b0, cadence_phase_r} + 8'd32;
   wire        cadence_pixel_tick_w = (cadence_phase_next_w >= 8'd105);
+  wire        cadence_complete_w =
+      TIMED_IRQ_PUMP && cadence_valid_r && cadence_pixel_tick_w &&
+      (cadence_x_rem_r <= {2'b00, cadence_xstep_r}) &&
+      (cadence_y_rem_r <= {2'b00, cadence_ystep_r});
 
 `ifdef DIAG_FLIP
   assign dbg_blit_trig = trig_w;
@@ -304,7 +340,7 @@ module wolf_dma
     S_IDLE, S_TRIG, S_SETUP, S_ROWCHK,   // S_TRIG (2026-07-12): 1-cycle wait so regf[COMMAND] is
     S_SKB0, S_SKB1, S_SKDIV, S_SKMUL, S_SKAPP, // row-head skip byte (Skip=1)
     S_ROWPREP,                        // y-clip + endskip clamp
-    S_RPDIV, S_RPMUL, S_RPAPP,        // startskip: seq-divide, *xstep, apply
+    S_RPDIV, S_RPMUL, S_RPAPP, S_RPGAP, // startskip: seq-divide, *xstep, apply, timing gap
     S_PIX, S_PXB0, S_PXB1, S_WR,      // pixel loop
     S_RAMUL0, S_RAMUL1, S_ROWADV,     // row advance: reg operands, *bpp, apply
     S_SACHK, S_SAB0, S_SAB1,          // Scale+Skip multi-row skip-ahead
@@ -405,7 +441,6 @@ module wolf_dma
   logic               fast_src_carry_r;       // hold the S_WR request/address until ack
   logic [31:0]        src_state_addr_r;        // address registered on entry to a fetch state
   logic               src_early_valid_r;       // registered address is valid already in S_PIX
-
   // ---- shared sequential unsigned divider (radix-2 restoring, 32-cycle) ----
   // Replaces the two combinational '/' sites (tx_skip = pre/xstep :466 and
   // tx2 = (ss_diff/xstep)*xstep :486). A 32/32 COMBINATIONAL divide (~3800-cell
@@ -607,7 +642,12 @@ module wolf_dma
   wire        in_clip    = (sx >= leftclip_c) && (sx <= rightclip_c); // :506
   wire [31:0] ix_u = $unsigned(ix);
   wire [31:0] dx_w = ((ix_u + xstep32) >> 8) - (ix_u >> 8); // :555-557
-  wire [31:0] sc_next_o_w = o_r + (dx_w[8:0] * bpp_c);
+  // Exclusive timing waypoint for the scaled look-ahead multiplier. Keeping
+  // both operands in one alias lets the SDC follow this exact cone even when
+  // Quartus packs/retimes its inputs into DSP input registers.
+  (* keep *) wire [12:0] sc_mul_args_w = {bpp_c, dx_w[8:0]};
+  (* keep *) wire [31:0] sc_next_o_w =
+      o_r + (sc_mul_args_w[8:0] * sc_mul_args_w[12:9]);
   wire [31:0] sc_next_byte0_w = {3'b000, sc_next_o_w[31:3]};
   wire [31:0] sc_next_byte1_w = sc_next_byte0_w + 32'd1;
   wire sc_next_straddle_w = ({2'd0, sc_next_o_w[2:0]} + {1'b0, bpp_c}) > 5'd8;
@@ -657,6 +697,18 @@ module wolf_dma
   wire fbq_pop_w = !fb_writer_active_r && !fbq_empty_w && !kill_request_w;
   wire fbq_backpressure_w = (state == S_WR) && do_write_w && fbq_full_w;
   wire dma_done_ready_w = local_writes_drained_w && !wr_busy;
+`ifdef DIAG_FACEOFF
+  // Match the exact pixel-retirement condition in S_WR. A write blocked by a
+  // full local FIFO is reported only when it can really advance; a skipped
+  // pixel reports immediately because it consumes no bandwidth.
+  assign diag_px_evt     = fsm_step_w && (state == S_WR) &&
+                           (!do_write_w || !fbq_full_w);
+  assign diag_px_x       = sx;
+  assign diag_px_y       = sy;
+  assign diag_px_write   = do_write_w;
+  assign diag_px_copy_nz = (op_eff_w == OP_COPY) && (px_r != 8'd0);
+  assign diag_px_color   = (op_eff_w == OP_COLOR);
+`endif
 `ifdef DIAG_FLIP
   // Qualify both markers with the same walker step that consumes the state.
   // This keeps a diagnostic event one-shot even if pause/halt holds the FSM.
@@ -727,7 +779,11 @@ module wolf_dma
       S_RPDIV:   if (xstep_unity_w) state_n = S_RPAPP;
                   else if (!div_busy) state_n = S_RPMUL;  // wait: dquo = ss_diff/xstep
       S_RPMUL:   state_n = S_RPAPP;                 // form txm_r = dquo*xstep
-      S_RPAPP:   state_n = S_PIX;
+      // S_RPAPP writes o_r. Keep one full edge between that write and the
+      // first S_PIX source-address capture so the scaled-next-offset cone is
+      // a genuine two-cycle path without changing any draw address or order.
+      S_RPAPP:   state_n = S_RPGAP;
+      S_RPGAP:   state_n = S_PIX;
       S_PIX:     if (!pix_remain)      state_n = S_RAMUL0;        // :503 -> row advance
                  else if (!in_clip)    state_n = S_PIX;            // clipped: advance only
                  // A request launched from the preceding S_WR can already be
@@ -790,11 +846,13 @@ module wolf_dma
   assign src_active = busy_r && need_px_c && !scale_c;
   assign src_stream = src_active && (bpp_c == 4'd8);
 
-  // Final dma_done clears stored COMMAND bit15 (:626). It is independent of a
-  // same-edge CPU write to another register. A CPU COMMAND write is ordered
-  // last and therefore wins when both updates target COMMAND. Keep the
-  // completion index variable for Icarus array-write portability.
-  wire        done_clear_w = final_done_w;
+  // Every software-visible dma_done clears stored COMMAND bit15 before it
+  // asserts IRQ (midtunit_v.cpp:624-627). The private renderer can remain
+  // busy behind this boundary; `busy` is the page-publication/write-drain
+  // fence, while reg_rdata is the ASIC status consumed by game software.
+  // A same-edge CPU COMMAND write is ordered last and starts the next modeled
+  // command exactly as MAME's dma_w does.
+  wire        done_clear_w = final_done_w || cadence_complete_w;
   wire [4:0]  done_idx_w = DMA_COMMAND;
   wire [15:0] done_val_w = {1'b0, cmd_lo15};
 
@@ -899,9 +957,11 @@ module wolf_dma
       blit_irq <= 1'b0;
       busy_r   <= 1'b0;
       cadence_valid_r <= 1'b0;
-      cadence_width_r <= 10'd0;
-      cadence_x_r <= 10'd0;
-      cadence_y_r <= 10'd0;
+      cadence_x_reload_r <= 18'd0;
+      cadence_x_rem_r <= 18'd0;
+      cadence_y_rem_r <= 18'd0;
+      cadence_xstep_r <= 16'h0100;
+      cadence_ystep_r <= 16'h0100;
       cadence_phase_r <= 7'd0;
       timeout_stop_armed_r <= 1'b0;
       timeout_stop_age_r <= 6'd0;
@@ -975,18 +1035,20 @@ module wolf_dma
       if (TIMED_IRQ_PUMP && cadence_valid_r) begin
         if (cadence_pixel_tick_w) begin
           cadence_phase_r <= cadence_phase_next_w - 8'd105;
-          if (cadence_x_r <= 10'd1) begin
-            if (cadence_y_r <= 10'd1) begin
+          if (cadence_x_rem_r <= {2'b00, cadence_xstep_r}) begin
+            if (cadence_y_rem_r <= {2'b00, cadence_ystep_r}) begin
               cadence_valid_r <= 1'b0;
-              cadence_x_r <= 10'd0;
-              cadence_y_r <= 10'd0;
+              cadence_x_rem_r <= 18'd0;
+              cadence_y_rem_r <= 18'd0;
               blit_irq <= 1'b1;
             end else begin
-              cadence_x_r <= cadence_width_r;
-              cadence_y_r <= cadence_y_r - 10'd1;
+              cadence_x_rem_r <= cadence_x_reload_r;
+              cadence_y_rem_r <= cadence_y_rem_r -
+                                  {2'b00, cadence_ystep_r};
             end
           end else begin
-            cadence_x_r <= cadence_x_r - 10'd1;
+            cadence_x_rem_r <= cadence_x_rem_r -
+                                {2'b00, cadence_xstep_r};
           end
         end else begin
           cadence_phase_r <= cadence_phase_next_w[6:0];
@@ -1270,9 +1332,9 @@ module wolf_dma
           busy_r   <= 1'b0;   // COMMAND bit15 -> 0 (stored bit cleared below)
           blit_irq <= 1'b1;   // m_dma_irq_cb(ASSERT_LINE) (:627)
           cadence_valid_r <= 1'b0;
-          cadence_width_r <= 10'd0;
-          cadence_x_r <= 10'd0;
-          cadence_y_r <= 10'd0;
+          cadence_x_reload_r <= 18'd0;
+          cadence_x_rem_r <= 18'd0;
+          cadence_y_rem_r <= 18'd0;
           cadence_phase_r <= 7'd0;
         end
 
@@ -1295,6 +1357,11 @@ module wolf_dma
       // so a same-cycle COMMAND write wins over the completion clear.
       if (done_clear_w) regf[done_idx_w] <= done_val_w;
       if (reg_we)       regf[regnum_w] <= reg_wdata;
+      // A zero-quotient scaled command has a zero-delay MAME completion.
+      // The trigger edge still starts the private physical renderer, but the
+      // value exposed after that bus write must already have DGO/busy clear.
+      if (command_w && cadence_immediate_w)
+        regf[DMA_COMMAND] <= {1'b0, reg_wdata[14:0]};
 
       // The second zero has already made the old transfer irrevocably dead.
       // If its replacement GO arrives before the outstanding source/write
@@ -1327,10 +1394,14 @@ module wolf_dma
         blit_irq <= 1'b0;
         if (TIMED_IRQ_PUMP) begin
           cadence_valid_r <= cadence_start_w;
-          cadence_width_r <= cadence_start_w ? r_width[9:0] : 10'd0;
-          cadence_x_r <= cadence_start_w ? r_width[9:0] : 10'd0;
-          cadence_y_r <= cadence_start_w ? r_height[9:0] : 10'd0;
+          cadence_x_reload_r <= cadence_start_w ? cadence_x_init_w : 18'd0;
+          cadence_x_rem_r <= cadence_start_w ? cadence_x_init_w : 18'd0;
+          cadence_y_rem_r <= cadence_start_w ? cadence_y_init_w : 18'd0;
+          cadence_xstep_r <= cadence_xstep_w;
+          cadence_ystep_r <= cadence_ystep_w;
           cadence_phase_r <= 7'd0;
+          if (cadence_immediate_w)
+            blit_irq <= 1'b1;
         end
         if (state == S_IDLE) busy_r <= wdata_trig;
         else if ((state == S_DONE) && trig_w && !paused_r &&
@@ -1401,6 +1472,39 @@ module wolf_dma
         setup_from_normal_q_r <= 1'b0;
     end
   end
+
+  // synthesis translate_off
+  // Timing-contract check for the scaled look-ahead cone. sim_ix_age_r counts
+  // full intervening clk edges since the last ix write. Every RTL condition
+  // that selects sc_next_req_addr_w must see at least one intervening edge
+  // (launch -> intervening state/gap -> capture = a two-cycle path).
+  logic [2:0] sim_ix_age_r;
+  wire sim_ix_write_w = fsm_step_w && (
+      ((state == S_ROWCHK) && (iy < height_fp)) ||
+      (state == S_SKAPP) ||
+      (state == S_RPAPP) ||
+      ((state == S_PIX) && pix_remain && !in_clip && !clip_gap) ||
+      ((state == S_WR) && (!do_write_w || !fbq_full_w))
+  );
+  wire sim_scaled_lookahead_capture_w = fsm_step_w && scale_c && (
+      ((state == S_WR) && (state_n == S_PIX)) ||
+      ((state == S_PIX) && pix_remain && !in_clip && !clip_gap)
+  );
+
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      sim_ix_age_r <= 3'd7;
+    end else begin
+      if (sim_scaled_lookahead_capture_w && (sim_ix_age_r < 3'd1))
+        $fatal(1, "wolf_dma: scaled look-ahead captured before ix two-cycle gap");
+
+      if (sim_ix_write_w)
+        sim_ix_age_r <= 3'd0;
+      else if (sim_ix_age_r != 3'd7)
+        sim_ix_age_r <= sim_ix_age_r + 3'd1;
+    end
+  end
+  // synthesis translate_on
 
 endmodule
 

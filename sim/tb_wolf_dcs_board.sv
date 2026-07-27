@@ -35,7 +35,9 @@ module tb_wolf_dcs_board;
 
     wolf_dcs_board #(
         .CLK_HZ(CLK_HZ), .DCS_CORE_HZ(DCS_CORE_HZ),
-        .DCS_PMFILE("sim/dcs_empty_pm.hex")
+        .DCS_PMFILE("sim/dcs_empty_pm.hex"),
+        .STARTUP_RAMP_BITS(3),
+        .RESET_FADE_BITS(3)
     ) dut (
         .clk(clk), .rst(rst), .host_reset(host_reset),
         .host_cmd_wr(host_cmd_wr), .host_cmd_data(host_cmd_data),
@@ -102,17 +104,109 @@ module tb_wolf_dcs_board;
         @(negedge clk);
         host_resp_rd = 1'b0;
 
-        // Feed one internal burst sample and wait for the next external 31.25 kHz
-        // slot. The wrapper must hold audio at the popped signed sample.
+        // Queue nine identical positive samples. The first eight must rise from
+        // zero in exact 1/8 steps; sample nine proves the full-gain bypass is
+        // bit-exact after the one-shot startup de-click envelope.
         @(negedge clk);
-        force dut.dcs_sample = 16'h8123;
+        force dut.dcs_sample = 16'h4000;
         force dut.dcs_sample_we = 1'b1;
-        @(posedge clk);
+        repeat (9) @(posedge clk);
         #1;
         release dut.dcs_sample_we;
         release dut.dcs_sample;
+
         repeat (DAC_DIV + 1) @(posedge clk);
-        check("FIFO paced audio", audio, 16'h8123);
+        check("startup sample 1 muted", audio, 16'h0000);
+        repeat (DAC_DIV) @(posedge clk);
+        check("startup sample 2", audio, 16'h0800);
+        repeat (DAC_DIV) @(posedge clk);
+        check("startup sample 3", audio, 16'h1000);
+        repeat (DAC_DIV) @(posedge clk);
+        check("startup sample 4", audio, 16'h1800);
+        repeat (DAC_DIV) @(posedge clk);
+        check("startup sample 5", audio, 16'h2000);
+        repeat (DAC_DIV) @(posedge clk);
+        check("startup sample 6", audio, 16'h2800);
+        repeat (DAC_DIV) @(posedge clk);
+        check("startup sample 7", audio, 16'h3000);
+        repeat (DAC_DIV) @(posedge clk);
+        check("startup sample 8", audio, 16'h3800);
+        repeat (DAC_DIV) @(posedge clk);
+        check("post-ramp exact audio", audio, 16'h4000);
+
+        // A main-board DCS reset clears internal queued PCM immediately and
+        // re-arms the boot envelope, but it must not hard-cut the external
+        // held DAC sample between 31.25 kHz slots.
+        @(negedge clk);
+        host_reset = 1'b1;
+        @(posedge clk);
+        #1;
+        check("host reset holds live DAC sample", audio, 16'h4000);
+        check("host reset clears FIFO", dut.pcm_used, 16'h0000);
+        check("host reset rearms ramp", dut.startup_gain, 16'h0000);
+        @(negedge clk);
+        host_reset = 1'b0;
+        wait (!dut.reset_fade_active);
+        check("host reset fades to silence", audio, 16'h0000);
+
+        // Repeat the envelope with negative PCM. This catches an unsigned
+        // multiply or logical right shift while also proving the full-gain
+        // bypass remains exact for signed samples.
+        @(negedge clk);
+        force dut.dcs_sample = 16'hc000;
+        force dut.dcs_sample_we = 1'b1;
+        repeat (9) @(posedge clk);
+        #1;
+        release dut.dcs_sample_we;
+        release dut.dcs_sample;
+
+        repeat (DAC_DIV + 1) @(posedge clk);
+        check("negative startup sample 1", audio, 16'h0000);
+        repeat (DAC_DIV) @(posedge clk);
+        check("negative startup sample 2", audio, 16'hf800);
+        repeat (DAC_DIV) @(posedge clk);
+        check("negative startup sample 3", audio, 16'hf000);
+        repeat (DAC_DIV) @(posedge clk);
+        check("negative startup sample 4", audio, 16'he800);
+        repeat (DAC_DIV) @(posedge clk);
+        check("negative startup sample 5", audio, 16'he000);
+        repeat (DAC_DIV) @(posedge clk);
+        check("negative startup sample 6", audio, 16'hd800);
+        repeat (DAC_DIV) @(posedge clk);
+        check("negative startup sample 7", audio, 16'hd000);
+        repeat (DAC_DIV) @(posedge clk);
+        check("negative startup sample 8", audio, 16'hc800);
+        repeat (DAC_DIV) @(posedge clk);
+        check("negative post-ramp exact audio", audio, 16'hc000);
+
+        // Prove reset discards samples that are actually pending, not merely
+        // that an already-empty FIFO remains empty.
+        @(negedge clk);
+        host_reset = 1'b1;
+        @(posedge clk);
+        @(negedge clk);
+        host_reset = 1'b0;
+        wait (!dut.reset_fade_active);
+        check("second host reset fades to silence", audio, 16'h0000);
+        force dut.dcs_sample = 16'h4000;
+        force dut.dcs_sample_we = 1'b1;
+        repeat (4) @(posedge clk);
+        #1;
+        release dut.dcs_sample_we;
+        release dut.dcs_sample;
+        if (dut.pcm_used == 0) begin
+            $display("FAIL reset-discard setup FIFO unexpectedly empty");
+            fails = fails + 1;
+        end else
+            $display("ok   reset-discard setup FIFO used = %0d", dut.pcm_used);
+        @(negedge clk);
+        host_reset = 1'b1;
+        @(posedge clk);
+        #1;
+        check("host reset discards pending PCM", dut.pcm_used, 16'h0000);
+        check("host reset mutes pending PCM", audio, 16'h0000);
+        @(negedge clk);
+        host_reset = 1'b0;
 
         if (fails == 0) $display("PASS wolf_dcs_board");
         else $display("FAIL wolf_dcs_board errors=%0d", fails);

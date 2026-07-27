@@ -2,6 +2,7 @@
 # Release gate for Wolf DPYSTRT, line-prefetch, and DDR row-cache coherence.
 set -eo pipefail
 
+export PATH="/c/iverilog/bin:/usr/local/bin:/usr/bin:/bin"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IVERILOG=${IVERILOG:-/c/iverilog/bin/iverilog}
 VVP=${VVP:-/c/iverilog/bin/vvp}

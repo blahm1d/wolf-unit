@@ -38,6 +38,6 @@ test -f "$TRACE" || {
 # GO collided with S_DONE while the framebuffer path was still draining.
 "$VVP" "$OUT" "+TRACE=$TRACE" "+RANK=$RANK" +TIMED_REPLAY=1 \
   +EXPECT_BLITS=198 +EXPECT_WRITES=150546 +EXPECT_HASH=0bc2983e86e3a0ea | tee "$LOG"
-grep -q '^TIMED REPLAY: enabled=1' "$LOG"
+grep -q '^REPLAY: timed=1 ' "$LOG"
 grep -q '^PASS: live-fight frame retires' "$LOG"
 ! grep -q '^RESULT: FAIL' "$LOG"

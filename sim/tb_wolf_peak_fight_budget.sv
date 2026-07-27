@@ -10,6 +10,12 @@
 module tb_wolf_peak_fight_budget;
   import wolf_pkg::*;
 
+`ifdef OPENICE_PHYSICAL_DMA_IRQ
+  localparam bit TB_TIMED_IRQ_PUMP = 1'b0;
+`else
+  localparam bit TB_TIMED_IRQ_PUMP = 1'b1;
+`endif
+
   localparam int     VRAMW     = 32'h80000;      // real wolf_mem VRAM_WORDS (512K entries)
   localparam [28:0]  VRAM_DDRB = 29'h6400000;
   localparam [28:0]  GFX_DDRB  = 29'h6800000;
@@ -29,6 +35,8 @@ module tb_wolf_peak_fight_budget;
   reg [63:0] expected_hash = 64'd0;
   integer timed_replay = 0;
   integer irq_replay = 0;
+  integer exact_replay = 0;
+  integer require_irq_command_clear = 0;
   integer allow_timer_overrun = 0;
   integer dcs_stress = 0;
   integer dcs_gap = 0;
@@ -42,6 +50,7 @@ module tb_wolf_peak_fight_budget;
   integer final_scan_row0 = 0;
   integer final_scan_cols = 456;
   integer final_scan_first_addr = -1;
+  integer final_scan_phys_row = 0;
   integer backdrop_diag_check = 0;
   integer stop_inject_go = 0;
   integer stop_inject_delay = 0;
@@ -76,7 +85,7 @@ module tb_wolf_peak_fight_budget;
 `else
   localparam bit TB_DRAIN_QUEUED_ON_STOP = 1'b1;
 `endif
-  wolf_dma #(.TIMED_IRQ_PUMP(1'b1),
+  wolf_dma #(.TIMED_IRQ_PUMP(TB_TIMED_IRQ_PUMP),
              .DRAIN_QUEUED_ON_STOP(TB_DRAIN_QUEUED_ON_STOP)) u_dma (
     .clk(clk), .rst(rst),
     .reg_we(reg_we), .reg_addr(reg_addr), .reg_wdata(reg_wdata), .reg_rdata(reg_rdata),
@@ -333,7 +342,8 @@ module tb_wolf_peak_fight_budget;
   // ---- blit feed (same contract as tb_wolf_dma_ddr3_realgfx) ----------------------------
   task automatic dma_write(input [3:0] aw, input [15:0] dw);
     begin
-      if (!timed_replay && !irq_replay) while (busy !== 1'b0) @(posedge clk);
+      if (!timed_replay && !irq_replay && !exact_replay)
+        while (busy !== 1'b0) @(posedge clk);
       reg_we <= 1'b1; reg_addr <= aw; reg_wdata <= dw;
       @(posedge clk);
       reg_we <= 1'b0;
@@ -437,12 +447,15 @@ module tb_wolf_peak_fight_budget;
   // ---- main ------------------------------------------------------------------------------
   integer fh, code, nblit = 0;
   reg [8*512-1:0] trace_path = "sim/traces/umk3_peak_fight_regs.txt";
-  integer capture_frame, mame_frame, capture_index;
+  integer capture_frame, mame_frame, capture_index, capture_cycle;
   integer sim_cycles = 0, frame_start = 0, frame_finish = 0, render_cycles = 0;
   integer command_pixels = 0, modeled_pixels = 0, mame_budget_cycles = 0;
   integer xstep_value = 0, ystep_value = 0;
   integer target_cycle = 0, schedule_lag = 0, max_schedule_lag = 0;
   integer prev_state = -1, trig_entries = 0, setup_entries = 0, trigger_pulses = 0;
+  integer irq_command_busy_mismatches = 0;
+  integer first_irq_command_busy_cycle = -1;
+  logic   prev_blit_irq = 1'b0;
   integer max_normal_q_count = 0;
   integer max_normal_q_wptr = 0, max_normal_q_rptr = 0;
   integer setup_mismatches = 0, first_setup_mismatch = -1;
@@ -490,7 +503,19 @@ module tb_wolf_peak_fight_budget;
     sim_cycles = sim_cycles + 1;
     if (rst) begin
       write_hash = FNV_OFFSET;
+      prev_blit_irq <= 1'b0;
     end else begin
+      // MAME's dma_done clears DMA_COMMAND[15] and then raises the interrupt.
+      // Open Ice reads that bit in HHC.ASM:SkipQIt and
+      // HHUTIL.ASM:DMAQWAIT, so an IRQ edge with CPU-visible busy still set
+      // changes its direct-vs-queued display path.
+      if (blit_irq && !prev_blit_irq &&
+          u_dma.regf[DMA_COMMAND][15]) begin
+        irq_command_busy_mismatches++;
+        if (first_irq_command_busy_cycle < 0)
+          first_irq_command_busy_cycle = sim_cycles;
+      end
+      prev_blit_irq <= blit_irq;
       if (u_dma.trig_w) trigger_pulses++;
       if (u_dma.stop_w_raw && u_dma.queued_stop_defer_w)
         deferred_stops++;
@@ -608,8 +633,12 @@ module tb_wolf_peak_fight_budget;
     if (!$value$plusargs("EXPECT_HASH=%h", expected_hash)) expected_hash = 64'd0;
     if (!$value$plusargs("TIMED_REPLAY=%d", timed_replay)) timed_replay = 0;
     if (!$value$plusargs("IRQ_REPLAY=%d", irq_replay)) irq_replay = 0;
-    if (timed_replay && irq_replay) begin
-      $display("RESULT: FAIL -- TIMED_REPLAY and IRQ_REPLAY are mutually exclusive");
+    if (!$value$plusargs("EXACT_REPLAY=%d", exact_replay)) exact_replay = 0;
+    if (!$value$plusargs("REQUIRE_IRQ_COMMAND_CLEAR=%d",
+                         require_irq_command_clear))
+      require_irq_command_clear = 0;
+    if ((timed_replay + irq_replay + exact_replay) > 1) begin
+      $display("RESULT: FAIL -- TIMED_REPLAY, IRQ_REPLAY, and EXACT_REPLAY are mutually exclusive");
       $finish;
     end
     if (!$value$plusargs("ALLOW_TIMER_OVERRUN=%d", allow_timer_overrun))
@@ -672,16 +701,29 @@ module tb_wolf_peak_fight_budget;
     end
     while ($fgets(line, fh) != 0) begin
       code = $sscanf(line,
-        "BLIT %d %d %d %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h",
+        "BLIT %d %d %d %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %d",
         capture_frame, mame_frame, capture_index,
         v0, v1, v2, v3, v4, v5, v6, v7, v8,
-        v9, v10, v11, v12, v13, v14, v15, v16, v17);
-      if (code == 21 && capture_frame == target_frame) begin
+        v9, v10, v11, v12, v13, v14, v15, v16, v17, capture_cycle);
+      if (code >= 21 && capture_frame == target_frame) begin
         if (nblit == 0) begin
-          frame_start = sim_cycles;
+          // replay_blit programs 20 register words at two clocks each before
+          // its COMMAND write. In exact mode, define frame_start at that first
+          // GO edge so every later captured GO can land at its measured offset.
+          frame_start = sim_cycles + (exact_replay ? 40 : 0);
           target_cycle = sim_cycles + 100;
         end
         if (timed_replay) begin
+          while (sim_cycles < target_cycle) @(posedge clk);
+          schedule_lag = sim_cycles - target_cycle;
+          if (schedule_lag > max_schedule_lag)
+            max_schedule_lag = schedule_lag;
+        end else if (exact_replay) begin
+          if (code != 22) begin
+            $display("RESULT: FAIL -- EXACT_REPLAY requires a capture-cycle field");
+            $finish;
+          end
+          target_cycle = frame_start + capture_cycle - 40;
           while (sim_cycles < target_cycle) @(posedge clk);
           schedule_lag = sim_cycles - target_cycle;
           if (schedule_lag > max_schedule_lag)
@@ -783,14 +825,19 @@ module tb_wolf_peak_fight_budget;
         end
       end
       for (int sr = 0; sr < 254; sr++) begin
+        // Wolf VRAM has 512 physical rows. Open Ice page 0 starts at row 511
+        // and wraps through row 0; compare the same masked address used by
+        // MAME, wolf_video, and the 19-bit scan channel.
+        final_scan_phys_row = (final_scan_row0 + sr) & 511;
         for (int sc = 0; sc < final_scan_cols; sc++) begin
-          scan_read(19'(((final_scan_row0 + sr) * 512) + sc), final_scan_data);
+          scan_read(19'((final_scan_phys_row * 512) + sc), final_scan_data);
           final_scan_checks++;
-          if (final_scan_data !== expected_vram[((final_scan_row0 + sr) * 512) + sc]) begin
+          if (final_scan_data !== expected_vram[(final_scan_phys_row * 512) + sc]) begin
             if (final_scan_errors < 12)
-              $display("FINAL_SCAN_MISMATCH row=%0d col=%0d got=%04h expected=%04h",
-                       final_scan_row0 + sr, sc, final_scan_data,
-                       expected_vram[((final_scan_row0 + sr) * 512) + sc]);
+              $display("FINAL_SCAN_MISMATCH logical_row=%0d physical_row=%0d col=%0d got=%04h expected=%04h",
+                       final_scan_row0 + sr, final_scan_phys_row, sc,
+                       final_scan_data,
+                       expected_vram[(final_scan_phys_row * 512) + sc]);
             final_scan_errors++;
           end
         end
@@ -810,8 +857,9 @@ module tb_wolf_peak_fight_budget;
              mame_budget_cycles-blit_cycles);
     $display("WRITE ORACLE: blits=%0d writes=%0d fnv64=%016h",
              nblit, fbpx, write_hash);
-    $display("REPLAY: timed=%0d irq=%0d trigger_pulses=%0d trig_entries=%0d setup_entries=%0d maxq=%0d max_wptr=%0d max_rptr=%0d setup_mismatches=%0d first_mismatch=%0d max_schedule_lag=%0d",
-               timed_replay, irq_replay, trigger_pulses, trig_entries, setup_entries,
+    $display("REPLAY: timed=%0d irq=%0d exact=%0d trigger_pulses=%0d trig_entries=%0d setup_entries=%0d maxq=%0d max_wptr=%0d max_rptr=%0d setup_mismatches=%0d first_mismatch=%0d max_schedule_lag=%0d",
+               timed_replay, irq_replay, exact_replay,
+               trigger_pulses, trig_entries, setup_entries,
               max_normal_q_count, max_normal_q_wptr, max_normal_q_rptr,
               setup_mismatches, first_setup_mismatch, max_schedule_lag);
     $display("DCS CONTENTION: enabled=%0d gap=%0d completed_reads=%0d",
@@ -820,6 +868,8 @@ module tb_wolf_peak_fight_budget;
              cg_stress, cg_gap, cg_reads);
     $display("QUEUE TELEMETRY: highwater=%0d overflow=%0d",
              u_dma.normal_q_highwater_r, u_dma.normal_q_overflow_r);
+    $display("IRQ STATUS: busy_mismatches=%0d first_cycle=%0d",
+             irq_command_busy_mismatches, first_irq_command_busy_cycle);
     $display("STOP INJECTION: enabled=%0d after_go=%0d delay=%0d deferred=%0d",
              stop_inject_started, stop_inject_go, stop_inject_delay,
              deferred_stops);
@@ -831,10 +881,10 @@ module tb_wolf_peak_fight_budget;
       if (stcnt[st] > 1000) $display("  state[%0d]: %0d cycles (%0d%%)", st, stcnt[st], stcnt[st]*100/blit_cycles);
     if (expected_blits != 0 && nblit != expected_blits)
       $display("RESULT: FAIL -- expected %0d blits, captured %0d", expected_blits, nblit);
-    else if ((timed_replay || irq_replay) && trigger_pulses != nblit)
+    else if ((timed_replay || irq_replay || exact_replay) && trigger_pulses != nblit)
       $display("RESULT: FAIL -- replay issued %0d commands but observed %0d DMA triggers",
                nblit, trigger_pulses);
-    else if ((timed_replay || irq_replay) && setup_entries != nblit)
+    else if ((timed_replay || irq_replay || exact_replay) && setup_entries != nblit)
       $display("RESULT: FAIL -- expected %0d DMA setups, observed %0d",
                nblit, setup_entries);
     else if (setup_mismatches != 0)
@@ -850,6 +900,9 @@ module tb_wolf_peak_fight_budget;
     else if (u_dma.normal_q_overflow_r)
       $display("RESULT: FAIL -- normal command queue overflowed (highwater=%0d)",
                u_dma.normal_q_highwater_r);
+    else if (require_irq_command_clear && irq_command_busy_mismatches != 0)
+      $display("RESULT: FAIL -- %0d DMA IRQ rises left CPU-visible COMMAND busy",
+               irq_command_busy_mismatches);
     else if (final_scan_errors != 0)
       $display("RESULT: FAIL -- final scanout mismatched %0d/%0d pixels",
                final_scan_errors, final_scan_checks);

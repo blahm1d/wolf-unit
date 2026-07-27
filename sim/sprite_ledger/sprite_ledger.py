@@ -60,7 +60,7 @@ OP_NAMES = {
     dma_model.PIXEL_COPY: "copy",
 }
 
-CANDIDATE_RE = re.compile(r"^CANDIDATE\s+(\d+)\s+(.*)$")
+CANDIDATE_RE = re.compile(r"^(?:RINK_)?CANDIDATE\s+(\d+)\s+(.*)$")
 KEY_VALUE_RE = re.compile(r"([A-Za-z_]+)=([^\s]+)")
 
 
@@ -110,16 +110,22 @@ def parse_trace_lines(lines: Iterable[str]) -> dict[int, CapturedFrame]:
                 raise LedgerError(f"duplicate CANDIDATE {rank} at line {line_number}")
             metadata: dict[str, int] = {}
             for key, value in KEY_VALUE_RE.findall(candidate_match.group(2)):
-                metadata[key] = _parse_int(value, base=0)
+                try:
+                    metadata[key] = _parse_int(value, base=0)
+                except LedgerError:
+                    # Newer captures also carry decimal timing/phase metadata.
+                    # The pixel ledger needs only the integer geometry fields.
+                    pass
             metadata_by_rank[rank] = metadata
             blits_by_rank[rank] = []
             continue
 
         if line.startswith("BLIT "):
             fields = line.split()
-            if len(fields) != 22:
+            if len(fields) not in (22, 23):
                 raise LedgerError(
-                    f"line {line_number}: expected BLIT plus 3 ids and 18 registers, "
+                    f"line {line_number}: expected BLIT plus 3 ids, 18 registers, "
+                    f"and an optional capture-cycle field; "
                     f"found {len(fields) - 1} fields"
                 )
             rank = _parse_int(fields[1])
@@ -128,12 +134,15 @@ def parse_trace_lines(lines: Iterable[str]) -> dict[int, CapturedFrame]:
             mame_frame = _parse_int(fields[2])
             capture_index = _parse_int(fields[3])
             try:
-                registers = tuple(int(token, 16) & 0xFFFF for token in fields[4:])
+                registers = tuple(int(token, 16) & 0xFFFF for token in fields[4:22])
             except ValueError as exc:
                 raise LedgerError(f"line {line_number}: invalid hexadecimal register") from exc
             blits_by_rank[rank].append(
                 CapturedBlit(rank, mame_frame, capture_index, registers)
             )
+            continue
+
+        if line.startswith("FRAME_EDGES "):
             continue
 
         raise LedgerError(f"line {line_number}: unrecognized capture record {line!r}")

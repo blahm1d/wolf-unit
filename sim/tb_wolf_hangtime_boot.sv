@@ -10,11 +10,6 @@ module tb_wolf_hangtime_boot;
 
   localparam logic [31:0] RESET_VECTOR = 32'hFF8B_07B0;
   localparam int NGOLD_MAX = 8_000;
-  // MAME wunit_picsim development PIC profile for game 528, serial 123456,
-  // 1996-12-11, with deterministic X/Y bytes 0E/4A. Hangtime accepts game
-  // number 528 as well as production number 459 (DIAG.ASM:622-624).
-  localparam logic [127:0] HANGTIME_PIC_RESPONSE =
-      128'h0000_4A0E_A018_4580_0614_C3B2_0301_8444;
   // Raw active-low MAME defaults: Powerup Test off, 2-player cabinet, CMOS
   // coinage. wolf_mem packing is {DSW, IN2, IN1, IN0}.
   localparam logic [63:0] HANGTIME_INPUTS =
@@ -63,15 +58,14 @@ module tb_wolf_hangtime_boot;
   wolf_memsys #(
     .ROM_WORDS(32'h80000), .ROM_PROG_OFF(28'h0),
     .ROM_HEX("../nbahangt_l13_maindata.hex"),
-    .GFX_HEX("../../nbahangt_empty_gfx.hex"),
-    .PIC_RESPONSE_BYTES(HANGTIME_PIC_RESPONSE)
+    .GFX_HEX("../../nbahangt_empty_gfx.hex")
   ) u_sys (
     .clk(clk), .rst(rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
     .mem_size(mem_size), .mem_wdata(mem_wdata),
     .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
-    .inputs(HANGTIME_INPUTS), .int1(int1),
+    .inputs(HANGTIME_INPUTS), .game_profile(3'd4), .int1(int1),
     .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o),
     .snd_data_rd(snd_data_rd), .snd_reset(snd_reset),
     .snd_rdata(snd_rdata), .snd_stat(snd_stat),

@@ -73,7 +73,7 @@ module tb_wolf_boot_memsys;
     .ROM_WORDS(32'h80000), .ROM_PROG_OFF(28'h0),
     // NOTE: full-RAM default (0x40000). VERIFIED 2026-07-09: RAM_WORDS=0x20000 (the DE10 first-flash
     // fit size) ALSO reaches the io-poll matching all 8000 golden PCs — the early boot fits reduced RAM.
-    .ROM_HEX("build/umk3_maindata.hex"), .GFX_HEX("build/umk3_gfx.hex")
+    .ROM_HEX("build/umk3_maindata.hex"), .GFX_HEX("nbahangt_empty_gfx.hex")
   ) u_sys (
     .clk(clk), .rst(rst),
     .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
@@ -84,7 +84,7 @@ module tb_wolf_boot_memsys;
     // DSW = 0xFD7D (field defaults 0xD47D | IPT_UNUSED active-low bits 0x2900,
     // midwunit.cpp:167-213; measured exp2b_iobreak.txt:3), IN2/IN1/IN0 = 0xFFFF
     // (all IP_ACTIVE_LOW inactive; exp2b_iobreak.txt:2,4,5).
-    .inputs(64'hFD7D_FFFF_FFFF_FFFF),
+    .inputs(64'hFD7D_FFFF_FFFF_FFFF), .game_profile(3'd3),
     .int1(int1),
     .snd_data_wr(snd_data_wr), .snd_data_o(snd_data_o), .snd_reset(snd_reset),
     // DCS idle stub (matches wolf_top): control_r idle = OUTPUT_EMPTY|INPUT_EMPTY

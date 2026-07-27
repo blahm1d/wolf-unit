@@ -156,6 +156,17 @@ module tb_wolf_video_ddr_pageflip;
         u_ddr.mem[((row+256)<<7)+beat]={p3,p2,p1,p0};
       end
     end
+    // Open Ice's page-0 DPYADR=000c transforms to rowaddr=0xfff. MAME's
+    // (rowaddr<<9)&0x3fe00 then displays physical row 511 followed by 0,1,...
+    // Give row 511 a unique pattern so a line-buffer tag of 0x3ff (rather than
+    // the masked physical row 0x1ff) cannot accidentally pass this regression.
+    for (beat=0; beat<128; beat=beat+1) begin
+      p0=16'((15'h7100 ^ (beat*4+0)) & 15'h7fff);
+      p1=16'((15'h7100 ^ (beat*4+1)) & 15'h7fff);
+      p2=16'((15'h7100 ^ (beat*4+2)) & 15'h7fff);
+      p3=16'((15'h7100 ^ (beat*4+3)) & 15'h7fff);
+      u_ddr.mem[(511<<7)+beat]={p3,p2,p1,p0};
+    end
 
     repeat (3) @(posedge clk);
     rst<=1'b0; sdram_por<=1'b0;
@@ -170,6 +181,16 @@ module tb_wolf_video_ddr_pageflip;
     // The write tail is still posted at vblank. Comparison begins only after the shared
     // page gate commits B and the prefetcher has had the remainder of blanking to prime it.
     wait (r_active == FB_ADDR_W'(256));
+    wait (s_vb);
+    wait (!s_vb);
+    compare_en=1'b1;
+    repeat (3) begin wait (s_vb); wait (!s_vb); end
+    compare_en=1'b0;
+
+    // Exercise the exact Open Ice page-0 row value, not the UMK3-only 0/256
+    // pair. The direct reference applies MAME's 9-bit physical-row mask.
+    target_row=FB_ADDR_W'(12'hfff);
+    wait (r_active == FB_ADDR_W'(12'hfff));
     wait (s_vb);
     wait (!s_vb);
     compare_en=1'b1;

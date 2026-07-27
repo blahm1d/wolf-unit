@@ -13,7 +13,13 @@
 // GROUP_BASE skips 0x1000000-0x13FFFFF (sockets U114-U117 empty on this board revision).
 // dest = GROUP_BASE[group] + {chip_off, lane} (chip_off<<2 | lane, disjoint bit ranges).
 `default_nettype none
-module wolf_gfx_interleave (
+module wolf_gfx_interleave #(
+    // MK3 uses four 512 KiB U117..U114 parts immediately at 0x1000000.
+    // UMK3 instead uses four 1 MiB U113..U110 parts at 0x1400000 after an
+    // unpopulated 4 MiB socket group. All earlier groups are identical.
+    parameter bit MK3_LAYOUT = 1'b0
+) (
+    input  logic        mk3_layout_i, // runtime master-core profile; may be left open by legacy TBs
     input  logic [24:0] lin_addr,     // 0..0x13FFFFF (20 chips x 1MB, MRA part order)
     output logic [24:0] dest_addr     // byte address in the 32MB gfx region
 );
@@ -33,6 +39,24 @@ module wolf_gfx_interleave (
             default: group_base = 25'h0000000;
         endcase
     end
-    assign dest_addr = group_base + {chip_off, lane};
+    wire [20:0] mk3_tail_addr = lin_addr[20:0]; // lin_addr - 0x1000000
+    wire  [1:0] mk3_tail_lane = mk3_tail_addr[20:19];
+    wire [18:0] mk3_tail_off  = mk3_tail_addr[18:0];
+    wire [24:0] normal_dest   = group_base + {chip_off, lane};
+    wire [24:0] mk3_tail_dest = 25'h1000000 + {mk3_tail_off, mk3_tail_lane};
+    logic use_mk3_layout;
+
+    // The elaboration parameter remains for focused legacy tests. A connected
+    // runtime input promotes the same transform in the one-RBF master core.
+    always_comb begin
+        use_mk3_layout = MK3_LAYOUT;
+        case (mk3_layout_i)
+            1'b1:    use_mk3_layout = 1'b1;
+            default: use_mk3_layout = MK3_LAYOUT;
+        endcase
+    end
+
+    assign dest_addr = (use_mk3_layout && (lin_addr >= 25'h1000000))
+                     ? mk3_tail_dest : normal_dest;
 endmodule
 `default_nettype wire
