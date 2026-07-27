@@ -412,6 +412,40 @@ def main():
     cases.append(case("bpp6_bitshift5", mode=3, bpp=6, x=80, y=40, w=7, h=2,
                       offlo=0x0405, pal=0x0700))
 
+    # --- Open Ice RINK regime -------------------------------------------
+    # MEASURED from MAME 0.287 (sim/build/openice_rink_lrskip.txt):
+    #   cmd=0x8023, WIDTH=860, HEIGHT=192, LRSKIP=0x01CC(460), unscaled.
+    # bpp field = (0x8023>>12)&7 = 0 => 8 bpp (midtunit_v.cpp:665). The rink is
+    # the ONLY 8-bpp blit in Open Ice -- every sprite is 4-bpp -- so it is the
+    # sole exerciser of the bpp==8 fast source prefetch (wolf_dma.sv:1087) and
+    # of src_stream (:847). Before these cases the matrix had ONE 8-bpp case, a
+    # 6x1 blit with lrskip=0, which touches neither the wide-run prefetch nor
+    # the endskip clamp. cmd bit6=0 => startskip=0, endskip=FULL LRSKIP
+    # (:794-795), so we_lim = 860-460 = +400 visible.
+    cases.append(case("rink_8bpp_endskip460_w860_h8", mode=3, bpp=0,
+                      x=8, y=4, w=860, h=8, lrskip=460,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rink_8bpp_endskip460_w860_h192", mode=3, bpp=0,
+                      x=8, y=4, w=860, h=192, lrskip=460,
+                      offlo=0x0010, pal=0x0700))
+    # Controls that isolate WHICH ingredient matters if the rink case diverges.
+    cases.append(case("rink_ctl_8bpp_noendskip_w860_h8", mode=3, bpp=0,
+                      x=8, y=4, w=860, h=8, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rink_ctl_8bpp_w400_h8", mode=3, bpp=0,
+                      x=8, y=4, w=400, h=8, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    # Same geometry at 4 bpp: if THIS passes while the 8-bpp one fails, the
+    # defect is bpp-gated (i.e. rink-only) rather than geometry-related.
+    cases.append(case("rink_ctl_4bpp_endskip460_w860_h8", mode=3, bpp=4,
+                      x=8, y=4, w=860, h=8, lrskip=460,
+                      offlo=0x0010, pal=0x0700))
+    # Bit-offset shifted 8-bpp run: o&7 != 0 forces the 2-byte join on every
+    # pixel, which is the prefetch's straddle branch (:1085).
+    cases.append(case("rink_ctl_8bpp_bitshift5_w860_h4", mode=3, bpp=0,
+                      x=8, y=4, w=860, h=4, lrskip=460,
+                      offlo=0x0015, pal=0x0700))
+
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                        "wolf_dma_vectors.json")
     names = [c["name"] for c in cases]
