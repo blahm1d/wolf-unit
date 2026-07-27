@@ -118,8 +118,12 @@ module tb_int_priority;
     p = place_word(p, 16'h4C4F);                 // MOVE A2,A15
     p = place_movi_il(p, 4'd0, {16'h0, DI_MASK});
     p = place_store_abs(p, 4'd0, A_INTENB);      // INTENB.DI
-    p = place_movi_il(p, 4'd1, {16'h0, DI_MASK});
-    p = place_store_abs(p, 4'd1, A_INTPEND);     // INTPEND.DI
+    // DEVICE-SET DI (repaired 2026-07-27). Software CANNOT set INTPEND.DI --
+    // gospel tms34010.cpp:1348-1356, "WVP and DIP can only have 0's written to
+    // them". The old seed stored DI_MASK here and only worked because the core
+    // carried the matching defect. NOTE: the store of ZERO to A_INTPEND earlier in
+    // this bench is the ISR ACKNOWLEDGING the interrupt -- that one is CORRECT and
+    // is deliberately left alone. Only the write-1 seed is invalid.
     p = place_movi_il(p, 4'd4, {16'h0, NMI_REQ});
     p = place_store_abs(p, 4'd4, A_HSTCTLH);     // HSTCTLH.NMI (NMIM=0)
     p = place_word(p, 16'h0D60);                 // EINT
@@ -128,6 +132,11 @@ module tb_int_priority;
 
     repeat (3) @(posedge clk);
     rst = 1'b0;
+    repeat (2) @(negedge clk);
+    force u_core.u_io_regs.io_reg[IO_IDX_VTOTAL] = 16'd256;
+    @(negedge clk); force u_core.u_io_regs.dpyint_pulse = 1'b1;
+    @(posedge clk); #1; release u_core.u_io_regs.dpyint_pulse;
+    @(negedge clk); release u_core.u_io_regs.io_reg[IO_IDX_VTOTAL];
     repeat (6000) @(posedge clk);
     #1;
 

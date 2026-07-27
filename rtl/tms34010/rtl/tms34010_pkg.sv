@@ -321,6 +321,13 @@ package tms34010_pkg;
   parameter int unsigned INT_HI_BIT = 9;   // host interrupt
   parameter int unsigned INT_DI_BIT = 10;  // display interrupt
   parameter int unsigned INT_WV_BIT = 11;  // window violation
+
+  // SHARED-P0016: INTPEND write semantics (MAME tms34010.cpp:1348-1356).
+  // X1P/X2P/HIP are READ-ONLY to software; WV and DI are WRITE-ZERO-TO-CLEAR.
+  // Ported from the Y-unit donor, which never lost it. Williams' shipping source
+  // depends on the w0c behaviour (smashtv-src/MAIN.ASM:220 `ANDNI DIE`).
+  parameter logic [15:0] INTPEND_W0C_MASK =
+      (16'h1 << INT_DI_BIT) | (16'h1 << INT_WV_BIT);
   // Internal-interrupt vectors. VERIFIED against MAME tms34010.cpp check_interrupt():
   // HI=0xFFFFFEC0, DI=0xFFFFFEA0, WV=0xFFFFFE80, INT1=0xFFFFFFC0, INT2=0xFFFFFFA0,
   // NMI=0xFFFFFEE0. (These are the real device vectors — the display interrupt does

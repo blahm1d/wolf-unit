@@ -65,7 +65,7 @@ module tms34010_status_reg
 
   logic [DATA_WIDTH-1:0] st_q;
 
-  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
+  always_ff @(posedge clk) if (rst || (ce_cpu !== 1'b0)) begin
     if (rst) begin
       st_q <= ST_RESET_VALUE;
     end else if (st_write_en) begin

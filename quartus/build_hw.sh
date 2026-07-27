@@ -54,15 +54,48 @@ MACROARG=()
 for feature in "${MACROS[@]}"; do
   MACROARG+=(--verilog_macro="$feature")
 done
-echo "=== quartus_map ${MACRO:+(macros ${MACROS[*]})} ==="
-"$QBIN/quartus_map" $REV -c $REV "${MACROARG[@]}" 2>&1 | tee build_syn/hw_map.log | grep -iE "error|successful" | tail -3
+# run_stage: run a Quartus stage, tee the FULL log, show a digest, and propagate
+# the STAGE's exit code -- NOT the pipeline's.
+#
+# `cmd | tee log | grep | tail` reports the exit status of TAIL, so a stage that
+# died returns 0 and the build sails on. NARC hit exactly this (a wrapper exiting
+# 0 over a build that exited 3) and Y-unit found the same shape in their queued
+# script. Every stage below had it.
+run_stage() {
+  local name="$1" log="$2" filter="$3"; shift 3
+  echo "=== $name ==="
+  "$@" 2>&1 | tee "$log" | grep -iE "$filter" | tail -6
+  local rc=${PIPESTATUS[0]}
+  if [ "$rc" -ne 0 ]; then
+    echo "!!! $name FAILED (exit $rc) -- see $log" >&2
+    exit "$rc"
+  fi
+}
+
+run_stage "quartus_map ${MACRO:+(macros ${MACROS[*]})}" build_syn/hw_map.log \
+  "error|successful" "$QBIN/quartus_map" $REV -c $REV "${MACROARG[@]}"
 bash "$ROOT/quartus/hash_build_inputs.sh" write "$INPUT_HASH"
-echo "=== quartus_fit ==="
-"$QBIN/quartus_fit" $REV -c $REV 2>&1 | tee build_syn/hw_fit.log | grep -iE "error|successful" | tail -3
-echo "=== quartus_sta ==="
-"$QBIN/quartus_sta" $REV -c $REV 2>&1 | tee build_syn/hw_sta.log | grep -iE "slack|error|successful" | tail -6
-echo "=== quartus_asm ==="
-"$QBIN/quartus_asm" $REV -c $REV 2>&1 | tee build_syn/hw_asm.log | grep -iE "error|successful" | tail -2
+
+run_stage "quartus_fit" build_syn/hw_fit.log "error|successful" \
+  "$QBIN/quartus_fit" $REV -c $REV
+
+run_stage "quartus_sta" build_syn/hw_sta.log "slack|error|successful" \
+  "$QBIN/quartus_sta" $REV -c $REV
+
+# THE GATE quartus_sta WILL NOT APPLY FOR YOU.
+# quartus_sta exits 0 on a design that misses timing -- its exit code answers
+# "did I run", not "does this close". Without this, the build assembles a FRESH,
+# correctly-hashed, provenance-clean, TIMING-FAILING RBF (RC-20260727-1509 at
+# setup -0.031). A missing artifact announces itself; that one does not.
+# MUST stay BEFORE quartus_asm: the protection is that no RBF is ever produced.
+echo "=== timing gate ==="
+if ! bash "$ROOT/quartus/check_timing.sh" build_syn/hw_sta.log; then
+  echo "!!! TIMING GATE FAILED -- refusing to assemble. No RBF will be produced." >&2
+  exit 5
+fi
+
+run_stage "quartus_asm" build_syn/hw_asm.log "error|successful" \
+  "$QBIN/quartus_asm" $REV -c $REV
 
 mkdir -p releases
 cp -v "$QOUT/$REV.rbf" "releases/$OUTNAME.rbf"

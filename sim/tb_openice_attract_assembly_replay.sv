@@ -281,6 +281,16 @@ module tb_openice_attract_assembly_replay;
     end
     for (int i = 0; i < 18; i++) u_sys.u_dma.regf[i] = dma_seed[i];
     for (int i = 0; i < 32; i++) u_core.u_io_regs.io_reg[i] = io_seed[i];
+    // INTPEND.X1P is NOT a stored bit: on silicon (and in MAME) it is a live
+    // mirror of the LINT1 pin, and the core models it as
+    // io_reg[INTPEND] | (lint1_lvl << INT_X1_BIT). MAME's captured INTPEND read
+    // already has the pin folded in, so seeding it verbatim latches a phantom
+    // X1P that never tracks the pin again. The GO at FF80AA90 deasserts the DMA
+    // IRQ, so the real X1P is LOW when FF80AAA0 enables INT1; the interrupt is
+    // meant to arrive ~3380 clocks later, after the producer loop has filled the
+    // descriptor queue. Seeding the stale bit fires INT1 immediately, so the
+    // builder consumes the queue before it is written.
+    u_core.u_io_regs.io_reg[IO_IDX_INTPEND][INT_X1_BIT] = 1'b0;
     u_sys.u_mem.control_word = control_seed;
     u_sys.u_mem.videobank = control_seed[11];
     u_sys.u_mem.gfxbank = control_seed[9:8];
@@ -288,6 +298,9 @@ module tb_openice_attract_assembly_replay;
              u_core.u_regfile.b_regs[6], u_core.u_regfile.b_regs[11],
              u_core.u_regfile.b_regs[14],
              u_core.u_io_regs.io_reg[IO_IDX_DPYSTRT]);
+    $display("SEED_IRQ int1=%0b blit_irq=%0b cad_valid=%0b busy=%0b state=%0d",
+             int1, u_sys.u_dma.blit_irq, u_sys.u_dma.cadence_valid_r,
+             u_sys.u_dma.busy_r, u_sys.u_dma.state);
     $display("released seed: real Open Ice DISPLAY and DMA IRQ assembly now run");
   end
 
@@ -303,6 +316,158 @@ module tb_openice_attract_assembly_replay;
   logic irq_fetch_q = 1'b0;
   longint unsigned sys_cycles = 0;
   longint unsigned last_trig_cycle = 0;
+
+  // DIAGNOSTIC (no RTL effect): the first genuinely CPU-computed command is
+  // blit #2 -- blit #1's registers are the seeded snapshot and therefore prove
+  // nothing. Log every DMA register write and every instruction fetch across
+  // the seed..blit#3 window so the RTL write sequence can be diffed against
+  // MAME's over the identical span.
+  always @(posedge clk) begin : dma_write_probe
+    if (!rst && seeded && blit_count < 3) begin
+      if (u_sys.u_dma.reg_we)
+        $display("DMAW blit=%0d pc=%08h idx=%0d data=%04h",
+                 blit_count, pc_w, u_sys.u_dma.regnum_w, u_sys.u_dma.reg_wdata);
+      if (cpu_ce && cpu_req && cpu_ack && !cpu_we && state_w == CORE_FETCH)
+        $display("PCTR blit=%0d pc=%08h", blit_count, pc_w);
+      // Full CPU bus transactions across the window. addr is a BIT address on
+      // the 34010, so addr[3:0]!=0 is an unaligned field access -- the case
+      // where a multi-word merge has to be right.
+      if (cpu_ce && cpu_req && cpu_ack && state_w != CORE_FETCH)
+        $display("BUS blit=%0d pc=%08h %s addr=%08h algn=%0d size=%0d data=%08h",
+                 blit_count, pc_w, cpu_we ? "WR" : "RD", cpu_addr,
+                 cpu_addr[3:0], cpu_size,
+                 cpu_we ? cpu_wdata : cpu_rdata);
+    end
+  end
+
+  // Interrupt-line probe: int1 is wolf_dma.blit_irq verbatim (wolf_memsys:399).
+  // Log every edge with the DMA engine's internal state so an IRQ that is
+  // already asserted at the GO is distinguishable from one raised by the GO.
+  // Operands feeding the cadence decision, sampled on the trigger edge. This
+  // separates "cadence never armed" (cadence_immediate_w) from "cadence armed
+  // then cancelled by final_done_w".
+  always @(posedge clk) begin : cadence_probe
+    if (!rst && seeded && blit_count < 3 && u_sys.u_dma.trig_w)
+      $display("CAD blit=%0d pc=%08h w=%04h h=%04h sx=%04h sy=%04h nonzero=%0b start=%0b imm=%0b",
+               blit_count, pc_w, u_sys.u_dma.r_width, u_sys.u_dma.r_height,
+               u_sys.u_dma.r_scalex, u_sys.u_dma.r_scaley,
+               u_sys.u_dma.cadence_nonzero_w, u_sys.u_dma.cadence_start_w,
+               u_sys.u_dma.cadence_immediate_w);
+  end
+
+  logic cadv_q;
+  always @(posedge clk) begin : cadv_probe
+    if (!rst && blit_count < 3) begin
+      cadv_q <= u_sys.u_dma.cadence_valid_r;
+      if (u_sys.u_dma.cadence_valid_r !== cadv_q)
+        $display("CADV blit=%0d pc=%08h cad_valid=%0b state=%0d busy=%0b",
+                 blit_count, pc_w, u_sys.u_dma.cadence_valid_r,
+                 u_sys.u_dma.state, u_sys.u_dma.busy_r);
+    end
+  end
+
+  // Separate "spurious interrupt" from "mis-executed TRAP instruction": both
+  // land on 0xFFFFFFC0 (INT1 vector == TRAP 1 vector).
+  always @(posedge clk) begin : int_take_probe
+    if (!rst && seeded && blit_count < 3 && u_core.int_take)
+      $display("INTTAKE pc=%08h int_req=%0b nmi=%0b vec=%08h intpend=%04h intenb=%04h ie=%0b",
+               pc_w, u_core.int_req, u_core.nmi_req, u_core.int_vector,
+               u_core.u_int_ctrl.intpend, u_core.u_int_ctrl.intenb,
+               u_core.u_int_ctrl.ie);
+  end
+
+  logic int1_q, irq_q;
+  always @(posedge clk) begin : irq_probe
+    if (!rst && blit_count < 3) begin
+      int1_q <= int1;
+      irq_q  <= u_sys.u_dma.blit_irq;
+      if ((int1 !== int1_q) || (u_sys.u_dma.blit_irq !== irq_q))
+        $display("IRQ seeded=%0b blit=%0d pc=%08h int1=%0b blit_irq=%0b cad_valid=%0b busy=%0b state=%0d",
+                 seeded, blit_count, pc_w, int1, u_sys.u_dma.blit_irq,
+                 u_sys.u_dma.cadence_valid_r, u_sys.u_dma.busy_r,
+                 u_sys.u_dma.state);
+    end
+  end
+
+  // THE PAGE FLIP probe (TB-ONLY, no RTL effect).
+  // MAME writes DPYADR at PC FF803A10 and DPYSTRT at FF803A40 once per frame,
+  // alternating F02C <-> 000C (sim/build/openice_dpy_probe.txt).  Log every DUT
+  // write to DPYCTL/DPYSTRT/DPYADR, every VSBLNK auto-reload, and the first
+  // fetch of each PC in the FF8034xx..FF803Exx display-ISR region, so
+  // "never written" is distinguishable from "written with the wrong value".
+  integer dpy_writes = 0;
+  integer dpy_isr_fetches = 0;
+  integer vsb_reloads = 0;
+  integer soak_reads = 0;
+  always @(posedge clk) begin : dpy_probe
+    if (!rst && seeded) begin
+      if (u_core.u_io_regs.req && u_core.u_io_regs.we &&
+          u_core.u_io_regs.is_io &&
+          (u_core.u_io_regs.idx == IO_IDX_DPYCTL ||
+           u_core.u_io_regs.idx == IO_IDX_DPYSTRT ||
+           u_core.u_io_regs.idx == IO_IDX_DPYADR)) begin
+        dpy_writes = dpy_writes + 1;
+        $display("DPYW n=%0d idx=%02h wdata=%08h pc=%08h blit=%0d cyc=%0d",
+                 dpy_writes, u_core.u_io_regs.idx, u_core.u_io_regs.wdata,
+                 pc_w, blit_count, sys_cycles);
+      end
+      if (u_core.u_io_regs.vblank_start_o) begin
+        vsb_reloads = vsb_reloads + 1;
+        if (vsb_reloads <= 8)
+          $display("VSBRELOAD n=%0d dpystrt=%04h cyc=%0d", vsb_reloads,
+                   u_core.u_io_regs.io_reg[IO_IDX_DPYSTRT], sys_cycles);
+      end
+      // What is the post-drain spin loop polling?
+      if (blit_count >= TARGET_BLITS && soak_reads < 40 &&
+          cpu_ce && cpu_req && cpu_ack && state_w != CORE_FETCH) begin
+        soak_reads = soak_reads + 1;
+        $display("SOAKBUS n=%0d pc=%08h %s addr=%08h size=%0d data=%08h",
+                 soak_reads, pc_w, cpu_we ? "WR" : "RD", cpu_addr, cpu_size,
+                 cpu_we ? cpu_wdata : cpu_rdata);
+      end
+      if (cpu_ce && cpu_req && cpu_ack && !cpu_we && state_w == CORE_FETCH &&
+          pc_w >= 32'hFF80_3400 && pc_w < 32'hFF80_3F00) begin
+        dpy_isr_fetches = dpy_isr_fetches + 1;
+        if (dpy_isr_fetches <= 40)
+          $display("DPYISR n=%0d pc=%08h blit=%0d cyc=%0d",
+                   dpy_isr_fetches, pc_w, blit_count, sys_cycles);
+      end
+    end
+  end
+
+  // ---- DIAGNOSTIC WRITE-ATTRIBUTION SHADOW (observation only) -------------
+  // Tags every framebuffer word with the in-flight command that last enqueued
+  // a write to it.  Taps the PRODUCER side (fbq_push_w + fb_addr_w) so the tag
+  // is unambiguously the command that generated the pixel, not whatever is
+  // in flight when the write FIFO later drains.  exec_idx counts S_SETUP
+  // entries (state==2) -- self-validating: it must end at TARGET_BLITS.
+  // owner_class: 0 = never written, 1 = endskip_c==0 command, 2 = endskip_c!=0.
+  byte    owner_class [0:VRAM_WORDS-1];
+  integer owner_exec  [0:VRAM_WORDS-1];
+  integer exec_idx = 0;
+  integer prev_setup = 0;
+  integer wr_es0 = 0, wr_esn = 0;
+  initial begin
+    for (int i = 0; i < VRAM_WORDS; i++) begin
+      owner_class[i] = 8'd0;
+      owner_exec[i]  = -1;
+    end
+  end
+  always @(posedge clk) begin : write_attrib
+    integer in_setup;
+    in_setup = (int'(u_sys.u_dma.state) == 2) ? 1 : 0;
+    if (!rst && seeded) begin
+      if (in_setup && !prev_setup) exec_idx = exec_idx + 1;
+      if (u_sys.u_dma.fbq_push_w) begin
+        owner_exec[u_sys.u_dma.fb_addr_w]  = exec_idx;
+        owner_class[u_sys.u_dma.fb_addr_w] =
+            (u_sys.u_dma.endskip_c != 0) ? 8'd2 : 8'd1;
+        if (u_sys.u_dma.endskip_c != 0) wr_esn = wr_esn + 1;
+        else                            wr_es0 = wr_es0 + 1;
+      end
+    end
+    prev_setup = in_setup;
+  end
 
   always @(posedge clk) begin : monitor
     logic irq_fetch_now;
@@ -334,13 +499,17 @@ module tb_openice_attract_assembly_replay;
             cmd_errors <= cmd_errors + 1;
           end
         end
-        if (blit_count < 3 || ((blit_count+1) % 32) == 0 ||
-            blit_count == TARGET_BLITS-1)
-          $display("OPENICE_ASM_BLIT #%0d delta_sys=%0d cmd=%04h src=%04h%04h x=%04h y=%04h w=%04h h=%04h rtl_pc=%08h mame_pc=%08h",
-                   blit_count+1, sys_cycles-last_trig_cycle,
-                   actual_reg(1), actual_reg(3), actual_reg(2),
-                   actual_reg(4), actual_reg(5), actual_reg(6), actual_reg(7), pc_w,
-                   expected_pc[blit_count]);
+        // DIAGNOSTIC (display only): log ALL 18 DMA regs for EVERY command so
+        // destination rects are recoverable offline from the DUT side without
+        // trusting the MAME gospel file.  No oracle term is touched.
+        $display("OPENICE_ASM_BLIT #%0d delta_sys=%0d rtl_pc=%08h mame_pc=%08h R %04h %04h %04h %04h %04h %04h %04h %04h %04h %04h %04h %04h %04h %04h %04h %04h %04h %04h",
+                 blit_count+1, sys_cycles-last_trig_cycle, pc_w,
+                 expected_pc[blit_count],
+                 actual_reg(0),  actual_reg(1),  actual_reg(2),  actual_reg(3),
+                 actual_reg(4),  actual_reg(5),  actual_reg(6),  actual_reg(7),
+                 actual_reg(8),  actual_reg(9),  actual_reg(10), actual_reg(11),
+                 actual_reg(12), actual_reg(13), actual_reg(14), actual_reg(15),
+                 actual_reg(16), actual_reg(17));
       end
       last_trig_cycle <= sys_cycles;
       blit_count <= blit_count + 1;
@@ -388,6 +557,8 @@ module tb_openice_attract_assembly_replay;
       end
     end
 
+    $display("OPENICE_DPY_PROBE dpy_writes=%0d dpy_isr_fetches=%0d vsb_reloads=%0d",
+             dpy_writes, dpy_isr_fetches, vsb_reloads);
     $display("OPENICE_PAGE_ORACLE checks=%0d vram_errors=%0d pal_errors=%0d",
              changed_checks, vram_errors, pal_errors);
     $display("OPENICE_ASSEMBLY_ORACLE blits=%0d irq_entries=%0d command_errors=%0d illegal=%0d q_highwater=%0d q_overflow=%0b DPYSTRT=%04h DPYADR=%04h",
@@ -402,6 +573,32 @@ module tb_openice_attract_assembly_replay;
       $display("RESULT PASS: Open Ice frame-1783 assembly, DMA queue, page, palette, and flip match MAME");
     else
       $display("RESULT FAIL: Open Ice deterministic attract assembly/page mismatch");
+    // DIAGNOSTIC DUMPS (after the verdict is printed, so the oracle is
+    // unchanged): the DUT framebuffer plus the per-word write attribution.
+    $writememh("openice_dut_vram.hex",   u_sys.u_mem.vram);
+    $writememh("openice_owner_class.hex", owner_class);
+    begin : dump_owner_exec
+      integer ofh;
+      ofh = $fopen("openice_owner_exec.hex", "w");
+      for (int a = 0; a < VRAM_WORDS; a++) $fdisplay(ofh, "%0d", owner_exec[a]);
+      $fclose(ofh);
+    end
+    $display("OPENICE_WRITE_ATTRIB exec_idx=%0d target=%0d pushes_endskip0=%0d pushes_endskipN=%0d",
+             exec_idx, TARGET_BLITS, wr_es0, wr_esn);
+    // DIAGNOSTIC SOAK (after the verdict is printed, so the oracle is unchanged):
+    // the oracle samples the moment the DMA queue drains.  MAME's page flip at
+    // FF803A10/FF803A40 happens in mainline code, so keep the CPU running and
+    // report whether it EVER reaches that code.
+    $display("SOAK_START pc=%08h dpy_writes=%0d", pc_w, dpy_writes);
+    for (int s = 0; s < 40; s++) begin
+      repeat (100_000) @(posedge clk);
+      $display("SOAK s=%0d pc=%08h state=%0d int1=%0b blits=%0d dpy_writes=%0d",
+               s, pc_w, state_w, int1, blit_count, dpy_writes);
+    end
+    $display("SOAK_END pc=%08h dpy_writes=%0d dpy_isr_fetches=%0d vsb_reloads=%0d DPYSTRT=%04h DPYADR=%04h",
+             pc_w, dpy_writes, dpy_isr_fetches, vsb_reloads,
+             u_core.u_io_regs.io_reg[IO_IDX_DPYSTRT],
+             u_core.u_io_regs.io_reg[IO_IDX_DPYADR]);
     $finish;
   end
 

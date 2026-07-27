@@ -130,9 +130,16 @@ module tb_int_entry;
     // INTENB.DI <- 1 (enable display interrupt).
     p = place_movi_il(p, 4'd0, {16'h0, DI_MASK});
     p = place_store_abs(p, 4'd0, A_INTENB);
-    // INTPEND.DI <- 1 (request a display interrupt).
-    p = place_movi_il(p, 4'd1, {16'h0, DI_MASK});
-    p = place_store_abs(p, 4'd1, A_INTPEND);
+    // DEVICE-SET DI (repaired 2026-07-27). INTPEND.DI is device-set and
+    // write-zero-to-clear: SOFTWARE CANNOT SET IT (gospel tms34010.cpp:1348-1356,
+    // "WVP and DIP can only have 0's written to them"). This bench used to request
+    // the interrupt by STORING DI_MASK to INTPEND, which only worked because the
+    // core had the matching defect -- the test encoded the bug, so landing the
+    // correct write mask turned it red. Raised via the real device path below
+    // instead; every assertion is unchanged.
+    // NARC-specific vs the Y-unit donor's `force dpyint_event`: our strobe is
+    // dpyint_pulse AND the DI set is gated on VTOTAL != 0 (io_regs :211), so both
+    // device-side signals are driven. Neither uses the software write path.
     // EINT — set ST.IE. The interrupt must be taken at the NEXT fetch.
     p = place_word(p, 16'h0D60);
     // Marker that MUST be skipped (interrupt diverts before it). Its address
@@ -143,6 +150,12 @@ module tb_int_entry;
 
     repeat (3) @(posedge clk);
     rst = 1'b0;
+    // device raises DI (see the note above): VTOTAL non-zero + one dpyint strobe
+    repeat (2) @(negedge clk);
+    force u_core.u_io_regs.io_reg[IO_IDX_VTOTAL] = 16'd256;
+    @(negedge clk); force u_core.u_io_regs.dpyint_pulse = 1'b1;
+    @(posedge clk); #1; release u_core.u_io_regs.dpyint_pulse;
+    @(negedge clk); release u_core.u_io_regs.io_reg[IO_IDX_VTOTAL];
     repeat (3000) @(posedge clk);
     #1;
 

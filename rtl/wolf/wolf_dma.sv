@@ -852,7 +852,15 @@ module wolf_dma
   // fence, while reg_rdata is the ASIC status consumed by game software.
   // A same-edge CPU COMMAND write is ordered last and starts the next modeled
   // command exactly as MAME's dma_w does.
-  wire        done_clear_w = final_done_w || cadence_complete_w;
+  // The private renderer retires far earlier than the modeled device cadence
+  // (a small command in ~332 clocks where MAME still owes ~3380). Publishing
+  // completion on that physical edge raises LINT1 -> INTPEND.X1P early, so
+  // Open Ice's DMA ISR preempts the DISPLAY producer loop and consumes the
+  // descriptor queue before it is written. While the cadence still owes an
+  // IRQ, physical retirement stays private and does not cancel the cadence.
+  wire        sw_final_done_w = final_done_w &&
+                                !(TIMED_IRQ_PUMP && cadence_valid_r);
+  wire        done_clear_w = sw_final_done_w || cadence_complete_w;
   wire [4:0]  done_idx_w = DMA_COMMAND;
   wire [15:0] done_val_w = {1'b0, cmd_lo15};
 
@@ -1329,13 +1337,15 @@ module wolf_dma
         // must be issued and acknowledged, fb_we must be low, and wr_busy must
         // fall before the completion IRQ is emitted.
         S_DONE: if (final_done_w) begin
-          busy_r   <= 1'b0;   // COMMAND bit15 -> 0 (stored bit cleared below)
-          blit_irq <= 1'b1;   // m_dma_irq_cb(ASSERT_LINE) (:627)
-          cadence_valid_r <= 1'b0;
-          cadence_x_reload_r <= 18'd0;
-          cadence_x_rem_r <= 18'd0;
-          cadence_y_rem_r <= 18'd0;
-          cadence_phase_r <= 7'd0;
+          busy_r   <= 1'b0;   // private write-drain fence falls either way
+          if (sw_final_done_w) begin
+            blit_irq <= 1'b1;   // m_dma_irq_cb(ASSERT_LINE) (:627)
+            cadence_valid_r <= 1'b0;
+            cadence_x_reload_r <= 18'd0;
+            cadence_x_rem_r <= 18'd0;
+            cadence_y_rem_r <= 18'd0;
+            cadence_phase_r <= 7'd0;
+          end
         end
 
           default: ;

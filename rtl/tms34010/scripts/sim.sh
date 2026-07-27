@@ -14,6 +14,19 @@
 #
 # Exits non-zero if the simulator is not found or the testbench fails.
 
+# --- shared Questa mutex (cross-session contract: /tmp/umk3_questa.lock) -------
+# Y-unit 2026-07-27: "it is the runner you DON'T think of as a test that gets
+# missed." An unlocked vsim collides with the sibling core sessions and the
+# collision surfaces as an ELABORATION or RTL failure, never as a licence error.
+# NOTE: this MUST fail loudly if the lock helper is missing. An earlier version
+# used a relative path and SILENTLY ran unlocked when it did not resolve --
+# a guard that cannot fire is not a guard.
+_QL=/d/deck/fpga/umk3/wolf-game-profiles/sim/questa_lock.sh
+if [ ! -f "$_QL" ]; then echo "FATAL: questa_lock.sh missing at $_QL" >&2; exit 4; fi
+. "$_QL"; trap questa_release EXIT INT TERM
+questa_acquire || { echo "BLOCKED: Questa licence unavailable"; exit 3; }
+# ------------------------------------------------------------------------------
+
 set -euo pipefail
 
 if [ $# -lt 1 ]; then

@@ -58,7 +58,7 @@ module tms34010_pc
   logic [ADDR_WIDTH-1:0] pc_q;
   logic [ADDR_WIDTH-1:0] pc_d;
 
-  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
+  always_ff @(posedge clk) if (rst || (ce_cpu !== 1'b0)) begin
     if (rst) begin
       pc_q <= RESET_VALUE;
     end else begin

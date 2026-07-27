@@ -115,8 +115,27 @@ module tms34010_alu
         result   = sub_result;
         flags.n  = sub_result[DATA_WIDTH-1];
         flags.z  = (sub_result == '0);
-        // Borrow-out = !carry-out-of-(a + ~b + 1).
-        flags.c  = !sub_ext[DATA_WIDTH];
+        // SHARED-P0030. C is a PURE UNSIGNED OPERAND COMPARE, independent of the
+        // borrow-in: MAME 34010ops.hxx:66  SET_C_LOG((uint32_t)b > (uint32_t)a).
+        // SUBB (34010ops.hxx:985-994) folds the borrow into the RESULT
+        //   r = *rd - t - (C_FLAG() ? 1 : 0)
+        // and then flags with SET_NZCV_SUB(*rd, t, r) -- i.e. from the ORIGINAL
+        // operands, NOT from the borrowed subtraction.
+        //
+        // The previous form was `!sub_ext[DATA_WIDTH]`, the carry-out of
+        // (a + ~b + sub_cin). That READS as correct borrow semantics, and for
+        // SUB/CMP it IS identical to (b > a). But for SUBB, sub_cin carries the
+        // borrow-in (:74), so the borrow contaminated the same adder whose
+        // carry-out became C. Divergence is exactly at a == b with borrow set:
+        // MAME C=0, adder form C=1.
+        // NOTE the fix deliberately does NOT touch sub_cin -- SUBB's RESULT must
+        // still include the borrow. Only the FLAG is operand-derived.
+        //
+        // Found by the NARC (Z-unit) session, gated by Y-unit, measured across
+        // all five forks by T-unit: Wolf, rampage-wt-tree and UMK3 all had it.
+        // A code reading of the old line agreed with its own comment and with
+        // gospel, and was still wrong -- the defect was two lines upstream.
+        flags.c  = (b > a);
         flags.v  = (a[DATA_WIDTH-1] != b[DATA_WIDTH-1])
                 && (sub_result[DATA_WIDTH-1] != a[DATA_WIDTH-1]);
       end

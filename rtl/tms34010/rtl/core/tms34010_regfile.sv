@@ -120,7 +120,7 @@ module tms34010_regfile
   // ---------------------------------------------------------------------------
   // Write
   // ---------------------------------------------------------------------------
-  always_ff @(posedge clk) if (ce_cpu !== 1'b0) begin
+  always_ff @(posedge clk) if (rst || (ce_cpu !== 1'b0)) begin
     if (rst) begin
       // Bounded, fully unrollable resets.
       for (int unsigned i = 0; i < 15; i++) begin

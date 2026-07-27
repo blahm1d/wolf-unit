@@ -234,11 +234,67 @@ module tms34010_io_regs
       end
     end else begin
       if (req && we && is_io) begin
+        // SHARED-P0016 (ported from the Y-unit donor, which never lost it; this
+        // tree and NARC's both regressed it). INTPEND is NOT a plain store:
+        //   MAME tms34010.cpp:1348-1356
+        //     /* X1P, X2P and HIP are read-only */
+        //     /* WVP and DIP can only have 0's written to them */
+        //     IOREG(REG_INTPEND) = oldreg;
+        //     if (!(data & TMS34010_WV)) IOREG(REG_INTPEND) &= ~TMS34010_WV;
+        //     if (!(data & TMS34010_DI)) IOREG(REG_INTPEND) &= ~TMS34010_DI;
+        // Stronger evidence than the gospel cite: Williams' SHIPPING source
+        // acknowledges by writing a ZERO into the bit --
+        //   smashtv-src/MAIN.ASM:220  MOVE @INTPEND,A1,W ; CLEAR STUPID INTERRUPT PENDING
+        //                             ANDNI DIE,A1
+        //                             MOVE A1,@INTPEND,W
+        // The game only works if the silicon is write-zero-to-clear.
+        //
+        // Without this, the ordinary read-modify-write idiom stores the X1P the
+        // READ mirrored in from the live LINT1 pin (:225), so X1P latches stuck-1
+        // and `intpend_o = stored | pin` asserts INT1 forever regardless of the
+        // pin. MEASURED on Open Ice: 2007 of 2012 INTPEND writes set X1P, 1728 of
+        // them from the display ISR at FF803AE0 -- ~10 words from the page flip
+        // at FF803A40.
+        //
+        // DELIBERATE DIVERGENCE -- from GOSPEL as well as from the donor.
+        // Reviewed by the NARC (Z-unit) session; recorded here so the next
+        // person to diff the three forks against tms34010.cpp does not flag this
+        // line as an error. It is intentional and it is SAFER than MAME:
+        //   MAME's io_register_w (tms34010.cpp:1247-1256) passes mem_mask to a
+        //   pre-write callback and then IGNORES it -- `IOREG(offset) = data` is a
+        //   full-word store, and the INTPEND case tests raw `data`. So on a
+        //   genuine sub-word write whose field EXCLUDES WV/DI, MAME itself would
+        //   read 0 in those positions and SPURIOUSLY CLEAR them. The donor cannot
+        //   express the case at all (word-granular writes).
+        // Wolf's write path is FIELD-based, so intersecting the w0c mask with
+        // io_write_mask makes bits OUTSIDE the written field untouchable.
+        // For FS=16 the intersection is a no-op and this reduces EXACTLY to the
+        // donor form -- and MEASURED on Open Ice attract, all 21 observed INTPEND
+        // writes carry mask=FFFF, so the divergence is unreachable on real game
+        // code and all three forks behave identically in practice.
+        if (idx == IO_IDX_INTPEND) begin
+          io_reg[IO_IDX_INTPEND] <=
+              io_reg[IO_IDX_INTPEND]
+              & (io_write_data | ~(INTPEND_W0C_MASK & io_write_mask));
+        end else
         io_reg[idx] <= (io_reg[idx] & ~io_write_mask)
                      | (io_write_data & io_write_mask);
         // Cross-boundary span: also land the high bits in the next register.
         // Guard idx+1 in range (idx==31 has no successor; never a CRTC target).
         if (io_span && (idx != IO_REG_IDX_W'(IO_REG_COUNT-1))) begin
+          // SHARED-P0016 SPAN HOLE (found by the Y-unit session while diffing
+          // their independent FS>16 transcription against this one). The direct
+          // write above honours INTPEND's read-only / write-zero-to-clear mask,
+          // but this cross-register span wrote idx+1 UNMASKED -- so a 32-bit
+          // field write at INTENB (idx 0x11) lands its high half on INTPEND
+          // (idx 0x12) and could SET the read-only X1P/X2P/HIP bits, i.e. the
+          // exact defect the mask exists to prevent, reachable by the other door.
+          // Apply the same mask whenever the span TARGET is INTPEND.
+          if ((idx + IO_REG_IDX_W'(1)) == IO_IDX_INTPEND) begin
+            io_reg[IO_IDX_INTPEND] <=
+                io_reg[IO_IDX_INTPEND]
+                & (io_hi_data | ~(INTPEND_W0C_MASK & io_hi_mask));
+          end else
           io_reg[idx + IO_REG_IDX_W'(1)] <=
               (io_reg[idx + IO_REG_IDX_W'(1)] & ~io_hi_mask)
             | (io_hi_data & io_hi_mask);

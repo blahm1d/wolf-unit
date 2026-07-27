@@ -57,7 +57,7 @@ module yunit_mem_cdc #(
   typedef enum logic [1:0] { C_IDLE, C_WAIT, C_COOL } cstate_t;
   cstate_t cst;
   logic [2:0] ackt_sync;               // ack_tgl into clk_cpu (2-FF + prev)
-  always_ff @(posedge clk_cpu) if (ce_cpu !== 1'b0) begin
+  always_ff @(posedge clk_cpu) if (rst_cpu || (ce_cpu !== 1'b0)) begin
     if (rst_cpu) begin
       cst <= C_IDLE; req_tgl <= 1'b0; c_ack <= 1'b0; ackt_sync <= 3'b0;
     end else begin

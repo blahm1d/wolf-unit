@@ -438,7 +438,42 @@ module wolf_gfx_ddr_top #(
     // gated by the outer arbiter.  Apply the same runway rule here: CPU reads
     // remain fully available between source runs, and get fair slots during a
     // long run once the next source beats are safely prefetched.
-    wire cg_safe_w = !USE_STREAM_HINT || !src_active || dcs_safe;
+    // ---- STARVATION ESCAPE ---------------------------------------------------
+    // MEASURED DEFECT (tb_wolf_gfx_cg_starve.sv, with a valid control):
+    //     src_active=1, src_req=0 -> cg NEVER acked in 5,000 cycles
+    //     src_active=0 (control)  -> the same cg read acked in 24 cycles
+    // src_active stays HIGH through a paused/halted walker -- wolf_dma.sv:833
+    // gates src_req off on paused_r / walker_halted_r while busy_r keeps
+    // src_active asserted -- but pf_valid_count only grows on SEQUENTIAL source
+    // promotions (:416-419). With no promotions arriving the runway sits at
+    // pf_goal=1 / pf_valid_count=1 / pf_left=0, so the (>= 3) term above is
+    // PERMANENTLY UNREACHABLE and the CPU gfx window is starved indefinitely.
+    // Production-reachable: a mid-blit DGO=0 pause on an 8-bpp unscaled command.
+    //
+    // GATE THE EDGE, NOT THE STATE. The guard exists to protect an ACTIVELY
+    // CONSUMING run's look-ahead; a guard that holds for an entire MODE becomes
+    // a deadlock in a mode that is never left. So track whether the source is
+    // really consuming rather than merely active: if no source request has
+    // arrived for SRC_IDLE_MAX cycles the run is stalled, there is no
+    // look-ahead left to protect, and the CPU must be served. During a genuine
+    // dense run src_req recurs every few cycles and never reaches the bound, so
+    // the runway protection is unchanged.
+    // (Class note: this is the 4th "predicate a legal transition makes
+    // permanently false" in this family -- NARC's B_DRAIN livelock, Wolf's flip
+    // drain discard, this, and Open Ice's own DMA queue-count underflow.)
+    localparam int SRC_IDLE_MAX = 16;
+    logic [4:0] src_idle_cnt;
+    always_ff @(posedge clk) begin
+        if (sdram_por)                     src_idle_cnt <= 5'd0;
+        else if (!src_active || src_req)   src_idle_cnt <= 5'd0;
+        else if (src_idle_cnt < SRC_IDLE_MAX[4:0])
+                                           src_idle_cnt <= src_idle_cnt + 5'd1;
+    end
+    wire src_stalled_w = (src_idle_cnt >= SRC_IDLE_MAX[4:0]);
+    // NOTE: dcs_safe carries the same structural exposure, but DCS is gated by
+    // the outer arbiter and its starvation has NOT been measured. Not changing
+    // an unmeasured path -- flagged for a separate, gated fix.
+    wire cg_safe_w = !USE_STREAM_HINT || !src_active || dcs_safe || src_stalled_w;
     assign wr_taking = (ost == O_IDLE) && wflush_req;
     always_ff @(posedge clk) begin
         if (sdram_por) begin

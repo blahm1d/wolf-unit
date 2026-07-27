@@ -29,12 +29,16 @@ package wolf_pkg;
   localparam logic [31:0] WMAP_MAINDATA_BASE = 32'hFF80_0000; // 0xFF800000-0xFFFFFFFF  program ROM
 
   // ---- Control register (midwunit_control_w @ 0x01B00000) bit fields -------
-  // TODO(wolf_mem): the Wolf control-register bit layout differs from Y-unit's
-  // control_w. The bodies of midwunit_control_r/w are NOT in the vendored gospel
-  // (they live in midwunit's machine .cpp). FETCH from full MAME and pin the bits
-  // (video bank, /autoerase, watchdog, CMOS-page-if-any) before wiring wolf_mem's
-  // control region. Do NOT guess these. (Y-unit's CTRL_* did the CMOS paging that
-  // Wolf drops — Wolf CMOS is flat.)
+  // RESOLVED 2026-07-27 — this TODO was STALE and cost an investigation. The body
+  // of midwunit_control_w IS vendored: mame-gospel/midway/midtunit_v.cpp:370-385.
+  // The bits are PINNED (in wolf_mem.sv:23, not here — no constants needed):
+  //   videobank = bit 11   ("(m_midtunit_control >> 11) & 1", :383)
+  //   gfxbank   = bits 9:8 ("0x800000 * ((m_midtunit_control >> 8) & 3)", :380)
+  // NOTE THE FORK HAZARD, since it is the §4 classic and it IS handled: T-unit's
+  // midtunit_control_w uses videobank = bit 5 and gfxbank from bit 7 (:365-366).
+  // Wolf is bit 11 / bits 9:8. Do not "correct" wolf_mem back to the donor's bits.
+  // There is NO /autoerase bit in midwunit_control_w — that is a Y-unit feature
+  // (midyunit_v.cpp); do not go looking for one here.
 
   // ---- DMA blitter register indices (midtunit_v.h enum :88-108) ------------
   // *** index 0 is DMA_LRSKIP, NOT DMA_COMMAND. *** A blit fires on a write whose

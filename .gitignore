@@ -33,3 +33,4 @@ sim/out_wolf_video.txt
 # UMK3 program ROM hex (ROM-derived; rebuild with sim/make_maindata_hex.py from roms/umk3.zip)
 build/umk3_maindata.hex
 sim/build/
+sim/__pycache__/

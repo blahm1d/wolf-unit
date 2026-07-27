@@ -201,6 +201,39 @@ module wolf_top
   // the next cpu_ce. No synchronizer delay remains because no domain crossing exists.
   // The long CPU combinational path (~30 MHz max) gets 4 clk periods via a
   // 4:1 multicycle in rtl/sdram.sdc (cpu_ce -> memsys and back).
+  // ---------------------------------------------------------------------------
+  // LOAD-BEARING: two Wolf safety properties live in THIS divider, not in the
+  // core, and neither is visible from the core's own sources. Gate that guards
+  // both: tools/wolf_ce_cadence_gate.py (mutation-tested; run it after any
+  // change here).
+  //
+  //  1. TIMING. rtl/sdram.sdc:59-67 claims `-setup 4` on the CPU register group.
+  //     That is only honest because this is a UNIFORM modulo divider: every gap
+  //     is exactly 4 (or 5 on the Rampage profile). Do NOT convert it to a
+  //     fractional / average-exact enable (accumulator + threshold) to hit a
+  //     board frequency more closely. T-unit took the same P0019 architecture
+  //     with a FRACTIONAL enable (acc += 125 / fire at >= 384): its gaps
+  //     alternate 3 and 4, so its honest multicycle is 3, not 4.
+  //     (T-unit later RETRACTED the claim that this explains their -1.835 ns
+  //     setup failure -- that arithmetic was computed against a stale report and
+  //     their real critical path is a quasi-static config register with
+  //     Relationship 10.416, i.e. a single-cycle path. The CADENCE point stands
+  //     on its own; the failure-number corroboration does NOT. Do not cite it.)
+  //     Wolf's guaranteed gap is 4 and the SDC claims 4: there is NO margin.
+  //     That is measured HERE, against this divider and rtl/sdram.sdc, and does
+  //     not depend on T-unit's numbers.
+  //
+  //  2. RESET (P0028). The shared tms34010 gates 21 `always_ff @(posedge clk)`
+  //     blocks with `if (ce_cpu !== 1'b0)`, which also swallows their reset.
+  //     Wolf never executes that defect ONLY because `if (rst) ce_div <= 0`
+  //     below pins the divider to its active phase, so cpu_ce is held HIGH for
+  //     the whole reset window and every reset assignment runs. Making this a
+  //     free-running counter ("a divider doesn't need a reset") arms the defect
+  //     at all 21 sites at once; the first symptom would be a WARM reset on a
+  //     cabinet that restores nothing. Same applies to rtl/yunit/yunit_mem_cdc.sv:60.
+  //
+  // Both hazards are silent: no simulation fails and the core is untouched.
+  // ---------------------------------------------------------------------------
   logic [2:0] ce_div;
   logic       rampage_profile;
   always_comb begin
