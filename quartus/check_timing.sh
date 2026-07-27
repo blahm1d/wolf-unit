@@ -14,6 +14,18 @@
 #   what we built"; it CANNOT answer "should we have built it". This answers that.
 #
 # Exit: 0 = closes, 1 = violation, 2 = INCONCLUSIVE (never silently "clean").
+#
+# KNOWN LIMITATION OF THIS GATE'S *PASS* PATH (T-unit, 2026-07-27):
+#   Validated three ways -- real failing log (FAIL), synthetic clean log (PASS),
+#   5-byte log (INCONCLUSIVE). The middle arm proves the gate CAN pass, i.e. it is
+#   not an always-fail gate, which arms 1+3 alone cannot exclude. But that arm used
+#   a log I WROTE; no real clean Quartus STA log has ever existed in this tree to
+#   test against. So the PASS path is proven REACHABLE, not proven FAITHFUL.
+#   The decision is string-coupled: if Quartus renamed "Timing requirements not
+#   met" or "Worst-case ... slack is", both signals vanish and this returns PASS on
+#   a failing design. The vacuity check below is the only thing standing in the way
+#   (it refuses to grade a log with no slack lines at all), so it must not be
+#   removed. Replace the synthetic arm with a genuine clean report when one exists.
 set -uo pipefail
 
 LOG="${1:?usage: check_timing.sh <hw_sta.log>}"
