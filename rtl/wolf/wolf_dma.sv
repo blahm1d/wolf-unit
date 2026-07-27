@@ -1100,6 +1100,28 @@ module wolf_dma
         if (fast_src_carry_r && src_ack)
           fast_src_carry_r <= 1'b0;
 
+        // ROW BOUNDARY: no source address may survive it. midtunit_v.cpp:454
+        // declares `uint32_t o = offset;` INSIDE the height loop, so the source
+        // bit pointer is RELOADED from the row base on every row; how far the
+        // previous row actually drew is irrelevant to where the next one reads.
+        // A carried look-ahead violates that. It only bites when the row ENDS
+        // EARLY -- i.e. when the endskip clamp (:491-493) truncates the drawn
+        // span below the full width -- because only then does the carried
+        // address differ from the next row's base. Open Ice's rink is the case:
+        // width 860, endskip 460, so 400 of 860 are drawn and the carry points
+        // 460 pixels short of row N+1's start. Every row after the first then
+        // begins from the wrong source data.
+        // Rink-only in practice because this look-ahead is bpp==8 gated (:1087)
+        // and the rink is the ONLY 8-bpp blit in the game -- which is why one
+        // object class vanished while every 4-bpp sprite drew correctly.
+        // Gate: sim/run_wolf_dma_matrix.sh rink_8bpp_endskip460_w860_h8
+        //       (passes with this, FAILS without it; 4-bpp same-geometry and
+        //        endskip-0 controls pass either way, proving it is bpp-gated).
+        if (state_n == S_ROWPREP) begin
+          fast_src_carry_r          <= 1'b0;
+          fast_src_prefetch_ready_r <= 1'b0;
+        end
+
         // Preload an address for the existing S_PIX request opportunity. Row
         // entry uses the current pointer; a write/clip advance uses the
         // following pointer, whose add and cache lookup terminate here in the
