@@ -72,6 +72,12 @@ run_stage() {
   fi
 }
 
+# build_id.v is GENERATED, not tracked. A fresh clone therefore has no copy and
+# quartus_map dies at "can't open Verilog Design File build_id.v" -- which cost a
+# claimed box slot. Regenerate it every build so the artifact cannot go missing.
+printf '`define BUILD_DATE "%s"
+' "$(date +%y%m%d)" > "$ROOT/build_id.v"
+
 run_stage "quartus_map ${MACRO:+(macros ${MACROS[*]})}" build_syn/hw_map.log \
   "error|successful" "$QBIN/quartus_map" $REV -c $REV "${MACROARG[@]}"
 bash "$ROOT/quartus/hash_build_inputs.sh" write "$INPUT_HASH"

@@ -119,7 +119,13 @@ module crt_fb_ddr #(
     logic [63:0] wacc;
     logic        wbuf;                  // DDR3 frame buffer being written
     logic        de_q, vs_q;
+    // SINGLE OWNER. line_pending is set by the write side and cleared only in
+    // response to line_taken from the sequencer. Driving it from both blocks is
+    // legal in simulation (last write wins) and ILLEGAL in synthesis --
+    // "Can't resolve multiple constant drivers", which is exactly what Quartus
+    // rejected. No iverilog gate can catch this class; only synthesis can.
     logic        line_pending;          // a staged line is waiting to burst
+    logic        line_taken;            // sequencer -> writer: I have it
     logic [11:0] pending_y;
 
     wire [15:0] px_packed = {4'd0, r_in, g_in, b_in};
@@ -154,6 +160,7 @@ module crt_fb_ddr #(
                     wx <= wx + 12'd1;
                 end
 
+                if (line_taken) line_pending <= 1'b0;
                 if (de_fall) begin
                     // flush a partial final beat, hand this buffer to the
                     // sequencer, and start filling the OTHER one.
@@ -227,12 +234,14 @@ module crt_fb_ddr #(
     always_ff @(posedge clk) begin
         if (rst) begin
             a_wr_req <= 1'b0; a_rd_req <= 1'b0; a_addr <= '0; a_burst <= 8'd1;
+            line_taken <= 1'b0;
             wbeat <= '0; rd_pending <= 1'b0; rd_active <= 1'b0; fill_x <= '0;
             line_ready <= 1'b0; dbg_rd_lines <= '0; dbg_late_lines <= '0;
         end else begin
             a_wr_req   <= 1'b0;
             a_rd_req   <= 1'b0;
             line_ready <= 1'b0;
+            line_taken <= 1'b0;
 
             if (line_req) begin
                 if (rd_pending) dbg_late_lines <= dbg_late_lines + 16'd1;
@@ -246,8 +255,8 @@ module crt_fb_ddr #(
                     a_addr   <= wr_beat_addr;
                     a_burst  <= BEATS_PER_LINE[7:0];
                     wbeat    <= '0;
-                    a_wr_req <= 1'b1;
-                    line_pending <= 1'b0;
+                    a_wr_req   <= 1'b1;
+                    line_taken <= 1'b1;   // writer clears line_pending
                 end else if (rd_pending) begin
                     a_addr    <= rd_beat_addr;
                     a_burst   <= BEATS_PER_LINE[7:0];

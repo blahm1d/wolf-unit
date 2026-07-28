@@ -28,7 +28,7 @@ while IFS= read -r f; do SV+=("$f"); done \
 SV+=( "$ROOT/rtl/wolf/wolf_mem.sv" "$ROOT/rtl/wolf/wolf_dma.sv" "$ROOT/rtl/wolf/wolf_pic.sv" \
       "$ROOT/rtl/yunit/vram_sdram.sv" "$ROOT/rtl/yunit/vram_sdram_top.sv" "$ROOT/rtl/wolf/ram_sdram.sv" \
       "$ROOT/rtl/sdram/stv_vram_ddr_agent.sv" "$ROOT/rtl/sdram/stv_vram_ddr_top.sv" \
-      "$ROOT/rtl/sdram/wolf_gfx_ddr_top.sv" "$ROOT/rtl/sdram/wolf_dcs_ddr_top.sv" "$ROOT/rtl/sdram/wolf_ddr3_arb.sv" \
+      "$ROOT/rtl/sdram/wolf_gfx_ddr_top.sv" "$ROOT/rtl/sdram/wolf_dcs_ddr_top.sv" "$ROOT/rtl/sdram/wolf_ddr3_arb.sv" "$ROOT/rtl/video/crt_fb_ddr.sv" "$ROOT/rtl/video/crt_retime.sv" \
       "$ROOT/rtl/wolf/wolf_memsys.sv" "$ROOT/rtl/wolf/wolf_dcs_stub.sv" \
       "$ROOT/rtl/dcs/adsp2105.sv" "$ROOT/rtl/wolf/wolf_dcs_board.sv" \
       "$ROOT/rtl/wolf/wolf_video.sv" "$ROOT/rtl/yunit/yunit_scanline.sv" \
