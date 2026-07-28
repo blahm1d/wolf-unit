@@ -310,9 +310,41 @@ module wolf_mem
 `ifndef USE_EXT_ROM
   logic [15:0] rom  [0:ROM_WORDS-1];     // program ROM (externalized to SDRAM under USE_EXT_ROM)
 `endif
-  // ramstyle no_rw_check: infer M10K without read-during-write bypass (the field
-  // engine never reads+writes the same entry in one cycle). Required for Quartus
-  // 17.0 to infer these as block RAM instead of register-exploding.
+  // ramstyle no_rw_check: infer M10K without read-during-write bypass. Required
+  // for Quartus 17.0 to infer these as block RAM instead of register-exploding.
+  //
+  // *** AUDIT THIS PER ARRAY, NOT PER ATTRIBUTE (2026-07-27). ***
+  // The original justification -- "the field engine never reads+writes the same
+  // entry in one cycle" -- is an argument about THE DMA ONLY. It was TRUE when
+  // written and has since been silently inherited by consumers it never
+  // contemplated. That is a PROCESS defect, not just an RTL one: a justification
+  // written against one port and never re-audited when a second port was added.
+  // Gladiator's framing, and it is the transferable half -- audit as "LIST EVERY
+  // PORT ON THIS ARRAY AND NAME THE ONE THE JUSTIFICATION COVERS", never as
+  // `grep no_rw_check`, because the defect appears LATER in cores where the
+  // attribute is currently correct.
+  //
+  // Status per array:
+  //   ram   [:317] CPU/field engine only. Justification HOLDS.
+  //   vram  [:320] compiled out under USE_SDRAM_VRAM / DDR3 VRAM builds; when
+  //                present, audit the scanout port before trusting the hint.
+  //   pal   [:325] JUSTIFICATION DOES NOT HOLD. Three consumers:
+  //                  :820 port A writes pal[pal_aa] and reads pal[pal_aa] IN THE
+  //                       SAME CYCLE (structural same-address RDW, not incidental)
+  //                  :821 port B, identical shape
+  //                  :593 async CPU read via read_word
+  //                With no_rw_check the fitter may pick
+  //                READ_DURING_WRITE_MODE_MIXED_PORTS = DONT_CARE, documented
+  //                UNDEFINED, while Verilog models deterministic old-data -- so
+  //                no bench here can exhibit it. See wolf_palram.sv, where the
+  //                same defect on a cleaner 1W/1R array is already fixed.
+  //   nvram [:369] CPU only. Justification HOLDS.
+  //
+  // NOT changed here yet, deliberately: `pal` has 3+ access points, so dropping
+  // the hint can flip inference between M10K and registers, and that consequence
+  // is only visible in a MAP report. Quartus is frozen -- do this as ONE change
+  // with a build behind it, and check READ_DURING_WRITE_MODE_MIXED_PORTS for
+  // this RAM in the report rather than assuming.
 `ifndef USE_SDRAM_RAM
   (* ramstyle = "no_rw_check" *) logic [15:0] ram  [0:RAM_WORDS-1];  // main RAM in BRAM (moved to SDRAM under USE_SDRAM_RAM)
 `endif

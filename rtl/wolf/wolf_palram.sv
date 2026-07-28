@@ -35,7 +35,32 @@ module wolf_palram #(
   input  logic [AW-1:0] raddr,
   output logic [15:0]   rdata
 );
-  (* ramstyle = "no_rw_check" *) logic [15:0] mem [0:DEPTH-1];
+  // ramstyle: M10K WITHOUT no_rw_check (2026-07-27).
+  //
+  // `no_rw_check` is a PROMISE to the fitter that no address is read and written
+  // in the same cycle. That promise is FALSE here and always was: the CPU write
+  // path (w_we/w_aa below) and the DEDICATED VIDEO READ PORT (raddr/rdata) index
+  // this same array, video reads an entry EVERY PIXEL, and the CPU writes palette
+  // entries during ACTIVE DISPLAY (fades, colour cycling). When they collide,
+  // Quartus selects READ_DURING_WRITE_MODE_MIXED_PORTS = DONT_CARE, whose output
+  // it documents as UNDEFINED -- while Verilog models it as deterministic
+  // old-data, so EVERY SIMULATION IS CLEAN while silicon may return garbage for
+  // the entry being written.
+  //
+  // NO VERILOG BENCH CAN EXHIBIT THIS, because the language defines what the
+  // hardware leaves undefined; it is only visible by reading what the FITTER
+  // chose. Silicon-only class, alongside P0019 (CDC the STA never timed) and
+  // P0022 (reset held across ioctl_download). Found by the Gladiator session,
+  // which hit the same attribute on live-read tile RAMs.
+  //
+  // Dropping the hint keeps M10K inference (the reason the hint was added was to
+  // stop Quartus 17.0 register-exploding this array) while letting the fitter use
+  // a DEFINED read-during-write mode.
+  //
+  // VERIFICATION PENDING: that the fitter now reports OLD_DATA rather than
+  // DONT_CARE is only observable in the MAP report, i.e. it needs a build. Check
+  // READ_DURING_WRITE_MODE_MIXED_PORTS for this RAM on the next synthesis.
+  (* ramstyle = "M10K" *) logic [15:0] mem [0:DEPTH-1];
 
   // ---- write serializer: up to 2 in/cycle, 1 out/cycle, depth-4 FIFO ---------
   localparam int QAW = 2;                 // depth 4 (>= worst-case peak of 1)
