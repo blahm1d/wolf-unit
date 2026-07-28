@@ -225,7 +225,29 @@ module wolf_dcs_board #(
                     if (!reset_fade_active) begin
                         if (startup_gain != STARTUP_GAIN_FULL) begin
                             audio <= startup_product >>> STARTUP_RAMP_BITS;
-                            startup_gain <= startup_gain + 1'b1;
+                            // ADVANCE ON AUDIBLE SAMPLES, NOT ON DAC SLOTS
+                            // (2026-07-27, cabinet: loud blip when the DCS comes
+                            // online, all seven Wolf titles).
+                            //
+                            // This counter used to increment on EVERY pcm_pop,
+                            // i.e. every 31.25 kHz slot from board reset. MEASURED
+                            // with real Open Ice firmware booting from the sound
+                            // ROM (sim/run_wolf_dcs_boot_samples.sh): the DSP
+                            // pushes 0 non-silent samples in the first 4096 slots.
+                            // So the envelope reached FULL GAIN after 1024 slots
+                            // (32.768 ms) while the DSP was still silent, and by
+                            // the time real audio arrived it was published
+                            // unramped -- the de-click envelope expired before the
+                            // event it exists to cover.
+                            //
+                            // Gating the increment on a non-zero sample makes the
+                            // envelope cover the first 1024 AUDIBLE samples, which
+                            // is what STARTUP_RAMP_BITS was always documented to
+                            // mean. During silent boot the gain holds at 0 and the
+                            // published sample is 0 * pcm_head = silence, so
+                            // nothing is delayed or attenuated that was audible.
+                            if (pcm_head != 16'sh0000)
+                                startup_gain <= startup_gain + 1'b1;
                         end else begin
                             // Full-gain bypass is exact: normal game audio is
                             // not multiplied or attenuated after startup.
