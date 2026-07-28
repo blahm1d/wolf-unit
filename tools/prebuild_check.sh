@@ -16,7 +16,8 @@ set -u
 
 # ----------------------------- CONFIG (edit per repo) -----------------------------
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ELAB_CMD="bash sim/elab_top.sh"                # cheap elaboration that runs the production guards
+SYNTH_ELAB_CMD="bash quartus/build_sv2v.sh"    # exact synthesis file list + production defines
+TOP_ELAB_CMD="bash sim/elab_synth_top.sh"       # Quartus-native wrapper -> converted core ports
 FIT_SUMMARY="output_files/q256_scanfix/Arcade-SmashTV.fit.summary"
 FIT_RPT="output_files/q256_scanfix/Arcade-SmashTV.fit.rpt"
 RELEASE_DIR="releases"
@@ -60,12 +61,13 @@ hdr "B. WILL IT EVEN ELABORATE? (production guards)"
 # (D_WRITE_FIFO 1->0) left a production guard still pinning the OLD value. Same repo had
 # already lost builds to two stale grep guards (hval_q, fbq_ingress_ready) and to a
 # rom_read rename. The guards are RIGHT to fire -- but find out in 20 s, not after a slot.
-if [ -n "$ELAB_CMD" ]; then
+if [ -n "$SYNTH_ELAB_CMD" ]; then
   EXTRA=""; for m in ${MACROS//,/ }; do EXTRA="$EXTRA -D$m"; done
-  if SV2V_EXTRA="$EXTRA" $ELAB_CMD >/tmp/prebuild_elab.log 2>&1; then
-    ok "elaboration + production guards pass with THIS macro set"
+  if SV2V_EXTRA="$EXTRA" $SYNTH_ELAB_CMD >/tmp/prebuild_elab.log 2>&1 &&
+     SV2V_EXTRA="$EXTRA" $TOP_ELAB_CMD >>/tmp/prebuild_elab.log 2>&1; then
+    ok "synthesis file list + top elaboration + production guards pass with THIS macro set"
   else
-    bad "elaboration FAILED -- a production guard likely still pins the pre-change config:"
+    bad "synthesis-list/top elaboration FAILED -- missing source or a production guard likely fired:"
     sed -n '$p' /tmp/prebuild_elab.log | sed 's/^/        /'
     grep -oE "grep -Fq .*|test .*" /tmp/prebuild_elab.log | tail -2 | sed 's/^/        /'
   fi

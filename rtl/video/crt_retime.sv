@@ -143,6 +143,7 @@ module crt_retime #(
     // buffer crt_fb_ddr filled. Requests are per SOURCE line, so vertical
     // scaling costs no extra DDR3 traffic.
     output logic                   lb_line_req,
+    output logic                   lb_frame_start,
     output logic [11:0]            lb_line_num,
     output logic                   lb_buf_sel,
     input  wire                    lb_line_ready,
@@ -154,7 +155,8 @@ module crt_retime #(
     output logic [15:0]            dbg_frames_written,
     output logic [15:0]            dbg_frames_shown,
     output logic [15:0]            dbg_frames_repeated,
-    output logic [15:0]            dbg_frames_dropped
+    output logic [15:0]            dbg_frames_dropped,
+    output logic [15:0]            dbg_lines_late
 );
 
     function automatic int tex_vbp_default();
@@ -244,25 +246,87 @@ module crt_retime #(
     // Fetch a source line ONCE, when src_y changes, into the buffer the display
     // is not currently reading. Vertical replication (scale_v) reuses it, so N
     // output lines cost ONE fetch.
-    logic [11:0] last_src_y;
-    logic        lb_ping;
+    wire use_bypass = PASSTHROUGH || bypass;
+    logic [11:0] lb_last_req_y, lb_ready_y, lb_show_y;
+    logic        lb_fill, lb_show, lb_inflight, lb_complete;
+    logic        lb_new_frame_pending;
+    wire         lb_enter_vblank = ce_out &&
+                                   (ox == OUT_HACT[$bits(ox)-1:0] - 1'b1) &&
+                                   (oy == OUT_VACT[$bits(oy)-1:0] - 1'b1);
+    wire         lb_line_boundary = ce_out &&
+                                    (ox == OUT_HTOT[$bits(ox)-1:0] - 1'b1);
+    wire         lb_next_active = (oy == OUT_VTOT[$bits(oy)-1:0] - 1'b1) ||
+                                  (oy + 1'b1 < OUT_VACT[$bits(oy)-1:0]);
     always_ff @(posedge clk_out) begin
         if (rst_out) begin
-            last_src_y <= 12'hFFF; lb_ping <= 1'b0;
-            lb_line_req <= 1'b0; lb_line_num <= '0; lb_buf_sel <= 1'b0;
+            lb_last_req_y <= 12'hFFF; lb_ready_y <= 12'hFFF; lb_show_y <= 12'hFFF;
+            lb_fill <= 1'b1; lb_show <= 1'b0;
+            lb_inflight <= 1'b0; lb_complete <= 1'b0;
+            lb_new_frame_pending <= 1'b1;
+            lb_line_req <= 1'b0; lb_frame_start <= 1'b0;
+            lb_line_num <= '0; lb_buf_sel <= 1'b0;
+            dbg_lines_late <= '0;
         end else begin
             lb_line_req <= 1'b0;
-            if (FB_DDR && (src_y != last_src_y)) begin
-                last_src_y  <= src_y;
-                lb_ping     <= ~lb_ping;
-                lb_buf_sel  <= ~lb_ping;
-                lb_line_num <= src_y;
-                lb_line_req <= 1'b1;
+            lb_frame_start <= 1'b0;
+
+            if (!FB_DDR || use_bypass) begin
+                // Native mode must generate no CRT read traffic. Re-arm the
+                // first request so enabling PVM mode starts from a fresh frame.
+                lb_last_req_y <= 12'hFFF;
+                lb_ready_y <= 12'hFFF;
+                lb_show_y <= 12'hFFF;
+                lb_inflight <= 1'b0;
+                lb_complete <= 1'b0;
+                lb_new_frame_pending <= 1'b1;
+            end else begin
+                // The first source line of the next output frame is fetched
+                // through the whole vertical blank and marks the DDR reader's
+                // frame-buffer publication boundary.
+                if (lb_enter_vblank) lb_new_frame_pending <= 1'b1;
+
+                if (lb_line_ready && lb_inflight) begin
+                    lb_inflight <= 1'b0;
+                    lb_complete <= 1'b1;
+                    lb_ready_y  <= lb_last_req_y;
+                end
+
+                // Promote a completed fill only at a line boundary. A fill
+                // that misses its deadline can therefore repeat one complete
+                // old line, but can never switch buffers halfway across it.
+                if (lb_line_boundary) begin
+                    if ((lb_complete && (lb_ready_y == src_y)) ||
+                        (lb_line_ready && lb_inflight && (lb_last_req_y == src_y))) begin
+                        lb_show <= lb_fill;
+                        lb_show_y <= src_y;
+                        lb_complete <= 1'b0;
+                        lb_inflight <= 1'b0;
+                    end else if (lb_next_active && (lb_show_y != src_y)) begin
+                        dbg_lines_late <= dbg_lines_late + 16'd1;
+                    end
+                end
+
+                // If an old request returned after its line was already
+                // skipped, discard it and immediately chase the current line.
+                if (lb_complete && (lb_ready_y != src_y))
+                    lb_complete <= 1'b0;
+
+                if (!lb_inflight && !lb_complete &&
+                    (lb_new_frame_pending || (src_y != lb_last_req_y))) begin
+                    lb_fill       <= ~lb_show;
+                    lb_buf_sel    <= ~lb_show;
+                    lb_line_num   <= src_y;
+                    lb_line_req   <= 1'b1;
+                    lb_frame_start<= lb_new_frame_pending;
+                    lb_last_req_y <= src_y;
+                    lb_inflight   <= 1'b1;
+                    lb_new_frame_pending <= 1'b0;
+                end
             end
         end
     end
     assign lb_rd_x   = src_x;
-    assign lb_rd_buf = lb_ping;
+    assign lb_rd_buf = lb_show;
 
     wire [AW+BUFW-1:0] wr_full = (BUFFERS > 1) ? {wbuf, wr_addr} : wr_addr;
 
@@ -295,7 +359,11 @@ module crt_retime #(
 
     always_ff @(posedge clk_out) begin
         if (rst_out) begin
-            ox <= '0; oy <= '0; rbuf <= 1'b1; frame_pending <= 1'b0;
+            ox <= '0;
+            // DDR mode powers up in vertical blank, giving the first line
+            // request a full blanking interval before frame 0 becomes active.
+            oy <= FB_DDR ? OUT_VACT[$bits(oy)-1:0] : '0;
+            rbuf <= 1'b1; frame_pending <= 1'b0;
             dbg_frames_shown <= '0; dbg_frames_repeated <= '0; dbg_frames_dropped <= '0;
         end else begin
             // Latch that a new frame exists. If a second arrives before we
@@ -370,7 +438,9 @@ module crt_retime #(
 
     always_ff @(posedge clk_out) begin
         if (rst_out) begin
-            src_x <= '0; src_y <= '0; ph_x <= 3'd0; ph_y <= 3'd0;
+            src_x <= '0;
+            src_y <= FB_DDR ? crop_y : 12'd0;
+            ph_x <= 3'd0; ph_y <= 3'd0;
             x_past <= 1'b0; y_past <= 1'b0;
         end else if (ce_out) begin
             // ---- horizontal: restart every line ----------------------------
@@ -388,13 +458,16 @@ module crt_retime #(
                 end
             end
 
-            // ---- vertical: restart every frame, advance at end of line -----
-            if ((ox == OUT_HTOT[$bits(ox)-1:0] - 1) &&
-                (oy == OUT_VTOT[$bits(oy)-1:0] - 1)) begin
+            // ---- vertical: choose the NEXT source line at the start of
+            // horizontal blank. DDR then has the complete blanking interval to
+            // fetch it before the following active line begins.
+            if ((ox == OUT_HACT[$bits(ox)-1:0] - 1) &&
+                (oy == OUT_VACT[$bits(oy)-1:0] - 1)) begin
                 src_y  <= crop_y;
                 ph_y   <= 3'd0;
                 y_past <= 1'b0;
-            end else if ((ox == OUT_HTOT[$bits(ox)-1:0] - 1) && !y_before) begin
+            end else if ((ox == OUT_HACT[$bits(ox)-1:0] - 1) &&
+                         (oy < OUT_VACT[$bits(oy)-1:0] - 1'b1) && !y_before) begin
                 if (ph_y == sv - 3'd1) begin
                     ph_y <= 3'd0;
                     if (src_y + 12'd1 >= {4'd0, meas_vact}) y_past <= 1'b1;
@@ -428,8 +501,6 @@ module crt_retime #(
     // ======================================================================
     // OUTPUT MUX — retimed or native passthrough
     // ======================================================================
-    wire use_bypass = PASSTHROUGH || bypass;
-
     // TIMING MUST BE DELAYED TO MATCH THE RAM, NOT THE OTHER WAY ROUND.
     // fb[] has 1 clk of read latency, so rd_q describes the address presented
     // on the PREVIOUS cycle. Driving de/hs/vs combinationally from the CURRENT

@@ -182,6 +182,9 @@ localparam CONF_STR = {
 	"O2,DCS Test Audio,DCS,Tone;",
 	`endif
 	"O46,Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
+	`ifdef CRT_RETIME
+	"O10,Video Timing,Native 54.7 Hz,PVM 59.9 Hz;",
+	`endif
 	`ifndef WOLF_MASTER
 	`ifndef OPEN_ICE
 	"O7,CRT Geometry Adjust,Off,On;",
@@ -346,6 +349,47 @@ wire [15:0] dbg_gfx_srd, dbg_gfx_cgrd;
 wire dbg_dma_q_overflow;
 wire [8:0] dbg_dma_q_highwater;
 wire [7:0] ov_r, ov_g, ov_b; wire ov_hs, ov_vs, ov_hb, ov_vb, ov_de;
+`ifdef CRT_RETIME
+wire       pvm_enable = status[16];
+wire       crt_frame_ready;
+wire       pvm_active = pvm_enable && crt_frame_ready;
+wire [3:0] pvm_r, pvm_g, pvm_b;
+wire       pvm_hs, pvm_vs, pvm_hb, pvm_vb, pvm_de;
+wire       crt_line_req, crt_frame_start, crt_buf_sel, crt_line_ready, crt_rd_buf;
+wire [11:0] crt_line_num, crt_rd_x;
+wire [15:0] crt_rd_data;
+wire [15:0] dbg_crt_lines_late;
+
+// 8.000 MHz / 508 total pixels = 15.748 kHz horizontal.
+// 15.748 kHz / 263 total lines = 59.878 Hz progressive. The 240 active
+// lines leave 23 lines for vertical retrace, unlike native Wolf's 254/289
+// raster. The source remains at 54.707 Hz; only completed frames cross.
+crt_retime #(
+	.HACT(400), .VACT(254), .CDEPTH(4), .BUFFERS(2), .AUTO_SIZE(1'b1),
+	.OUT_HACT(400), .OUT_HFP(16), .OUT_HSYNC(38), .OUT_HBP(54),
+	.OUT_VACT(240), .OUT_VFP(3), .OUT_VSYNC(3), .OUT_VBP(17),
+	.OUT_HS_POL(1'b0), .OUT_VS_POL(1'b0), .FB_DDR(1'b1)
+) u_crt_retime (
+	.clk_in(clk_sys), .ce_in(ce_pix), .rst_in(reset),
+	.r_in(r[7:4]), .g_in(g[7:4]), .b_in(b[7:4]),
+	.de_in(de), .hs_in(hsync), .vs_in(vsync),
+	.clk_out(clk_sys), .ce_out(ce_pix), .rst_out(reset),
+	// Stay on the native raster until one complete source frame is resident;
+	// this prevents uninitialized DDR contents flashing during a runtime switch.
+	.bypass(~pvm_active),
+	.scale_h(3'd1), .scale_v(3'd1),
+	.crop_x(12'd0), .crop_y(12'd7), .pos_h(12'sd0), .pos_v(12'sd0),
+	.r_out(pvm_r), .g_out(pvm_g), .b_out(pvm_b), .de_out(pvm_de),
+	.hs_out(pvm_hs), .vs_out(pvm_vs), .hb_out(pvm_hb), .vb_out(pvm_vb),
+	.lb_line_req(crt_line_req), .lb_frame_start(crt_frame_start),
+	.lb_line_num(crt_line_num), .lb_buf_sel(crt_buf_sel),
+	.lb_line_ready(crt_line_ready), .lb_rd_x(crt_rd_x),
+	.lb_rd_buf(crt_rd_buf), .lb_rd_data(crt_rd_data),
+	.dbg_frames_written(), .dbg_frames_shown(),
+	.dbg_frames_repeated(), .dbg_frames_dropped(),
+	.dbg_lines_late(dbg_crt_lines_late)
+);
+`endif
 
 // arcade_video source: the boot overlay under +define+DIAG_BOOT, else the real core.
 // DIAG_GFX (the gfx-download audit rows) rides the same overlay — auto-enable it.
@@ -364,6 +408,14 @@ wire [7:0] ov_r, ov_g, ov_b; wire ov_hs, ov_vs, ov_hb, ov_vb, ov_de;
 // frame + sticky bit11-seen. Rows computed in wolf_top's DIAG_SRT arm; rides the
 // same boot overlay.
 `ifdef DIAG_SRT
+  `ifndef DIAG_BOOT
+    `define DIAG_BOOT
+  `endif
+`endif
+// DIAG_QUEUE exposes the exact normal-DMA queue high-water mark and sticky
+// overflow state on the cabinet overlay. With CRT_RETIME it also shows the
+// number of output lines that missed their fetch deadline.
+`ifdef DIAG_QUEUE
   `ifndef DIAG_BOOT
     `define DIAG_BOOT
   `endif
@@ -419,6 +471,9 @@ wire       av_hs = ov_hs, av_vs = ov_vs, av_hb = ov_hb, av_vb = ov_vb;
 `elsif DIAG_GEOM
 wire [7:0] av_r = ov_r, av_g = ov_g, av_b = ov_b;
 wire       av_hs = ov_hs, av_vs = ov_vs, av_hb = ov_hb, av_vb = ov_vb;
+`elsif CRT_RETIME
+wire [7:0] av_r = {pvm_r,pvm_r}, av_g = {pvm_g,pvm_g}, av_b = {pvm_b,pvm_b};
+wire       av_hs = pvm_hs, av_vs = pvm_vs, av_hb = pvm_hb, av_vb = pvm_vb;
 `else
 wire [7:0] av_r = r, av_g = g, av_b = b;
 wire       av_hs = hsync, av_vs = vsync, av_hb = hblank, av_vb = vblank;
@@ -1098,6 +1153,13 @@ wolf_top #(
 	.dbg_gfx_cgrd(dbg_gfx_cgrd),
 	.dbg_dma_q_overflow(dbg_dma_q_overflow),
 	.dbg_dma_q_highwater(dbg_dma_q_highwater),
+`ifdef CRT_RETIME
+	.crt_enable(pvm_enable), .crt_frame_ready(crt_frame_ready),
+	.crt_line_req(crt_line_req), .crt_frame_start(crt_frame_start),
+	.crt_line_num(crt_line_num), .crt_buf_sel(crt_buf_sel),
+	.crt_line_ready(crt_line_ready), .crt_rd_x(crt_rd_x),
+	.crt_rd_buf(crt_rd_buf), .crt_rd_data(crt_rd_data),
+`endif
 
 	.SDRAM_DQ(SDRAM_DQ),
 	.SDRAM_A(SDRAM_A),
@@ -1142,7 +1204,13 @@ smashtv_diag2_overlay u_diag2 (
 	.ioctl_download(game_download), .cpu_req(dbg_cpu_req), .mem_ack(dbg_mem_ack),
 	.int1(dbg_int1), .vblank_irq(dbg_vblank_irq), .cpu_ce(dbg_cpu_ce),
 	.pc(dbg_pc), .illegal(dbg_illegal),
+`ifdef DIAG_QUEUE
+	// row1 = {22'd0, overflow_sticky, queue_highwater}; overflow is bit 9.
+	.derailed(dbg_dma_q_overflow),
+	.culprit_pc({22'd0, dbg_dma_q_overflow, dbg_dma_q_highwater}),
+`else
 	.derailed(dbg_derailed), .culprit_pc(dbg_culprit_pc),
+`endif
 	// P0021 download-path disambiguation on the (idle, no-derail) rows 2 & 3:
 	//   row2 = words ACCEPTED into the yunit_top FIFO / 16  (0 on HW = FIFO got nothing)
 	//   row3 = {rst_during_dl, 0, emu remap-FSM emit count} — 8xxxxxxx=(b) reset froze FIFO,
@@ -1158,6 +1226,15 @@ smashtv_diag2_overlay u_diag2 (
 	// (both ticking = read paths live)}.
 	.culprit_instr(gfx_push_cnt[25:10]),
 	.derail_pc({gfx_idx_seen, dbg_gfx_wbeats[25:10], dbg_gfx_srd[3:0], dbg_gfx_cgrd[3:0]}),
+`elsif DIAG_QUEUE
+	// row2 = exact queue high-water mark (low 9 bits).
+	.culprit_instr({7'd0, dbg_dma_q_highwater}),
+`ifdef CRT_RETIME
+	// row3 = CRT output lines that missed their DDR fetch deadline.
+	.derail_pc({16'd0, dbg_crt_lines_late}),
+`else
+	.derail_pc(32'd0),
+`endif
 `elsif DIAG_FLIP
 	// FLIP-race: row2 = {13'd0, raced_sticky, busy_ever, blit_busy_now};
 	//   row3 = busy_total (free-running blit_busy-high cycle count; 00000000 = blit_busy STUCK LOW).
@@ -1173,8 +1250,15 @@ smashtv_diag2_overlay u_diag2 (
 	.culprit_instr(dbg_iol_wrs[19:4]), .derail_pc(dl_diag),
 `endif
 	// game video in -> overlay COMPOSITES (diag in top-left quadrant, game shows elsewhere)
+`ifdef CRT_RETIME
+	// Composite onto the selected native/PVM stream so DIAG_QUEUE can measure
+	// the CRT bandwidth and still be read from a PVM.
+	.g_r({pvm_r,pvm_r}), .g_g({pvm_g,pvm_g}), .g_b({pvm_b,pvm_b}),
+	.g_hs(pvm_hs), .g_vs(pvm_vs), .g_hb(pvm_hb), .g_vb(pvm_vb), .g_de(pvm_de),
+`else
 	.g_r(r), .g_g(g), .g_b(b),
 	.g_hs(hsync), .g_vs(vsync), .g_hb(hblank), .g_vb(vblank), .g_de(de),
+`endif
 	.vid_r(ov_r), .vid_g(ov_g), .vid_b(ov_b),
 	.hsync(ov_hs), .vsync(ov_vs), .hblank(ov_hb), .vblank(ov_vb), .de(ov_de));
 `elsif DIAG_GEOM

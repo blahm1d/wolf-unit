@@ -17,6 +17,17 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/build_syn/smashtv_core.v"
 mkdir -p "$ROOT/build_syn"
 
+# The current CRT frame store is the fourth stage of the shipping
+# VRAM+GFX+DCS DDR tree. Fail here instead of producing undriven CRT ports from
+# a macro combination that cannot own the physical DDR master.
+if [[ " ${SV2V_EXTRA:-} " == *"-DCRT_RETIME"* ]]; then
+  [[ " ${SV2V_EXTRA:-} " == *"-DUSE_DDR3_GFX"* &&
+     " ${SV2V_EXTRA:-} " == *"-DUSE_DDR3_VRAM"* ]] || {
+    echo "FAIL: CRT_RETIME requires USE_DDR3_GFX and USE_DDR3_VRAM" >&2
+    exit 2
+  }
+fi
+
 # SV set in dependency order: packages FIRST, then the (P0017+P0019) TMS34010 core, then
 # the wolf modules + wrapper. WOLF first flash: gfx + DCS DEFERRED, so NO gfx_unpack, NO
 # sound-side SV, NO yunit video/mem/palram (replaced by wolf_*). yunit_scanline is REUSED

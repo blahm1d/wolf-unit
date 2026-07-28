@@ -139,7 +139,10 @@ module wolf_top
   // CRT frame store line-buffer interface (see rtl/video/crt_fb_ddr.sv).
   // crt_retime lives at the TOP level because that is where the display clock
   // is; the frame store lives here because that is where DDR3 is.
+  input  wire         crt_enable,
+  output logic        crt_frame_ready,
   input  wire         crt_line_req,
+  input  wire         crt_frame_start,
   input  wire [11:0]  crt_line_num,
   input  wire         crt_buf_sel,
   output logic        crt_line_ready,
@@ -795,6 +798,14 @@ module wolf_top
   // deadline and starving GFX stalls the blitter. Slack ordering IS priority
   // ordering. A late line costs one repeated line and is counted on
   // dbg_crt_late; a starved blit costs game content.
+  logic crt_frame_done;
+  always_ff @(posedge clk) begin
+    if (core_rst || !crt_enable)
+      crt_frame_ready <= 1'b0;
+    else if (crt_frame_done)
+      crt_frame_ready <= 1'b1;
+  end
+
   wolf_ddr3_arb u_ddr3arb_crt (
     .clk(clk), .b_allow(1'b1),
     .a_addr(vgd_ddram_addr), .a_burstcnt(vgd_ddram_bc), .a_rd(vgd_ddram_rd), .a_we(vgd_ddram_we),
@@ -809,10 +820,11 @@ module wolf_top
 
   crt_fb_ddr #(.HACT(H_ACT), .VACT(V_ACT), .CDEPTH(4), .FB_BASE(29'h6800000))
   u_crt_fb (
-    .clk(clk), .rst(core_rst), .ce_in(ce_pix),
+    .clk(clk), .rst(core_rst), .capture_en(crt_enable), .ce_in(ce_pix),
     .r_in(vid_r[7:4]), .g_in(vid_g[7:4]), .b_in(vid_b[7:4]),
-    .de_in(~hblank & ~vblank), .vs_in(vsync), .frame_done(),
-    .line_req(crt_line_req), .line_num(crt_line_num), .line_buf_sel(crt_buf_sel),
+    .de_in(~hblank & ~vblank), .vs_in(vsync), .frame_done(crt_frame_done),
+    .line_req(crt_line_req), .line_frame_start(crt_frame_start),
+    .line_num(crt_line_num), .line_buf_sel(crt_buf_sel),
     .line_ready(crt_line_ready),
     .clk_rd(clk), .rd_x(crt_rd_x), .rd_buf_sel(crt_rd_buf), .rd_data(crt_rd_data),
     .ddr_addr(crt_ddram_addr), .ddr_burstcnt(crt_ddram_bc),

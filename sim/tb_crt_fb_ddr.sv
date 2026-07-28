@@ -32,7 +32,9 @@ module tb_crt_fb_ddr;
 
     logic [CDEPTH-1:0] r_in, g_in, b_in;
     logic de_in, vs_in, frame_done;
-    logic line_req = 0, line_ready;
+    logic trace_seams;
+    logic capture_en = 1'b1;
+    logic line_req = 0, line_frame_start = 0, line_ready;
     logic [11:0] line_num = 0;
     logic line_buf_sel = 0;
     logic [11:0] rd_x = 0;
@@ -52,10 +54,11 @@ module tb_crt_fb_ddr;
     crt_fb_ddr #(.HACT(HACT), .VACT(VACT), .CDEPTH(CDEPTH), .FB_BASE(FB_BASE),
                  .BUFSTRIDE(32'h8000))
     dut (
-        .clk(clk), .rst(rst), .ce_in(1'b1),
+        .clk(clk), .rst(rst), .capture_en(capture_en), .ce_in(1'b1),
         .r_in(r_in), .g_in(g_in), .b_in(b_in), .de_in(de_in), .vs_in(vs_in),
         .frame_done(frame_done),
-        .line_req(line_req), .line_num(line_num), .line_buf_sel(line_buf_sel),
+        .line_req(line_req), .line_frame_start(line_frame_start),
+        .line_num(line_num), .line_buf_sel(line_buf_sel),
         .line_ready(line_ready),
         .clk_rd(clk_rd), .rd_x(rd_x), .rd_buf_sel(rd_buf_sel), .rd_data(rd_data),
         .ddr_addr(ddr_addr), .ddr_burstcnt(ddr_burstcnt),
@@ -90,15 +93,16 @@ module tb_crt_fb_ddr;
                 end
                 de_in = 0;
                 repeat (40) @(negedge clk);      // let the line burst drain
-                $display("  [dbg] after line %0d: wr_lines=%0d dut.wy=%0d pending=%b",
-                         wy, dbg_wr_lines, dut.wy, dut.line_pending);
+                if (trace_seams)
+                    $display("  [dbg] after line %0d: wr_lines=%0d dut.wy=%0d pending=%b",
+                             wy, dbg_wr_lines, dut.wy, dut.line_pending);
             end
             vs_in = 1; @(negedge clk); @(negedge clk); vs_in = 0;
             repeat (60) @(negedge clk);
         end
     endtask
 
-    integer errs, guard, x;
+    integer errs, guard, x, wr_before;
     logic [15:0] got;
 
     // iverilog: no `string` in a task port list, and no bit-select on an
@@ -108,12 +112,14 @@ module tb_crt_fb_ddr;
         input integer bufsel;  // NOT `buf` -- that is a Verilog gate primitive
         input integer tag;
         input integer label;
+        input integer newframe;
         reg [11:0] ln_v; reg [3:0] tag_v, lnl_v; reg buf_v;
         begin
             ln_v  = ln[11:0]; tag_v = tag[3:0]; lnl_v = ln[3:0]; buf_v = bufsel[0];
             @(negedge clk);
-            line_num = ln_v; line_buf_sel = buf_v; line_req = 1;
-            @(negedge clk); line_req = 0;
+            line_num = ln_v; line_buf_sel = buf_v;
+            line_frame_start = (newframe != 0); line_req = 1;
+            @(negedge clk); line_req = 0; line_frame_start = 0;
             guard = 0;
             while (!line_ready && guard < 20000) begin @(posedge clk); guard++; end
             if (guard >= 20000) begin
@@ -140,22 +146,41 @@ module tb_crt_fb_ddr;
     // read-path trace: how many beats actually arrive per fetch?
     integer nbeat;
     initial nbeat = 0;
-    always @(posedge clk) if (!rst && dut.rd_active && ddr_dout_ready) begin
+    always @(posedge clk) if (trace_seams && !rst && dut.rd_active && ddr_dout_ready) begin
         nbeat = nbeat + 1;
         $display("  [rdbeat #%0d] fill_x=%0d dout=%016h", nbeat, dut.fill_x, ddr_dout);
     end
-    always @(posedge clk) if (!rst && ddr_rd)
+    always @(posedge clk) if (trace_seams && !rst && ddr_rd)
         $display("  [rdreq] addr=%08h burstcnt=%0d", ddr_addr, ddr_burstcnt);
+
+    // Write-side BRAM/FWFT trace. Keep this deliberately at the protocol seam:
+    // it shows which registered beat the agent presents, which BRAM address is
+    // in flight, and exactly when the agent accepts that beat.
+    integer nwreq, nwnext;
+    initial begin nwreq = 0; nwnext = 0; end
+    always @(posedge clk) if (trace_seams && !rst && dut.a_wr_req) begin
+        nwreq = nwreq + 1;
+        $display("  [wrreq #%0d] y=%0d stage=%0d addr=%0d wbeat_q=%016h",
+                 nwreq, dut.pending_y, dut.dstage, dut.wline_raddr,
+                 dut.wbeat_q);
+    end
+    always @(posedge clk) if (trace_seams && !rst && dut.a_wnext) begin
+        nwnext = nwnext + 1;
+        $display("  [wnext #%0d] agent_beat=%0d src_beat=%0d raddr=%0d wbeat_q=%016h din=%016h",
+                 nwnext, dut.u_agent.beat, dut.wbeat, dut.wline_raddr,
+                 dut.wbeat_q, ddr_din);
+    end
 
     // edge-detector trace: is de_fall firing once per line?
     integer nfall;
     initial nfall = 0;
-    always @(posedge clk) if (!rst && dut.de_fall) begin
+    always @(posedge clk) if (trace_seams && !rst && dut.de_fall) begin
         nfall = nfall + 1;
         $display("  [de_fall #%0d] t=%0t wsub=%0d wx=%0d", nfall, $time, dut.wsub, dut.wx);
     end
 
     initial begin
+        trace_seams = $test$plusargs("TRACE_SEAMS");
         errs = 0; de_in = 0; vs_in = 0; r_in = 0; g_in = 0; b_in = 0;
         repeat (20) @(posedge clk); rst = 0;
         repeat (20) @(posedge clk);
@@ -168,8 +193,8 @@ module tb_crt_fb_ddr;
             $display("  the write side never saw a full frame. NOT a pass.");
             $fatal(1);
         end
-        fetch_and_check(0, 0, 3, 0);
-        fetch_and_check(5, 1, 3, 1);
+        fetch_and_check(0, 0, 3, 0, 1);
+        fetch_and_check(5, 1, 3, 1, 0);
 
         // ---- P2: a repeated fetch of the SAME line is a new DDR3 read, but
         // replaying it from the line buffer is not. Confirm the counter tracks
@@ -190,7 +215,23 @@ module tb_crt_fb_ddr;
 
         // ---- P4: write frame B, then re-read a frame-A line ---------------
         write_frame(6);
-        fetch_and_check(2, 0, 6, 2);
+        fetch_and_check(2, 0, 6, 2, 1);
+
+        // ---- P5: a source-frame completion during an output frame must not
+        // change the reader's frame until the next explicit frame_start.
+        write_frame(9);
+        fetch_and_check(3, 1, 6, 3, 0);
+        fetch_and_check(3, 0, 9, 4, 1);
+
+        // ---- P6: native bypass must not spend frame-store bandwidth -------
+        wr_before = dbg_wr_lines;
+        capture_en = 1'b0;
+        write_frame(12);
+        if (dbg_wr_lines != wr_before) begin
+            $display("FAIL P6: capture disabled but write lines changed %0d -> %0d",
+                     wr_before, dbg_wr_lines);
+            errs++;
+        end
 
         // ---- P3 ------------------------------------------------------------
         if (dbg_late_lines !== 16'd0) begin
@@ -206,6 +247,8 @@ module tb_crt_fb_ddr;
             $display("  P2 replay from the line buffer costs NO extra DDR3 fetch");
             $display("  P3 no late lines on an uncontended bus");
             $display("  P4 the two DDR3 frame buffers are distinct");
+            $display("  P5 source publication cannot splice frames mid-output");
+            $display("  P6 native bypass generates no CRT framebuffer writes");
             $finish;
         end else begin
             $display("FAIL: crt_fb_ddr (%0d errors)", errs);

@@ -59,6 +59,7 @@ module crt_fb_ddr #(
     input  wire        rst,
 
     // ---- write side: core video, NEVER back-pressured --------------------
+    input  wire        capture_en,         // 0 = native bypass; consume no CRT write bandwidth
     input  wire        ce_in,
     input  wire [CDEPTH-1:0] r_in, g_in, b_in,
     input  wire        de_in,
@@ -70,6 +71,7 @@ module crt_fb_ddr #(
     // the line buffers and raises line_ready. Requests are per SOURCE line, so
     // vertical scaling costs no extra fetches.
     input  wire        line_req,          // pulse: fetch line_num
+    input  wire        line_frame_start,  // this is the first fetch of an output frame
     input  wire [11:0] line_num,
     input  wire        line_buf_sel,      // which line buffer to fill
     output logic       line_ready,        // pulse: fill complete
@@ -126,9 +128,8 @@ module crt_fb_ddr #(
     // one beat ahead, so the agent still sees its beat combinationally (from
     // wbeat_q) while the array itself infers block RAM.
     (* ramstyle = "M10K" *) logic [63:0] wline [0:2*BEATS_PER_LINE-1];
-    logic [63:0] wline_q;                 // registered BRAM read
-    logic [10:0] wline_raddr;             // address presented to the BRAM
-    logic [63:0] wbeat_q;                 // the beat the agent is looking at NOW
+    logic [10:0] wline_raddr;             // beat currently held in wbeat_q
+    logic [63:0] wbeat_q;                 // registered BRAM output / FWFT head
     logic        wstage;          // buffer the pixel writer is filling
     logic        dstage;          // buffer the DDR3 sequencer is draining
     logic [11:0] wx;
@@ -136,6 +137,7 @@ module crt_fb_ddr #(
     logic [1:0]  wsub;                  // pixel within the beat
     logic [63:0] wacc;
     logic        wbuf;                  // DDR3 frame buffer being written
+    logic        capture_armed;         // wait for a clean source-frame boundary on enable
     logic        de_q, vs_q;
     // SINGLE OWNER. line_pending is set by the write side and cleared only in
     // response to line_taken from the sequencer. Driving it from both blocks is
@@ -153,15 +155,31 @@ module crt_fb_ddr #(
     always_ff @(posedge clk) begin
         if (rst) begin
             wx <= '0; wy <= '0; wsub <= '0; wacc <= '0; wbuf <= 1'b0;
+            capture_armed <= capture_en;
             wstage <= 1'b0; dstage <= 1'b0;
             de_q <= 1'b0; vs_q <= 1'b0; line_pending <= 1'b0; pending_y <= '0;
             frame_done <= 1'b0; dbg_wr_lines <= '0;
         end else begin
             frame_done <= 1'b0;
-            if (ce_in) begin
+            if (!capture_en) begin
+                // Native mode must not spend DDR bandwidth or publish a
+                // half-captured line if the user enables PVM mode mid-frame.
+                wx <= '0; wy <= '0; wsub <= '0; wacc <= '0;
+                wstage <= 1'b0; dstage <= 1'b0;
+                de_q <= 1'b0; vs_q <= vs_in;
+                line_pending <= 1'b0;
+                capture_armed <= 1'b0;
+            end else if (ce_in) begin
                 de_q <= de_in; vs_q <= vs_in;
 
-                if (de_in) begin
+                if (!capture_armed) begin
+                    // Begin only after a source VS edge, so the first buffer
+                    // published after a runtime enable is a complete frame.
+                    if (vs_rise) begin
+                        capture_armed <= 1'b1;
+                        wx <= '0; wy <= '0; wsub <= '0; wacc <= '0;
+                    end
+                end else if (de_in) begin
                     // pack little-endian within the beat
                     case (wsub)
                         2'd0: wacc[15:0]  <= px_packed;
@@ -178,8 +196,8 @@ module crt_fb_ddr #(
                     wx <= wx + 12'd1;
                 end
 
-                if (line_taken) line_pending <= 1'b0;
-                if (de_fall) begin
+                if (capture_armed && line_taken) line_pending <= 1'b0;
+                if (capture_armed && de_fall) begin
                     // flush a partial final beat, hand this buffer to the
                     // sequencer, and start filling the OTHER one.
                     if (wsub != 2'd0) wline[(wstage ? BEATS_PER_LINE : 0) + wx[11:2]] <= wacc;
@@ -192,7 +210,7 @@ module crt_fb_ddr #(
                     if (wy < VACT[11:0]) wy <= wy + 12'd1;
                 end
 
-                if (vs_rise) begin
+                if (capture_armed && vs_rise) begin
                     wy <= '0; wx <= '0; wsub <= '0;
                     wbuf <= ~wbuf;              // swap the DDR3 frame buffer
                     frame_done <= 1'b1;
@@ -239,7 +257,15 @@ module crt_fb_ddr #(
     logic [9:0]  wbeat;
 
     // Synchronous read: one clock of latency, which is what makes it a BRAM.
-    always_ff @(posedge clk) wline_q <= wline[wline_raddr];
+    //
+    // The agent consumes wbeat_q on an a_wnext edge. Select the NEXT address
+    // for that same BRAM clock edge, so the next registered word is visible
+    // immediately after the edge. This sustains one beat/clock without adding
+    // a second output register (the old wline_q -> wbeat_q pipeline repeated
+    // every other beat because the agent can consume faster than that pipe).
+    wire [10:0] wline_fetch_addr =
+        wline_raddr + (a_wnext ? 11'd1 : 11'd0);
+    always_ff @(posedge clk) wbeat_q <= wline[wline_fetch_addr];
 
     // The agent sees a REGISTER, so its FWFT contract is unchanged.
     wire [63:0] a_wdata = wbeat_q;
@@ -248,11 +274,13 @@ module crt_fb_ddr #(
     logic        rd_pending;
     logic [11:0] rd_y, fill_x;
     logic        rd_buf;
+    logic        rd_frame;              // frame selected for this line request
+    logic        rframe;                 // held for one complete output frame
     logic        rd_active;
 
     wire [25:0] wr_beat_addr = (wbuf ? BUFSTRIDE[25:0] >> 3 : 26'd0)
                              + (pending_y * BEATS_PER_LINE[25:0]);
-    wire [25:0] rd_beat_addr = (wbuf ? 26'd0 : BUFSTRIDE[25:0] >> 3)
+    wire [25:0] rd_beat_addr = (rd_frame ? BUFSTRIDE[25:0] >> 3 : 26'd0)
                              + (rd_y * BEATS_PER_LINE[25:0]);
 
     always_ff @(posedge clk) begin
@@ -260,6 +288,7 @@ module crt_fb_ddr #(
             a_wr_req <= 1'b0; a_rd_req <= 1'b0; a_addr <= '0; a_burst <= 8'd1;
             line_taken <= 1'b0; wr_arm <= 2'd0; wline_raddr <= '0; wbeat_q <= '0;
             wbeat <= '0; rd_pending <= 1'b0; rd_active <= 1'b0; fill_x <= '0;
+            rframe <= 1'b1; rd_frame <= 1'b1;
             line_ready <= 1'b0; dbg_rd_lines <= '0; dbg_late_lines <= '0;
         end else begin
             a_wr_req   <= 1'b0;
@@ -268,26 +297,37 @@ module crt_fb_ddr #(
             line_taken <= 1'b0;
 
             if (line_req) begin
-                if (rd_pending) dbg_late_lines <= dbg_late_lines + 16'd1;
+                if (rd_pending || rd_active) dbg_late_lines <= dbg_late_lines + 16'd1;
                 rd_pending <= 1'b1; rd_y <= line_num; rd_buf <= line_buf_sel;
+                // Never follow the writer's live buffer bit during an output
+                // frame: that would splice two source frames at an arbitrary
+                // scanline. The retimer explicitly marks its first prefetch.
+                if (line_frame_start) rframe <= ~wbuf;
+                rd_frame <= line_frame_start ? ~wbuf : rframe;
             end
 
-            // Prefetch: wbeat_q holds the beat the agent is consuming, wline_q
-            // holds the NEXT one already read out of the BRAM. On each accepted
-            // beat, promote and step the read address one further ahead.
+            // Step the registered BRAM output only when the agent accepts its
+            // current FWFT head. If Avalon stalls, both address and data hold.
             if (a_wnext) begin
                 wbeat       <= wbeat + 10'd1;
-                wbeat_q     <= wline_q;
                 wline_raddr <= wline_raddr + 11'd1;
             end
 
             if (!a_busy && !a_wr_req && !a_rd_req) begin
                 if (line_pending) begin
-                    a_addr   <= wr_beat_addr;
-                    a_burst  <= BEATS_PER_LINE[7:0];
-                    wbeat    <= '0;
-                    a_wr_req   <= 1'b1;
-                    line_taken <= 1'b1;   // writer clears line_pending
+                    if (wr_arm == 2'd0) begin
+                        // Point at beat 0 and spend one clock filling the
+                        // synchronous BRAM output before exposing the request.
+                        wline_raddr <= dstage ? BEATS_PER_LINE[10:0] : 11'd0;
+                        wbeat       <= '0;
+                        wr_arm      <= 2'd1;
+                    end else begin
+                        a_addr       <= wr_beat_addr;
+                        a_burst      <= BEATS_PER_LINE[7:0];
+                        a_wr_req     <= 1'b1;
+                        line_taken   <= 1'b1; // writer clears line_pending
+                        wr_arm       <= 2'd0;
+                    end
                 end else if (rd_pending) begin
                     a_addr    <= rd_beat_addr;
                     a_burst   <= BEATS_PER_LINE[7:0];
@@ -297,6 +337,9 @@ module crt_fb_ddr #(
                     rd_pending<= 1'b0;
                 end
             end
+
+            if (!capture_en && !a_busy && !line_pending)
+                wr_arm <= 2'd0;
 
             if (rd_active && a_rd_valid) begin
                 if (rd_buf) begin
