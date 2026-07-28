@@ -1,0 +1,102 @@
+    cases.append(case("rom_b6_m18_s1_l0_y0_c0_e0", mode=24, bpp=6, skip=1, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=2, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b5_m12_s0_l0_y0_c0_e0", mode=18, bpp=5, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=6, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b6_m12_s0_l0_y0_c0_e0", mode=18, bpp=6, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=2, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b6_m12_s1_l0_y0_c0_e0", mode=18, bpp=6, skip=1, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=2, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b4_m12_s0_l0_y0_c0_e0", mode=18, bpp=4, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=402, h=6, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b7_m12_s0_l0_y0_c1_e0", mode=18, bpp=7, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=6, lrskip=0,
+                      scalex=0x80, scaley=0x80, offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b8_m12_s1_l0_y0_c0_e0", mode=18, bpp=0, skip=1, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=2, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b4_m12_s1_l0_y0_c0_e0", mode=18, bpp=4, skip=1, lrsplit=0,
+                      yflip=0, x=8, y=4, w=402, h=6, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b7_m12_s1_l0_y0_c0_e0", mode=18, bpp=7, skip=1, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=6, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b8_m12_s0_l0_y0_c0_e0", mode=18, bpp=0, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=2, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b4_m12_s0_l0_y0_c0_e1", mode=18, bpp=4, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=302, h=3, lrskip=67,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b5_m12_s0_l0_y0_c0_e1", mode=18, bpp=5, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=6, lrskip=356,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b8_m02_s0_l0_y0_c1_e0", mode=2, bpp=0, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=2, lrskip=0,
+                      scalex=0x80, scaley=0x80, offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b7_m02_s0_l1_y0_c0_e1", mode=2, bpp=7, skip=0, lrsplit=1,
+                      yflip=0, x=8, y=4, w=250, h=6, lrskip=60930,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b6_m12_s0_l0_y0_c0_e1", mode=18, bpp=6, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=232, h=6, lrskip=50,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b2_m12_s0_l0_y0_c0_e0", mode=18, bpp=2, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=236, h=6, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b6_m12_s0_l0_y0_c1_e0", mode=18, bpp=6, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=2, lrskip=0,
+                      scalex=0x80, scaley=0x80, offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b7_m12_s0_l0_y0_c0_e0", mode=18, bpp=7, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=6, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b5_m02_s0_l1_y0_c0_e1", mode=2, bpp=5, skip=0, lrsplit=1,
+                      yflip=0, x=8, y=4, w=400, h=6, lrskip=25602,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b8_m12_s0_l0_y0_c0_e1", mode=18, bpp=0, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=860, h=6, lrskip=460,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b7_m02_s0_l0_y0_c0_e1", mode=2, bpp=7, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=250, h=6, lrskip=238,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b7_m02_s1_l0_y0_c1_e0", mode=2, bpp=7, skip=1, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=6, lrskip=0,
+                      scalex=0x80, scaley=0x80, offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b8_m12_s0_l0_y0_c1_e0", mode=18, bpp=0, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=2, lrskip=0,
+                      scalex=0x80, scaley=0x80, offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b5_m12_s1_l0_y0_c0_e0", mode=18, bpp=5, skip=1, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=6, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b5_m02_s0_l1_y0_c0_e0", mode=2, bpp=5, skip=0, lrsplit=1,
+                      yflip=0, x=8, y=4, w=400, h=6, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b5_m02_s0_l0_y0_c0_e1", mode=2, bpp=5, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=6, lrskip=356,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b3_m12_s0_l0_y0_c0_e0", mode=18, bpp=3, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=194, h=6, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b7_m12_s0_l0_y0_c0_e1", mode=18, bpp=7, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=250, h=6, lrskip=238,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b2_m00_s0_l0_y0_c0_e0", mode=0, bpp=2, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=236, h=6, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b6_m00_s1_l0_y0_c0_e0", mode=0, bpp=6, skip=1, lrsplit=0,
+                      yflip=0, x=8, y=4, w=400, h=2, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b2_m02_s1_l0_y0_c0_e0", mode=2, bpp=2, skip=1, lrsplit=0,
+                      yflip=0, x=8, y=4, w=236, h=6, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b7_m02_s0_l1_y0_c0_e0", mode=2, bpp=7, skip=0, lrsplit=1,
+                      yflip=0, x=8, y=4, w=400, h=6, lrskip=0,
+                      offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b4_m02_s0_l0_y0_c1_e0", mode=2, bpp=4, skip=0, lrsplit=0,
+                      yflip=0, x=8, y=4, w=402, h=6, lrskip=0,
+                      scalex=0x80, scaley=0x80, offlo=0x0010, pal=0x0700))
+    cases.append(case("rom_b6_m02_s0_l1_y0_c0_e1", mode=2, bpp=6, skip=0, lrsplit=1,
+                      yflip=0, x=8, y=4, w=232, h=6, lrskip=12802,
+                      offlo=0x0010, pal=0x0700))
