@@ -169,3 +169,53 @@ Four sibling sessions share one Quartus licence and one FPGA box.
 - **Run `tools/prebuild_check.sh <MACROS> <OUTNAME>` and get exit 0/2 before claiming the box.**
   KNOWN GAP: its elaboration item runs the SIMULATION file list, not `build_sv2v.sh`. It therefore
   missed two build-plumbing failures. **Fix this first** — point item B at `quartus/build_sv2v.sh`.
+
+---
+
+## 8. FIRST CRT BUILD — RESULT (2026-07-28 11:40). NO RBF.
+
+```
+map     SUCCESSFUL   0 errors
+fit     SUCCESSFUL   0 errors, 34 min
+sta     Slow 100C -0.100 | Slow -40C -0.283 | Fast +2.692 | +3.400
+gate    TIMING: FAIL -- refused to assemble.   BUILD_EXIT=5
+```
+Failing clocks: `pll_hdmi` AND the CORE clock `emu|pll...gpll` (-0.283, TNS -0.559).
+
+### THE ARCHITECTURE WAS RIGHT; THE IMPLEMENTATION SPENT THE SAVINGS ELSEWHERE
+```
+Total block memory bits : 3,170,004  -- IDENTICAL to baseline, ZERO added
+Logic (ALMs)            : 41,483 / 41,910 = 99%   (baseline ~75%)
+crt_fb_ddr mentions in map.rpt : 4,470
+```
+DDR3 genuinely cost no block RAM -- the whole point of section 4, confirmed. But
+**`wline`, the line staging array, synthesised into FLIP-FLOPS.** At HACT=400,
+`2 * BEATS_PER_LINE` = 200 entries x 64 bits = **12,800 flops**. That is what took
+the device to 99% and broke timing.
+
+**WHY**: `a_wdata = wline[...]` is an ASYNCHRONOUS read, required by the
+stv_vram_ddr_agent FWFT contract (it needs the current beat presented
+combinationally). An async read CANNOT infer M10K, so Quartus built registers.
+
+**THE FIX (not attempted yet, and it is structural not a tweak)**: stage the line
+in a real single-clock BRAM with a REGISTERED read, and prefetch one beat ahead
+so the agent still sees its beat combinationally. That keeps the FWFT contract
+while letting the array infer M10K. Rework of crt_fb_ddr's write path.
+
+### THE LESSON, WHICH IS THE SAME ONE TWICE IN ONE BUILD
+No simulation gate can see this. `run_crt_fb_ddr.sh` proves the BEHAVIOUR and
+passes green either way; only synthesis reveals whether an array becomes RAM or
+registers. The same build also caught `line_pending` driven from two always_ff
+blocks -- legal in iverilog (last write wins), illegal in synthesis. **Both are
+silicon-only classes, alongside no_rw_check RDW and the CDC the STA never timed.**
+
+I designed around the M10K limit and then violated it in a different currency.
+Check the FITTER's resource report, not just the gate, before believing a
+memory-architecture decision paid off.
+
+### STATE AT PAUSE
+- Nothing shipped or altered; the owner's working images are untouched.
+- Golden tree unaffected -- all CRT work is confined to `wolf-crt`.
+- Box and queue released cleanly; lock cleared, ticket dequeued.
+- `crt_retime` is still NOT in the video path (2 mentions in map = declaration
+  only), so this build measured the frame store + 4th arbiter stage ONLY.
