@@ -35,32 +35,33 @@ module wolf_palram #(
   input  logic [AW-1:0] raddr,
   output logic [15:0]   rdata
 );
-  // ramstyle: M10K WITHOUT no_rw_check (2026-07-27).
+  // ramstyle no_rw_check RETAINED + an EXPLICIT read-during-write bypass below.
   //
-  // `no_rw_check` is a PROMISE to the fitter that no address is read and written
-  // in the same cycle. That promise is FALSE here and always was: the CPU write
-  // path (w_we/w_aa below) and the DEDICATED VIDEO READ PORT (raddr/rdata) index
-  // this same array, video reads an entry EVERY PIXEL, and the CPU writes palette
-  // entries during ACTIVE DISPLAY (fades, colour cycling). When they collide,
-  // Quartus selects READ_DURING_WRITE_MODE_MIXED_PORTS = DONT_CARE, whose output
-  // it documents as UNDEFINED -- while Verilog models it as deterministic
-  // old-data, so EVERY SIMULATION IS CLEAN while silicon may return garbage for
-  // the entry being written.
+  // THE DEFECT IS REAL: `no_rw_check` promises the fitter that no address is read
+  // and written in the same cycle, and that promise is FALSE. The CPU write path
+  // (w_we/w_aa) and the DEDICATED VIDEO READ PORT (raddr/rdata) index this same
+  // array; video reads an entry EVERY PIXEL and the CPU writes palette entries
+  // during ACTIVE DISPLAY (fades, colour cycling). On collision Quartus picks
+  // READ_DURING_WRITE_MODE_MIXED_PORTS = DONT_CARE, documented UNDEFINED, while
+  // Verilog models deterministic old-data -- so no bench here can ever exhibit
+  // it. Silicon-only class, alongside P0019 and P0022. Found by Gladiator.
   //
-  // NO VERILOG BENCH CAN EXHIBIT THIS, because the language defines what the
-  // hardware leaves undefined; it is only visible by reading what the FITTER
-  // chose. Silicon-only class, alongside P0019 (CDC the STA never timed) and
-  // P0022 (reset held across ioctl_download). Found by the Gladiator session,
-  // which hit the same attribute on live-read tile RAMs.
+  // *** DO NOT "FIX" THIS BY DELETING THE ATTRIBUTE. *** That was tried and it
+  // BLEW THE DEVICE (Gladiator, 2026-07-27, measured): dropping the hint forces
+  // OLD_DATA, Cyclone V cannot do mixed-port OLD_DATA natively in simple-dual-
+  // port M10K, so the fitter pulls the array OUT of block RAM into logic --
+  // registers 21,006 -> 71,459 and "Error (170012): Fitter requires 4347 LABs,
+  // device contains only 4191". THIS array is the 32768-entry palette mirror:
+  // 32768 x 16 = 512 kbit, i.e. ~524k registers if it falls out of M10K. It
+  // would fail far harder than the case that was measured.
   //
-  // Dropping the hint keeps M10K inference (the reason the hint was added was to
-  // stop Quartus 17.0 register-exploding this array) while letting the fitter use
-  // a DEFINED read-during-write mode.
-  //
-  // VERIFICATION PENDING: that the fitter now reports OLD_DATA rather than
-  // DONT_CARE is only observable in the MAP report, i.e. it needs a build. Check
-  // READ_DURING_WRITE_MODE_MIXED_PORTS for this RAM on the next synthesis.
-  (* ramstyle = "M10K" *) logic [15:0] mem [0:DEPTH-1];
+  // CORRECT SHAPE (Gladiator's, after their failed fit): keep the attribute and
+  // keep M10K, and remove the COLLISION instead -- a comparator and a mux, not a
+  // whole block RAM. The bypass below makes the undefined case unreachable: when
+  // the write and read addresses coincide, the output comes from the forwarding
+  // register rather than from the RAM, so whatever the M10K emits on a collision
+  // is never observed.
+  (* ramstyle = "no_rw_check" *) logic [15:0] mem [0:DEPTH-1];
 
   // ---- write serializer: up to 2 in/cycle, 1 out/cycle, depth-4 FIFO ---------
   localparam int QAW = 2;                 // depth 4 (>= worst-case peak of 1)
@@ -105,7 +106,26 @@ module wolf_palram #(
   // the actual mirror write (port A)
   always_ff @(posedge clk) if (w_we) mem[w_aa] <= w_awd;
 
-  // port B: dedicated video read (1-clk registered)
-  always_ff @(posedge clk) rdata <= mem[raddr];
+  // port B: dedicated video read (1-clk registered) + RDW bypass.
+  //
+  // The bypass is what makes `no_rw_check` HONEST rather than merely asserted.
+  // Both the RAM read and the comparison are registered on the same edge, so the
+  // forwarded value lands in the same cycle the RAM output would have, and the
+  // 1-clk read latency contract is unchanged.
+  //
+  // Forwarding NEW data (the value being written), not old: the CPU has just
+  // written this palette entry, so publishing the new colour for the coincident
+  // pixel is the defensible choice and it is DEFINED either way -- the point is
+  // that the undefined M10K collision output is never observed. Cost is one
+  // 15-bit comparator and a 16-bit mux against a 512 kbit array.
+  logic        rdw_hit_q;
+  logic [15:0] rdw_data_q;
+  logic [15:0] mem_q;
+  always_ff @(posedge clk) begin
+    mem_q      <= mem[raddr];
+    rdw_hit_q  <= w_we && (w_aa == raddr);
+    rdw_data_q <= w_awd;
+  end
+  assign rdata = rdw_hit_q ? rdw_data_q : mem_q;
 endmodule
 `default_nettype wire
