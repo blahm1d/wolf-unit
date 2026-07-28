@@ -87,7 +87,17 @@ module crt_retime #(
     parameter bit OUT_HS_POL = 1'b0, // 0 = active low
     parameter bit OUT_VS_POL = 1'b0,
 
-    parameter bit PASSTHROUGH = 1'b0 // compile-time hard bypass
+    parameter bit PASSTHROUGH = 1'b0, // compile-time hard bypass
+
+    // FB_DDR=1: the frame lives in DDR3 (crt_fb_ddr) and this module sources
+    // pixels from a LINE BUFFER instead of an on-chip frame array.
+    //
+    // MEASURED, and the reason this parameter exists: a 400x254 12bpp double
+    // buffered frame is 2,438,400 bits = 239 M10K blocks. The Wolf core already
+    // uses 414 of 553, leaving 139. Not tight -- IMPOSSIBLE. In DDR3 the
+    // on-chip cost falls to two line buffers, ~2 blocks, a 100x reduction, and
+    // double buffering becomes free because DDR3 has gigabytes.
+    parameter bit FB_DDR = 1'b0
 )(
     // ---- core side (write) — NEVER back-pressured -------------------------
     input  wire                    clk_in,
@@ -105,6 +115,20 @@ module crt_retime #(
     input  wire                    ce_out,     // output pixel enable
     input  wire                    rst_out,
     input  wire                    bypass,     // runtime: 1 = native passthrough
+
+    // ---- geometry controls (runtime, wire to the OSD) --------------------
+    // INTEGER REPLICATION ONLY. There is no interpolator here and there will
+    // not be one: on a CRT the entire point is a crisp 1:1 (or exact N:N)
+    // pixel. A resampler that turns 254 lines into 240 softens every edge and
+    // every character cell, which is the artifact people buy a PVM to avoid.
+    // If the source does not fit, we CROP and let the user AIM -- we do not
+    // blend.
+    input  wire [2:0]              scale_h,    // 1..7 horizontal pixel repeat (0 treated as 1)
+    input  wire [2:0]              scale_v,    // 1..7 vertical line repeat   (0 treated as 1)
+    input  wire [11:0]             crop_x,     // first SOURCE column shown
+    input  wire [11:0]             crop_y,     // first SOURCE line shown
+    input  wire signed [11:0]      pos_h,      // nudge right(+)/left(-), output pixels
+    input  wire signed [11:0]      pos_v,      // nudge down(+)/up(-),  output lines
     output logic [CDEPTH-1:0]      r_out,
     output logic [CDEPTH-1:0]      g_out,
     output logic [CDEPTH-1:0]      b_out,
@@ -113,6 +137,18 @@ module crt_retime #(
     output logic                   vs_out,
     output logic                   hb_out,
     output logic                   vb_out,
+
+    // ---- external line-buffer interface (FB_DDR=1) ------------------------
+    // The display side asks for a SOURCE line and reads pixels back from the
+    // buffer crt_fb_ddr filled. Requests are per SOURCE line, so vertical
+    // scaling costs no extra DDR3 traffic.
+    output logic                   lb_line_req,
+    output logic [11:0]            lb_line_num,
+    output logic                   lb_buf_sel,
+    input  wire                    lb_line_ready,
+    output logic [11:0]            lb_rd_x,
+    output logic                   lb_rd_buf,
+    input  wire [15:0]             lb_rd_data,
 
     // ---- observability (tie off if unused) --------------------------------
     output logic [15:0]            dbg_frames_written,
@@ -199,13 +235,38 @@ module crt_retime #(
     // clock crossing in the module and it is a proper dual-clock RAM, not an
     // ad-hoc handshake. Read latency is 1 clk_out.
     // ======================================================================
-    (* ramstyle = "M10K" *)
-    logic [PIXW-1:0] fb [0:(HACT*VACT*BUFFERS)-1];
+    // The on-chip frame array and BOTH its access ports live inside one
+    // generate: when the frame is in DDR3 none of it is built, which is the
+    // whole point (239 M10K blocks vs 139 free).
     logic [PIXW-1:0] rd_q;
+
+    // ---- FB_DDR line sourcing -------------------------------------------
+    // Fetch a source line ONCE, when src_y changes, into the buffer the display
+    // is not currently reading. Vertical replication (scale_v) reuses it, so N
+    // output lines cost ONE fetch.
+    logic [11:0] last_src_y;
+    logic        lb_ping;
+    always_ff @(posedge clk_out) begin
+        if (rst_out) begin
+            last_src_y <= 12'hFFF; lb_ping <= 1'b0;
+            lb_line_req <= 1'b0; lb_line_num <= '0; lb_buf_sel <= 1'b0;
+        end else begin
+            lb_line_req <= 1'b0;
+            if (FB_DDR && (src_y != last_src_y)) begin
+                last_src_y  <= src_y;
+                lb_ping     <= ~lb_ping;
+                lb_buf_sel  <= ~lb_ping;
+                lb_line_num <= src_y;
+                lb_line_req <= 1'b1;
+            end
+        end
+    end
+    assign lb_rd_x   = src_x;
+    assign lb_rd_buf = lb_ping;
 
     wire [AW+BUFW-1:0] wr_full = (BUFFERS > 1) ? {wbuf, wr_addr} : wr_addr;
 
-    always_ff @(posedge clk_in)  if (wr_en) fb[wr_full] <= wr_data;
+
 
     // ======================================================================
     // READ SIDE — display domain. Free-running standard timing, completely
@@ -279,14 +340,114 @@ module crt_retime #(
         end
     end
 
-    wire [AW-1:0]      rd_addr = oy * meas_hact + ox;
+    // ======================================================================
+    // GEOMETRY: integer scale + crop + nudge.
+    //
+    // Source pixel for output pixel ox is
+    //     src_x = crop_x + (ox - pos_h) / scale_h
+    // but the division is never performed: a phase counter advances src_x once
+    // every scale_h output pixels, which is exact, cheap, and is precisely what
+    // "pixel replication" means. Same for lines. NOTHING IS BLENDED.
+    //
+    // WHEN THE SOURCE IS TOO BIG FOR THE DISPLAY (Wolf: 254 active lines will
+    // not fit a 262.5-line 59.94 Hz frame with room to retrace) the excess is
+    // simply not addressed -- src_x/src_y stop advancing past the stored
+    // extent and those output pixels read black. Combined with crop_x/crop_y
+    // the user chooses WHICH WINDOW of an oversized picture is shown, and with
+    // pos_h/pos_v they centre it. That is a crop with aim, not a squeeze.
+    wire [2:0] sh = (scale_h == 3'd0) ? 3'd1 : scale_h;
+    wire [2:0] sv = (scale_v == 3'd0) ? 3'd1 : scale_v;
+
+    // Output position relative to where the image starts, after the nudge.
+    wire signed [12:0] rel_x = $signed({1'b0, ox}) - pos_h;
+    wire signed [12:0] rel_y = $signed({1'b0, oy}) - pos_v;
+    wire               x_before = (rel_x < 0);
+    wire               y_before = (rel_y < 0);
+
+    logic [11:0] src_x, src_y;
+    logic [2:0]  ph_x, ph_y;
+    logic        x_past, y_past;      // ran off the end of the stored image
+
+    always_ff @(posedge clk_out) begin
+        if (rst_out) begin
+            src_x <= '0; src_y <= '0; ph_x <= 3'd0; ph_y <= 3'd0;
+            x_past <= 1'b0; y_past <= 1'b0;
+        end else if (ce_out) begin
+            // ---- horizontal: restart every line ----------------------------
+            if (ox == OUT_HTOT[$bits(ox)-1:0] - 1) begin
+                src_x  <= crop_x;
+                ph_x   <= 3'd0;
+                x_past <= 1'b0;
+            end else if (!x_before) begin
+                if (ph_x == sh - 3'd1) begin
+                    ph_x <= 3'd0;
+                    if (src_x + 12'd1 >= {4'd0, meas_hact}) x_past <= 1'b1;
+                    else                                    src_x <= src_x + 12'd1;
+                end else begin
+                    ph_x <= ph_x + 3'd1;
+                end
+            end
+
+            // ---- vertical: restart every frame, advance at end of line -----
+            if ((ox == OUT_HTOT[$bits(ox)-1:0] - 1) &&
+                (oy == OUT_VTOT[$bits(oy)-1:0] - 1)) begin
+                src_y  <= crop_y;
+                ph_y   <= 3'd0;
+                y_past <= 1'b0;
+            end else if ((ox == OUT_HTOT[$bits(ox)-1:0] - 1) && !y_before) begin
+                if (ph_y == sv - 3'd1) begin
+                    ph_y <= 3'd0;
+                    if (src_y + 12'd1 >= {4'd0, meas_vact}) y_past <= 1'b1;
+                    else                                    src_y <= src_y + 12'd1;
+                end else begin
+                    ph_y <= ph_y + 3'd1;
+                end
+            end
+        end
+    end
+
+    // A pixel is drawn only where the scaled, nudged, cropped image actually
+    // lands. Everywhere else is black -- pillarbox/letterbox, not stretch.
+    wire in_image = !x_before && !y_before && !x_past && !y_past;
+
+    wire [AW-1:0]      rd_addr = src_y * meas_hact + src_x;
     wire [AW+BUFW-1:0] rd_full = (BUFFERS > 1) ? {~rbuf, rd_addr} : rd_addr;
-    always_ff @(posedge clk_out) rd_q <= fb[rd_full];
+
+    generate if (!FB_DDR) begin : g_fb_onchip
+        (* ramstyle = "M10K" *) logic [PIXW-1:0] fb [0:(HACT*VACT*BUFFERS)-1];
+        always_ff @(posedge clk_in)  if (wr_en) fb[wr_full] <= wr_data;
+        always_ff @(posedge clk_out)             rd_q       <= fb[rd_full];
+    end else begin : g_fb_ddr
+        // frame lives in DDR3; rd_q is unused, pixels come from lb_rd_data
+        always_ff @(posedge clk_out) rd_q <= '0;
+    end endgenerate
+
+    logic in_image_q;
+    always_ff @(posedge clk_out) in_image_q <= in_image; // matches RAM latency
 
     // ======================================================================
     // OUTPUT MUX — retimed or native passthrough
     // ======================================================================
     wire use_bypass = PASSTHROUGH || bypass;
+
+    // TIMING MUST BE DELAYED TO MATCH THE RAM, NOT THE OTHER WAY ROUND.
+    // fb[] has 1 clk of read latency, so rd_q describes the address presented
+    // on the PREVIOUS cycle. Driving de/hs/vs combinationally from the CURRENT
+    // ox/oy therefore puts the picture one pixel out of step with its own sync
+    // -- the image shifts and the last column is wrong. Registering the timing
+    // through one stage realigns them. (Caught by the geometry gate: at 2x,
+    // source column 7 was landing at output 14,15 as "6,7" instead of "7,7".)
+    logic out_de_q, in_vblank_q, hs_raw_q, vs_raw_q;
+    wire  hs_raw = ((ox >= (OUT_HACT + OUT_HFP)) &&
+                    (ox <  (OUT_HACT + OUT_HFP + OUT_HSYNC))) ? OUT_HS_POL : ~OUT_HS_POL;
+    wire  vs_raw = ((oy >= (OUT_VACT + OUT_VFP)) &&
+                    (oy <  (OUT_VACT + OUT_VFP + OUT_VSYNC))) ? OUT_VS_POL : ~OUT_VS_POL;
+    always_ff @(posedge clk_out) begin
+        out_de_q    <= out_de;
+        in_vblank_q <= in_vblank;
+        hs_raw_q    <= hs_raw;
+        vs_raw_q    <= vs_raw;
+    end
 
     always_comb begin
         if (use_bypass) begin
@@ -294,14 +455,16 @@ module crt_retime #(
             de_out = de_in; hs_out = hs_in; vs_out = vs_in;
             hb_out = ~de_in; vb_out = 1'b0;
         end else begin
-            {r_out, g_out, b_out} = out_de ? rd_q : {PIXW{1'b0}};
-            de_out = out_de;
-            hb_out = ~out_de;
-            vb_out = in_vblank;
-            hs_out = ((ox >= (OUT_HACT + OUT_HFP)) &&
-                      (ox <  (OUT_HACT + OUT_HFP + OUT_HSYNC))) ? OUT_HS_POL : ~OUT_HS_POL;
-            vs_out = ((oy >= (OUT_VACT + OUT_VFP)) &&
-                      (oy <  (OUT_VACT + OUT_VFP + OUT_VSYNC))) ? OUT_VS_POL : ~OUT_VS_POL;
+            // FB_DDR sources from the line buffer (16 bits stored, RGB444 in
+            // the low 12); otherwise from the on-chip frame array.
+            {r_out, g_out, b_out} = (out_de_q && in_image_q)
+                                    ? (FB_DDR ? lb_rd_data[PIXW-1:0] : rd_q)
+                                    : {PIXW{1'b0}};
+            de_out = out_de_q;
+            hb_out = ~out_de_q;
+            vb_out = in_vblank_q;
+            hs_out = hs_raw_q;
+            vs_out = vs_raw_q;
         end
     end
 

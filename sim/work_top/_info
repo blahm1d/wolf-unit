@@ -1,0 +1,1590 @@
+m255
+K4
+z2
+!s11e MIXED_VERSIONS
+!s11f vlog 2025.2 2025.05, May 31 2025
+13
+!s112 1.1
+!i10d 8192
+!i10e 25
+!i10f 100
+cModel Technology
+Z0 dD:/deck/fpga/wolf-crt/sim
+Egen_ram
+Z1 w1785215512
+Z2 DPx4 ieee 11 numeric_std 0 22 aU^R8eGcicLcUFIaBQSL>3
+Z3 DPx3 std 6 textio 0 22 zE1`LPoLg^DX3Oz^4Fj1K3
+Z4 DPx4 ieee 14 std_logic_1164 0 22 cVAk:aDinOX8^VGI1ekP<3
+!i122 1
+R0
+Z5 8D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/gen_ram.vhd
+Z6 FD:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/gen_ram.vhd
+l0
+L29 1
+V8M`JO9;@9K@EN:oa6Q4BI2
+!s100 M4>lGPEEmKYn>A1kNmz^>3
+Z7 OL;C;2025.2;82
+33
+Z8 !s110 1785258292
+!i10b 1
+Z9 !s108 1785258292.000000
+Z10 !s90 -2008|-quiet|-work|work_top|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/gen_ram.vhd|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/hc55564.vhd|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/pia6821.vhd|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/williams_cvsd_board.vhd|
+!s107 D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/williams_cvsd_board.vhd|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/pia6821.vhd|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/hc55564.vhd|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/gen_ram.vhd|
+!i113 0
+Z11 o-quiet -2008 -work work_top
+Z12 tExplicit 1 CvgOpt 0 defaultOptions 1083072464
+Artl
+R2
+R3
+R4
+Z13 DEx4 work 7 gen_ram 0 22 8M`JO9;@9K@EN:oa6Q4BI2
+!i122 1
+l52
+L45 39
+VA:F?IZ_lO3zgjG@K2OcFY2
+!s100 ;TdAW5:RH@4KCfYCS^GDk1
+R7
+33
+R8
+!i10b 1
+R9
+R10
+Z14 !s107 D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/williams_cvsd_board.vhd|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/pia6821.vhd|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/hc55564.vhd|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/gen_ram.vhd|
+!i113 0
+R11
+R12
+Ehc55564
+R1
+R2
+R3
+R4
+!i122 1
+R0
+Z15 8D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/hc55564.vhd
+Z16 FD:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/hc55564.vhd
+l0
+L20 1
+VMU6LK1OXokaHklbK=e9Pi0
+!s100 <ecJDi3OiN>^>h8fToZA12
+R7
+33
+R8
+!i10b 1
+R9
+R10
+R14
+!i113 0
+R11
+R12
+Ahdl
+R2
+R3
+R4
+Z17 DEx4 work 7 hc55564 0 22 MU6LK1OXokaHklbK=e9Pi0
+!i122 1
+l52
+L32 58
+VYiHbEDLakY;_m]FUI8F@Q2
+!s100 Q7SGQJl5Gcc_XH4WeXkiV0
+R7
+33
+R8
+!i10b 1
+R9
+R10
+R14
+!i113 0
+R11
+R12
+vjt51
+Z18 2D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/tms34010_pkg.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_alu.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_core.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_decode.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_divider.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_int_ctrl.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_pc.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_regfile.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_shifter.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_status_reg.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/io/tms34010_io_regs.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/video/tms34010_refresh.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/video/tms34010_video.sv|D:/deck/fpga/wolf-crt/rtl/pkg/yunit_pkg.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_mem.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_dma.sv|D:/deck/fpga/wolf-crt/rtl/yunit/vram_sdram.sv|D:/deck/fpga/wolf-crt/rtl/yunit/vram_sdram_top.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_memsys.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_video.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_scanline.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_video_top.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_palram.sv|D:/deck/fpga/wolf-crt/rtl/sdram/yunit_sdram_arb.sv|D:/deck/fpga/wolf-crt/rtl/sdram/sdram_phy.sv|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_acc.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_csr_op.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_eg.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_exp2lin.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_exprom.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_kon.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_lfo.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_lin2exp.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_mmr.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_mod.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_noise.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_noise_lfsr.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_op.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_pg.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_phinc_rom.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_phrom.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_pm.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_reg.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_reg_ch.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_sh.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_timers.v|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/mc6809is.v|D:/deck/fpga/wolf-crt/rtl/sound/smashtv_snd_rom.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_mem_cdc.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_top.sv
+Z19 DXx6 sv_std 3 std 0 22 @5XbY]_OacJl=`ToSm<M^0
+Z20 !s110 1785258291
+!i10b 1
+!s100 adIdg6n;;2T9WMRa2WO3@0
+I:8KoflSL6z^Ul2ClNa9j50
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51.v
+!i122 0
+L0 24 343
+Z21 VDg1SIo80bB@j0V0VzS_@n1
+Z22 OL;L;2025.2;82
+r1
+!s85 0
+31
+Z23 !s108 1785258291.000000
+Z24 !s107 D:/deck/fpga/wolf-crt/rtl/yunit/yunit_top.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_mem_cdc.sv|D:/deck/fpga/wolf-crt/rtl/sound/smashtv_snd_rom.sv|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/mc6809is.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_timers.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_sh.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_reg_ch.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_reg.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_pm.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_phrom.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_phinc_rom.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_pg.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_op.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_noise_lfsr.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_noise.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_mod.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_mmr.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_lin2exp.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_lfo.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_kon.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_exprom.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_exp2lin.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_eg.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_csr_op.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_acc.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51.v|D:/deck/fpga/wolf-crt/rtl/sdram/sdram_phy.sv|D:/deck/fpga/wolf-crt/rtl/sdram/yunit_sdram_arb.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_palram.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_video_top.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_scanline.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_video.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_memsys.sv|D:/deck/fpga/wolf-crt/rtl/yunit/vram_sdram_top.sv|D:/deck/fpga/wolf-crt/rtl/yunit/vram_sdram.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_dma.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_mem.sv|D:/deck/fpga/wolf-crt/rtl/pkg/yunit_pkg.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/video/tms34010_video.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/video/tms34010_refresh.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/io/tms34010_io_regs.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_status_reg.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_shifter.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_regfile.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_pc.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_int_ctrl.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_divider.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_decode.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_core.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_alu.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/tms34010_pkg.sv|
+Z25 !s90 -sv|-quiet|-svinputport=var|+define+SYNTHESIS|-work|work_top|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/tms34010_pkg.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_alu.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_core.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_decode.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_divider.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_int_ctrl.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_pc.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_regfile.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_shifter.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_status_reg.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/io/tms34010_io_regs.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/video/tms34010_refresh.sv|D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/video/tms34010_video.sv|D:/deck/fpga/wolf-crt/rtl/pkg/yunit_pkg.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_mem.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_dma.sv|D:/deck/fpga/wolf-crt/rtl/yunit/vram_sdram.sv|D:/deck/fpga/wolf-crt/rtl/yunit/vram_sdram_top.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_memsys.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_video.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_scanline.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_video_top.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_palram.sv|D:/deck/fpga/wolf-crt/rtl/sdram/yunit_sdram_arb.sv|D:/deck/fpga/wolf-crt/rtl/sdram/sdram_phy.sv|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_acc.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_csr_op.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_eg.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_exp2lin.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_exprom.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_kon.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_lfo.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_lin2exp.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_mmr.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_mod.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_noise.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_noise_lfsr.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_op.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_pg.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_phinc_rom.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_phrom.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_pm.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_reg.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_reg_ch.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_sh.v|D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_timers.v|D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/mc6809is.v|D:/deck/fpga/wolf-crt/rtl/sound/smashtv_snd_rom.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_mem_cdc.sv|D:/deck/fpga/wolf-crt/rtl/yunit/yunit_top.sv|
+!i113 0
+Z26 o-quiet -sv -svinputport=var -work work_top -L mtiAvm -L mtiRnm -L mtiOvm -L mtiUvm -L mtiUPF -L infact
+Z27 !s92 -quiet -sv -svinputport=var +define+SYNTHESIS -work work_top -L mtiAvm -L mtiRnm -L mtiOvm -L mtiUvm -L mtiUPF -L infact
+Z28 tCvgOpt 0 defaultOptions 1085333592
+vjt51_acc
+R18
+R19
+R20
+!i10b 1
+!s100 ma=PaPlUAmmgWkZHT8Qd60
+IDj`cR2K:bj8SjUPQVYlLf2
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_acc.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_acc.v
+!i122 0
+L0 22 156
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_csr_op
+R18
+R19
+R20
+!i10b 1
+!s100 36?z4ROE85]K]QP8WB9l43
+IlcSdk8EF4N4jl]`G]F1B03
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_csr_op.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_csr_op.v
+!i122 0
+L0 21 84
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_eg
+R18
+R19
+R20
+!i10b 1
+!s100 7Sezhz6Pk?^6oVmIcUi1I1
+IJ<:3kcP?QjhPoaoCmn`lD3
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_eg.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_eg.v
+!i122 0
+L0 22 419
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_exp2lin
+R18
+R19
+R20
+!i10b 1
+!s100 V:dS_lOVgF045V6o3JlV93
+Ikc=MLmO9H9V`ZC2VZSgle1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_exp2lin.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_exp2lin.v
+!i122 0
+L0 22 20
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_exprom
+R18
+R19
+R20
+!i10b 1
+!s100 dlKP4lb6`[>AdC41IlNJ=0
+IFV5P<>35H3nc^eRWYDZCK3
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_exprom.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_exprom.v
+!i122 0
+L0 28 50
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_kon
+R18
+R19
+R20
+!i10b 1
+!s100 K6IdNQe1j1]8;NL@[WU0V0
+Ickebai6?^gT>?EY;];@7S3
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_kon.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_kon.v
+!i122 0
+L0 25 44
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_lfo
+R18
+R19
+R20
+!i10b 1
+!s100 hldnHmOdL4eHNW][84=zc0
+IQP3cCLiEzY@kicTccz5hj0
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_lfo.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_lfo.v
+!i122 0
+L0 21 214
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_lin2exp
+R18
+R19
+R20
+!i10b 1
+!s100 ]Ha<RR0Y2T5V`f9kWdeLX1
+IVUelSTUnj>496kUbK0jS^1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_lin2exp.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_lin2exp.v
+!i122 0
+L0 22 75
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_mmr
+R18
+R19
+R20
+!i10b 1
+!s100 lzjh:RS4<TcWJ9ahdC^GL1
+I<0b_Gia92lAaD[F1j>`<X0
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_mmr.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_mmr.v
+!i122 0
+L0 22 367
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_mod
+R18
+R19
+R20
+!i10b 1
+!s100 0JZB[b4L[EZZFXe>HMNHo2
+I9je7g=013GRka];hFC]000
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_mod.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_mod.v
+!i122 0
+L0 25 42
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_noise
+R18
+R19
+R20
+!i10b 1
+!s100 hB_l3O@8UfN7BV[VSW?E62
+IK@L0bXn8B_C@ZeMkgXzjf2
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_noise.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_noise.v
+!i122 0
+L0 40 70
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_noise_lfsr
+R18
+R19
+R20
+!i10b 1
+!s100 @F:K=2XKGBMEQWC^EeV8U1
+IC?j^agd=CdJQ;am7b1bVk3
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_noise_lfsr.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_noise_lfsr.v
+!i122 0
+L0 24 24
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_op
+R18
+R19
+R20
+!i10b 1
+!s100 JMUo`F0Z6;QbF9Y>WAW^U1
+I?cEESS_;C]Ib6mQ=NO>KS3
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_op.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_op.v
+!i122 0
+L0 24 320
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_pg
+R18
+R19
+R20
+!i10b 1
+!s100 oJ43_A`fdAiA9BW[@h61]1
+I3GMnH^JKfO<on:16=Pn2L2
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_pg.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_pg.v
+!i122 0
+L0 22 317
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_phinc_rom
+R18
+R19
+R20
+!i10b 1
+!s100 S25SLdMjFmdYFFTFTj_]D2
+I>PTbL0S?WdNoY02DA2?R01
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_phinc_rom.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_phinc_rom.v
+!i122 0
+L0 22 1036
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_phrom
+R18
+R19
+R20
+!i10b 1
+!s100 z9h2BF9dlW:?97L^2OK@83
+Ij0[KJR;`dQ>z^A8bzDS[j2
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_phrom.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_phrom.v
+!i122 0
+L0 27 50
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_pm
+R18
+R19
+R20
+!i10b 1
+!s100 Y>[ZPO@Ff6GG[ED[0<?e`2
+Ijj0aZ]3FOlc_N^;FzFOJP2
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_pm.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_pm.v
+!i122 0
+L0 22 73
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_reg
+R18
+R19
+R20
+!i10b 1
+!s100 J5MPWNZ4RN:?WF^^eQBCa1
+I4<XKAGWDMzF;J<lc5=42R3
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_reg.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_reg.v
+!i122 0
+L0 22 279
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_reg_ch
+R18
+R19
+R20
+!i10b 1
+!s100 nNZJg3kBXAjU6:52@6j7i2
+I^:cDUB9bK=2Z?L@Shb3]Z2
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_reg_ch.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_reg_ch.v
+!i122 0
+L0 27 76
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_sh
+R18
+R19
+R20
+!i10b 1
+!s100 D=i=<kFS_7g43ZgXPz>K@2
+IlV8g3cebRcC1KX3;=Zh341
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_sh.v
+FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_sh.v
+!i122 0
+L0 25 21
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_timer
+R18
+R19
+R20
+!i10b 1
+!s100 SL5`onZ@A[Ll0zd>]0[B`1
+I>c3cM]gDkP?`UzXWH^ZiD2
+S1
+R0
+R1
+Z29 8D:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_timers.v
+Z30 FD:/deck/fpga/wolf-crt/rtl/sound/jt51/hdl/jt51_timers.v
+!i122 0
+L0 68 54
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vjt51_timers
+R18
+R19
+R20
+!i10b 1
+!s100 4hdG1CEnih^UzBPZ4DoVC3
+I@9D9cebTbW@he_efOWSOT0
+S1
+R0
+R1
+R29
+R30
+!i122 0
+L0 21 46
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vmc6809is
+R18
+R19
+R20
+!i10b 1
+!s100 A62OGhGnEA<VCZA]FdOH82
+IMngGX^2bc0V8KEUS:CHYa2
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/mc6809is.v
+FD:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/mc6809is.v
+!i122 0
+L0 43 4119
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+Epia6821
+R1
+Z31 DPx4 ieee 15 std_logic_arith 0 22 [G314=:2zXJ`VORJe1J@Z1
+Z32 DPx4 ieee 18 std_logic_unsigned 0 22 ;eZjO2D4ZDz<]0>8AL<ne1
+R3
+R4
+!i122 1
+R0
+Z33 8D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/pia6821.vhd
+Z34 FD:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/pia6821.vhd
+l0
+L48 1
+VQ?7FD72coR<3gP7Z`mU4X0
+!s100 4coe@S]BWaf39eL<YCOLP3
+R7
+33
+R8
+!i10b 1
+R9
+R10
+R14
+!i113 0
+R11
+R12
+Apia_arch
+R31
+R32
+R3
+R4
+Z35 DEx4 work 7 pia6821 0 22 Q?7FD72coR<3gP7Z`mU4X0
+!i122 1
+l115
+L76 477
+V=HmII^C0Nf[;i`<Hc6nCd2
+!s100 _?92j2j?efIDkbza6EJ0Z1
+R7
+33
+R8
+!i10b 1
+R9
+R10
+R14
+!i113 0
+R11
+R12
+vsdram_phy
+R18
+R19
+R20
+!i10b 1
+!s100 VZ=a`;U5SOb9VLhY69MIf1
+I>XkZkaFaNIC^1@7kZ]`B=3
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sdram/sdram_phy.sv
+FD:/deck/fpga/wolf-crt/rtl/sdram/sdram_phy.sv
+!i122 0
+L0 10 117
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vsmashtv_snd_rom
+R18
+R19
+R20
+!i10b 1
+!s100 ]lM0c`G`FGlI1ASnVa^CU1
+IPP3JGHYM`<Id;kdSC_[Qg2
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sound/smashtv_snd_rom.sv
+FD:/deck/fpga/wolf-crt/rtl/sound/smashtv_snd_rom.sv
+!i122 0
+L0 10 26
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vtms34010_alu
+R18
+R19
+Z36 DXx4 work 12 tms34010_pkg 0 22 A0iG:6V335Ike07G[@X`>1
+R20
+!i10b 1
+!s100 Kf[EWaKm[^Cj[MH5>LA]l3
+I8g1SSWJahMQ3[n@>1V=N>1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_alu.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_alu.sv
+!i122 0
+L0 47 179
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vtms34010_core
+R18
+R19
+R36
+R20
+!i10b 1
+!s100 HK7]R1oTN0EAE^<H<9Rz>2
+II_Man]kLA061@zYjK4L[M0
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_core.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_core.sv
+!i122 0
+L0 45 3380
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vtms34010_decode
+R18
+R19
+R36
+R20
+!i10b 1
+!s100 R^_9Xi50nISkbz^V8aU=31
+I8ZZg6HbE<VL7lH07RoPaW1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_decode.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_decode.sv
+!i122 0
+L0 43 2587
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vtms34010_divider
+R18
+R19
+R36
+R20
+!i10b 1
+!s100 `o^ZHY4gDbbLTaiWU9T9h1
+IgYLe9B09Z^NVN:=kjB=Dd1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_divider.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_divider.sv
+!i122 0
+L0 26 91
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vtms34010_int_ctrl
+R18
+R19
+R36
+R20
+!i10b 1
+!s100 K84SX4LBPJcQZe6iICNkX2
+Ie_1bkUO<@^PG7JQ=c4idR0
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_int_ctrl.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_int_ctrl.sv
+!i122 0
+L0 29 31
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vtms34010_io_regs
+R18
+R19
+R36
+R20
+!i10b 1
+!s100 Ji2`bfSUXeB^A_EKHBI9V0
+Ib1L?znzo1J3kUBRH`D>?Y3
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/io/tms34010_io_regs.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/io/tms34010_io_regs.sv
+!i122 0
+L0 40 301
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vtms34010_pc
+R18
+R19
+R36
+R20
+!i10b 1
+!s100 k_<6UR5_IXnG8md0A<A_@3
+IW2Kzz3Re3NN2:Q0VAQABL1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_pc.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_pc.sv
+!i122 0
+L0 38 51
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+Xtms34010_pkg
+R18
+R19
+R20
+!i10b 1
+!s100 o<RbIk?`m9V7=bQBkjECW2
+IA0iG:6V335Ike07G[@X`>1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/tms34010_pkg.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/tms34010_pkg.sv
+!i122 0
+L0 20 0
+VA0iG:6V335Ike07G[@X`>1
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vtms34010_refresh
+R18
+R19
+R36
+R20
+!i10b 1
+!s100 aLW_a2YI8I[HeOSA[9d_c1
+I`jEV3L`mRS;7NWJkIZQ3f3
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/video/tms34010_refresh.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/video/tms34010_refresh.sv
+!i122 0
+L0 28 41
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vtms34010_regfile
+R18
+R19
+R36
+R20
+!i10b 1
+!s100 FjLRWO@B6Z0ThY0lQ?>0N2
+I82zKSW_ElFiQS380aVSEA1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_regfile.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_regfile.sv
+!i122 0
+L0 40 107
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vtms34010_shifter
+R18
+R19
+R36
+R20
+!i10b 1
+!s100 :H<G:XE4oG:G7;eR?`oO>0
+IK_F6^`0R7oJ_YLiSi:e@53
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_shifter.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_shifter.sv
+!i122 0
+L0 37 94
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vtms34010_status_reg
+R18
+R19
+R36
+R20
+!i10b 1
+!s100 :CSLoD4Q=4>Un1n<WclT71
+INJ5Ao[mZXJA8e@;YW?>cY0
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_status_reg.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/core/tms34010_status_reg.sv
+!i122 0
+L0 39 49
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vtms34010_video
+R18
+R19
+R36
+R20
+!i10b 1
+!s100 TXBUHagYLc26OnDkg0D`=0
+Im?d>`<LCf^SUSG`lV[^oR0
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/tms34010/rtl/video/tms34010_video.sv
+FD:/deck/fpga/wolf-crt/rtl/tms34010/rtl/video/tms34010_video.sv
+!i122 0
+L0 35 91
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vvram_sdram
+R18
+R19
+R20
+!i10b 1
+!s100 eEUXaojC;hXd>mgUmJ07j1
+ISFFi63NHigo:;ic`d75NG2
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/yunit/vram_sdram.sv
+FD:/deck/fpga/wolf-crt/rtl/yunit/vram_sdram.sv
+!i122 0
+L0 16 138
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vvram_sdram_top
+R18
+R19
+R20
+!i10b 1
+!s100 X`JJ5X]N`B[fN9QQPjlCS2
+I5[fmn0Vf7?hZjb^S84UTR2
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/yunit/vram_sdram_top.sv
+FD:/deck/fpga/wolf-crt/rtl/yunit/vram_sdram_top.sv
+!i122 0
+L0 9 159
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+Ewilliams_cvsd_board
+R1
+R2
+R31
+R32
+R3
+R4
+!i122 1
+R0
+Z37 8D:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/williams_cvsd_board.vhd
+Z38 FD:/deck/fpga/wolf-crt/rtl/sound/williams_cvsd/williams_cvsd_board.vhd
+l0
+L51 1
+VV<S_TRA9Pz7g[nG=0Jk`K3
+!s100 EHYOdRS9He_6ZzVb;GW9d2
+R7
+33
+R8
+!i10b 1
+R9
+R10
+R14
+!i113 0
+R11
+R12
+Astruct
+R17
+R35
+R13
+R2
+R31
+R32
+R3
+R4
+DEx4 work 19 williams_cvsd_board 0 22 V<S_TRA9Pz7g[nG=0Jk`K3
+!i122 1
+l229
+L86 464
+V9:IoU6hI1dGHVh`VR74?D3
+!s100 5HWEOahH47cOhCFQ^Q_`F1
+R7
+33
+R8
+!i10b 1
+R9
+R10
+R14
+!i113 0
+R11
+R12
+vyunit_dma
+R18
+R19
+Z39 DXx4 work 9 yunit_pkg 0 22 bF]eznMOG6;MmI:0ZSWYL2
+R20
+!i10b 1
+!s100 g<EB>za4`0;@HbdQk[0=12
+In@hYhz3;:<om63[bk9ii91
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/yunit/yunit_dma.sv
+FD:/deck/fpga/wolf-crt/rtl/yunit/yunit_dma.sv
+!i122 0
+L0 26 254
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vyunit_mem
+R18
+R19
+R39
+R20
+!i10b 1
+!s100 Z3mLzASa2?=C=:5?n;JF81
+IGGL;I76B:`>PZ6k>42]1f3
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/yunit/yunit_mem.sv
+FD:/deck/fpga/wolf-crt/rtl/yunit/yunit_mem.sv
+!i122 0
+L0 69 1020
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vyunit_mem_cdc
+R18
+R19
+R20
+!i10b 1
+!s100 gfH`Hg<h_o8U]`jPgM8Rh1
+Il]Je]a]inBPG=aYM7Hh:c0
+S1
+R0
+R1
+Z40 8D:/deck/fpga/wolf-crt/rtl/yunit/yunit_mem_cdc.sv
+Z41 FD:/deck/fpga/wolf-crt/rtl/yunit/yunit_mem_cdc.sv
+!i122 0
+L0 17 86
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vyunit_mem_sameclock
+R18
+R19
+R20
+!i10b 1
+!s100 eJl_[6;fz1?FIPa5EhJe82
+IY@Dbcg88k;OWLQfAHzf4K2
+S1
+R0
+R1
+R40
+R41
+!i122 0
+L0 106 67
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vyunit_memsys
+R18
+R19
+R39
+R20
+!i10b 1
+!s100 P43f90BNWb>]@41QYYoTI1
+I6MUneogK1;C^fHgn[g[6M1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/yunit/yunit_memsys.sv
+FD:/deck/fpga/wolf-crt/rtl/yunit/yunit_memsys.sv
+!i122 0
+L0 48 199
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vyunit_palram
+R18
+R19
+R20
+!i10b 1
+!s100 Eh^f`Of0G;bU6E3=n;_lF3
+I<e7FFWd_13Y^J2jXD6`Tn0
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/yunit/yunit_palram.sv
+FD:/deck/fpga/wolf-crt/rtl/yunit/yunit_palram.sv
+!i122 0
+L0 20 61
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+Xyunit_pkg
+R18
+R19
+R20
+!i10b 1
+!s100 M4A4;hK]CV7R_X^X6^cVU0
+IbF]eznMOG6;MmI:0ZSWYL2
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/pkg/yunit_pkg.sv
+FD:/deck/fpga/wolf-crt/rtl/pkg/yunit_pkg.sv
+!i122 0
+L0 17 0
+VbF]eznMOG6;MmI:0ZSWYL2
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vyunit_scanline
+R18
+R19
+R20
+!i10b 1
+!s100 APoRn9AiN^>NEV^`ITzY=3
+IjB__YIF`QWebLo]3jl70g1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/yunit/yunit_scanline.sv
+FD:/deck/fpga/wolf-crt/rtl/yunit/yunit_scanline.sv
+!i122 0
+L0 10 86
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vyunit_sdram_arb
+R18
+R19
+R20
+!i10b 1
+!s100 fkSnziS[oQ24IloT:l:2F1
+I:;9dWWoPhXXKOj_A[Y7eH1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/sdram/yunit_sdram_arb.sv
+FD:/deck/fpga/wolf-crt/rtl/sdram/yunit_sdram_arb.sv
+!i122 0
+L0 15 202
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vyunit_top
+R18
+R19
+R39
+R36
+R20
+!i10b 1
+!s100 QM41TcNJaFLA]2[:OXOI_0
+I9:U18G7l9S0[D38fLUma;2
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/yunit/yunit_top.sv
+FD:/deck/fpga/wolf-crt/rtl/yunit/yunit_top.sv
+!i122 0
+L0 17 347
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vyunit_video
+R18
+R19
+R39
+R20
+!i10b 1
+!s100 QojzQ30H5Za3^nbGN>DS62
+ImlCi:51aDHii[`F9>0>Qd1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/yunit/yunit_video.sv
+FD:/deck/fpga/wolf-crt/rtl/yunit/yunit_video.sv
+!i122 0
+L0 19 110
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28
+vyunit_video_top
+R18
+R19
+R39
+R20
+!i10b 1
+!s100 H05H2Va7^aR>IkaP9WkBH3
+I`aNkRHA@16P7K<[hoVl`e1
+S1
+R0
+R1
+8D:/deck/fpga/wolf-crt/rtl/yunit/yunit_video_top.sv
+FD:/deck/fpga/wolf-crt/rtl/yunit/yunit_video_top.sv
+!i122 0
+L0 8 45
+R21
+R22
+r1
+!s85 0
+31
+R23
+R24
+R25
+!i113 0
+R26
+R27
+R28

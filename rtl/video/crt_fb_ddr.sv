@@ -1,0 +1,295 @@
+// ============================================================================
+// crt_fb_ddr.sv — DDR3-backed frame store for crt_retime
+// ============================================================================
+//
+// WHY THIS EXISTS
+//   crt_retime needs a whole frame of storage to decouple core timing from
+//   display timing. On a 5CSEBA6 that frame does NOT fit on-chip:
+//
+//     400x254 @ 12bpp, double buffered = 2,438,400 bits = 239 M10K blocks
+//     the Wolf core already uses 414 of 553 -> 139 free
+//
+//   Not tight. Impossible. And a 12-bit-wide array lands in M10K's 512x20 mode
+//   wasting 8 bits of every 20, so even ONE buffer wants ~199 blocks.
+//
+//   Putting the frame in DDR3 changes the on-chip cost from a frame to a LINE:
+//
+//     DDR3 + 2 line buffers = 400*16*2 = 12,800 bits = 2 M10K blocks
+//
+//   That is a 100x reduction in block RAM, it leaves the remaining M10K free
+//   for the blitter work, and it makes double buffering trivial because DDR3
+//   has gigabytes.
+//
+// MEASURED BANDWIDTH BUDGET (16 bits stored per pixel)
+//     write, core at 54.7 Hz : 11.1 MB/s
+//     read,  out at 59.94 Hz : 12.2 MB/s
+//     combined               : 23.3 MB/s
+//   Vertical scaling does NOT increase read bandwidth: a source line is fetched
+//   ONCE and replayed N times from the line buffer.
+//
+// CLOCKING — ONE CROSSING, AND IT IS A DUAL-CLOCK RAM
+//   Everything that touches DDR3 runs on `clk` (the core/DDR3 domain), which is
+//   also where core video arrives. The ONLY thing crossing into the display
+//   domain is the line buffer itself, which is a proper dual-clock BRAM rather
+//   than an ad-hoc handshake. That is deliberate: this project has been bitten
+//   by hand-rolled CDC before (P0019), and a dual-clock RAM is the one crossing
+//   the toolchain will actually time.
+//
+// TEARING
+//   Two frame buffers in DDR3, swapped at the writer's frame end and consumed
+//   from the display's vblank, so a half-written frame is never fetched. Costs
+//   nothing on-chip -- the second buffer is just another DDR3 address.
+//
+// PIXEL PACKING
+//   16 bits stored per pixel (RGB444 in the low 12), 4 pixels per 64-bit beat.
+//   The 4 spare bits are deliberate: they keep the address arithmetic a shift
+//   instead of a multiply, and DDR3 has the room. A 12-bit pack would save 25%
+//   of a budget that is not the constraint.
+//
+`default_nettype none
+
+module crt_fb_ddr #(
+    parameter int HACT     = 400,        // source pixels per line
+    parameter int VACT     = 254,        // source lines per frame
+    parameter int CDEPTH   = 4,          // bits per colour channel
+    parameter [28:0] FB_BASE = 29'h1000000,  // DDR3 byte base of buffer 0
+    parameter int BUFSTRIDE = 32'h100000     // bytes between the two buffers
+)(
+    input  wire        clk,               // core + DDR3 domain
+    input  wire        rst,
+
+    // ---- write side: core video, NEVER back-pressured --------------------
+    input  wire        ce_in,
+    input  wire [CDEPTH-1:0] r_in, g_in, b_in,
+    input  wire        de_in,
+    input  wire        vs_in,
+    output logic       frame_done,        // 1-clk pulse: a frame finished
+
+    // ---- read side: line requests from the display domain ----------------
+    // The display asks for a SOURCE line; this module fetches it into one of
+    // the line buffers and raises line_ready. Requests are per SOURCE line, so
+    // vertical scaling costs no extra fetches.
+    input  wire        line_req,          // pulse: fetch line_num
+    input  wire [11:0] line_num,
+    input  wire        line_buf_sel,      // which line buffer to fill
+    output logic       line_ready,        // pulse: fill complete
+
+    // line buffer read port (display domain)
+    input  wire        clk_rd,
+    input  wire [11:0] rd_x,
+    input  wire        rd_buf_sel,
+    output logic [15:0] rd_data,
+
+    // ---- DDR3 Avalon master (-> wolf_ddr3_arb) ---------------------------
+    output logic [28:0] ddr_addr,
+    output logic [7:0]  ddr_burstcnt,
+    output logic        ddr_rd,
+    output logic        ddr_we,
+    output logic [63:0] ddr_din,
+    output logic [7:0]  ddr_be,
+    input  wire         ddr_busy,
+    input  wire [63:0]  ddr_dout,
+    input  wire         ddr_dout_ready,
+
+    // ---- observability ----------------------------------------------------
+    output logic [15:0] dbg_wr_lines,
+    output logic [15:0] dbg_rd_lines,
+    output logic [15:0] dbg_late_lines   // fetch not done before it was needed
+);
+
+    localparam int BEATS_PER_LINE = (HACT + 3) / 4;   // 4 px per 64-bit beat
+    localparam int LINE_BYTES     = BEATS_PER_LINE * 8;
+
+    // ======================================================================
+    // WRITE SIDE — pack 4 pixels into a beat, buffer one line, burst it out.
+    // No back-pressure reaches the core: the line staging RAM always accepts.
+    // ======================================================================
+    // PING-PONG STAGING. A single staging line is not enough: if the DDR3 burst
+    // for line N has not drained when line N+1's de_fall arrives, line_pending
+    // is re-asserted while incoming pixels are ALREADY overwriting the array,
+    // and line N is lost. The round-trip gate caught exactly that -- 4 of 8
+    // lines staged. With two buffers the writer fills one while the sequencer
+    // drains the other, which is the same reason the READ side has two.
+    logic [63:0] wline [0:2*BEATS_PER_LINE-1];
+    logic        wstage;          // buffer the pixel writer is filling
+    logic        dstage;          // buffer the DDR3 sequencer is draining
+    logic [11:0] wx;
+    logic [11:0] wy;
+    logic [1:0]  wsub;                  // pixel within the beat
+    logic [63:0] wacc;
+    logic        wbuf;                  // DDR3 frame buffer being written
+    logic        de_q, vs_q;
+    logic        line_pending;          // a staged line is waiting to burst
+    logic [11:0] pending_y;
+
+    wire [15:0] px_packed = {4'd0, r_in, g_in, b_in};
+    wire de_fall = ~de_in & de_q;
+    wire vs_rise = vs_in & ~vs_q;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            wx <= '0; wy <= '0; wsub <= '0; wacc <= '0; wbuf <= 1'b0;
+            wstage <= 1'b0; dstage <= 1'b0;
+            de_q <= 1'b0; vs_q <= 1'b0; line_pending <= 1'b0; pending_y <= '0;
+            frame_done <= 1'b0; dbg_wr_lines <= '0;
+        end else begin
+            frame_done <= 1'b0;
+            if (ce_in) begin
+                de_q <= de_in; vs_q <= vs_in;
+
+                if (de_in) begin
+                    // pack little-endian within the beat
+                    case (wsub)
+                        2'd0: wacc[15:0]  <= px_packed;
+                        2'd1: wacc[31:16] <= px_packed;
+                        2'd2: wacc[47:32] <= px_packed;
+                        2'd3: wacc[63:48] <= px_packed;
+                    endcase
+                    if (wsub == 2'd3) begin
+                        wline[(wstage ? BEATS_PER_LINE : 0) + wx[11:2]] <= {px_packed, wacc[47:0]};
+                        wsub <= 2'd0;
+                    end else begin
+                        wsub <= wsub + 2'd1;
+                    end
+                    wx <= wx + 12'd1;
+                end
+
+                if (de_fall) begin
+                    // flush a partial final beat, hand this buffer to the
+                    // sequencer, and start filling the OTHER one.
+                    if (wsub != 2'd0) wline[(wstage ? BEATS_PER_LINE : 0) + wx[11:2]] <= wacc;
+                    line_pending <= 1'b1;
+                    pending_y    <= wy;
+                    dstage       <= wstage;
+                    wstage       <= ~wstage;
+                    dbg_wr_lines <= dbg_wr_lines + 16'd1;
+                    wx <= '0; wsub <= '0;
+                    if (wy < VACT[11:0]) wy <= wy + 12'd1;
+                end
+
+                if (vs_rise) begin
+                    wy <= '0; wx <= '0; wsub <= '0;
+                    wbuf <= ~wbuf;              // swap the DDR3 frame buffer
+                    frame_done <= 1'b1;
+                end
+            end
+        end
+    end
+
+    // ======================================================================
+    // LINE BUFFERS — the ONLY clock crossing, and it is a dual-clock RAM.
+    // Two buffers so line N+1 is fetched while line N is being displayed.
+    // ======================================================================
+    (* ramstyle = "M10K" *) logic [15:0] lbuf0 [0:HACT-1];
+    (* ramstyle = "M10K" *) logic [15:0] lbuf1 [0:HACT-1];
+    logic [15:0] lb0_q, lb1_q;
+    always_ff @(posedge clk_rd) begin
+        lb0_q <= lbuf0[rd_x];
+        lb1_q <= lbuf1[rd_x];
+    end
+    assign rd_data = rd_buf_sel ? lb1_q : lb0_q;
+
+    // ======================================================================
+    // DDR3 via stv_vram_ddr_agent — the PROVEN pattern in this codebase.
+    //
+    // My first cut hand-rolled the Avalon burst protocol and got exactly one
+    // beat committed per line: the round-trip gate showed 8 beats returning
+    // with only beat 0 carrying data, the rest X. Rather than debug a protocol
+    // that is already solved here, use what stv_vram_ddr_top and
+    // wolf_gfx_ddr_top both use -- each embeds its OWN agent instance and the
+    // arbiter sits behind them. The agent handles burst streaming (FWFT via
+    // tst_wnext), read draining (tst_rd_valid per beat) and the held-request
+    // contract the arbiter's grant logic depends on.
+    //
+    // WRITES WIN over reads when both are pending: a dropped write loses game
+    // content permanently, a late read costs one repeated line and is counted.
+    // ======================================================================
+    logic        a_wr_req, a_rd_req;
+    logic [25:0] a_addr;
+    logic [7:0]  a_burst;
+    wire  [63:0] a_rdata;
+    wire         a_rd_valid, a_busy, a_wnext;
+
+    // FWFT write source: present the current beat, advance on each wnext.
+    logic [9:0]  wbeat;
+    wire  [63:0] a_wdata = wline[(dstage ? BEATS_PER_LINE : 0) + wbeat];
+
+    logic        rd_pending;
+    logic [11:0] rd_y, fill_x;
+    logic        rd_buf;
+    logic        rd_active;
+
+    wire [25:0] wr_beat_addr = (wbuf ? BUFSTRIDE[25:0] >> 3 : 26'd0)
+                             + (pending_y * BEATS_PER_LINE[25:0]);
+    wire [25:0] rd_beat_addr = (wbuf ? 26'd0 : BUFSTRIDE[25:0] >> 3)
+                             + (rd_y * BEATS_PER_LINE[25:0]);
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            a_wr_req <= 1'b0; a_rd_req <= 1'b0; a_addr <= '0; a_burst <= 8'd1;
+            wbeat <= '0; rd_pending <= 1'b0; rd_active <= 1'b0; fill_x <= '0;
+            line_ready <= 1'b0; dbg_rd_lines <= '0; dbg_late_lines <= '0;
+        end else begin
+            a_wr_req   <= 1'b0;
+            a_rd_req   <= 1'b0;
+            line_ready <= 1'b0;
+
+            if (line_req) begin
+                if (rd_pending) dbg_late_lines <= dbg_late_lines + 16'd1;
+                rd_pending <= 1'b1; rd_y <= line_num; rd_buf <= line_buf_sel;
+            end
+
+            if (a_wnext) wbeat <= wbeat + 10'd1;
+
+            if (!a_busy && !a_wr_req && !a_rd_req) begin
+                if (line_pending) begin
+                    a_addr   <= wr_beat_addr;
+                    a_burst  <= BEATS_PER_LINE[7:0];
+                    wbeat    <= '0;
+                    a_wr_req <= 1'b1;
+                    line_pending <= 1'b0;
+                end else if (rd_pending) begin
+                    a_addr    <= rd_beat_addr;
+                    a_burst   <= BEATS_PER_LINE[7:0];
+                    fill_x    <= '0;
+                    rd_active <= 1'b1;
+                    a_rd_req  <= 1'b1;
+                    rd_pending<= 1'b0;
+                end
+            end
+
+            if (rd_active && a_rd_valid) begin
+                if (rd_buf) begin
+                    lbuf1[fill_x + 12'd0] <= a_rdata[15:0];
+                    lbuf1[fill_x + 12'd1] <= a_rdata[31:16];
+                    lbuf1[fill_x + 12'd2] <= a_rdata[47:32];
+                    lbuf1[fill_x + 12'd3] <= a_rdata[63:48];
+                end else begin
+                    lbuf0[fill_x + 12'd0] <= a_rdata[15:0];
+                    lbuf0[fill_x + 12'd1] <= a_rdata[31:16];
+                    lbuf0[fill_x + 12'd2] <= a_rdata[47:32];
+                    lbuf0[fill_x + 12'd3] <= a_rdata[63:48];
+                end
+                if (fill_x + 12'd4 >= HACT[11:0]) begin
+                    rd_active    <= 1'b0;
+                    line_ready   <= 1'b1;
+                    dbg_rd_lines <= dbg_rd_lines + 16'd1;
+                end
+                fill_x <= fill_x + 12'd4;
+            end
+        end
+    end
+
+    stv_vram_ddr_agent #(.VRAM_DDR_BASE(FB_BASE)) u_agent (
+        .clk(clk), .sdram_por(rst),
+        .tst_wr_req(a_wr_req), .tst_rd_req(a_rd_req), .tst_addr(a_addr),
+        .tst_wdata(a_wdata), .tst_be(8'hFF), .tst_burstcnt(a_burst),
+        .tst_rdata(a_rdata), .tst_rd_valid(a_rd_valid), .tst_busy(a_busy),
+        .tst_wnext(a_wnext),
+        .ddram_addr(ddr_addr), .ddram_burstcnt(ddr_burstcnt),
+        .ddram_rd(ddr_rd), .ddram_we(ddr_we), .ddram_din(ddr_din), .ddram_be(ddr_be),
+        .ddram_busy(ddr_busy), .ddram_dout(ddr_dout), .ddram_dout_ready(ddr_dout_ready));
+
+endmodule
+
+`default_nettype wire

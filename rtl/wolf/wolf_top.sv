@@ -135,6 +135,19 @@ module wolf_top
 
   // audio out (signed PCM)
   output logic signed [15:0] audio_l, audio_r,
+`ifdef CRT_RETIME
+  // CRT frame store line-buffer interface (see rtl/video/crt_fb_ddr.sv).
+  // crt_retime lives at the TOP level because that is where the display clock
+  // is; the frame store lives here because that is where DDR3 is.
+  input  wire         crt_line_req,
+  input  wire [11:0]  crt_line_num,
+  input  wire         crt_buf_sel,
+  output logic        crt_line_ready,
+  input  wire [11:0]  crt_rd_x,
+  input  wire         crt_rd_buf,
+  output logic [15:0] crt_rd_data,
+  output logic [15:0] dbg_crt_late,
+`endif
 
   // debug
   output logic [31:0] pc_dbg,
@@ -367,6 +380,14 @@ module wolf_top
   wire        dcs_rom_req, dcs_rom_rdy;
   wire [18:0] dcs_rom_addr;
   wire [63:0] dcs_rom_q;
+`ifdef CRT_RETIME
+  wire [28:0] vgd_ddram_addr; wire [7:0] vgd_ddram_bc; wire vgd_ddram_rd, vgd_ddram_we;
+  wire [63:0] vgd_ddram_din;  wire [7:0] vgd_ddram_be; wire vgd_ddram_busy;
+  wire [63:0] vgd_ddram_dout; wire vgd_ddram_dready;
+  wire [28:0] crt_ddram_addr; wire [7:0] crt_ddram_bc; wire crt_ddram_rd, crt_ddram_we;
+  wire [63:0] crt_ddram_din;  wire [7:0] crt_ddram_be; wire crt_ddram_busy;
+  wire [63:0] crt_ddram_dout; wire crt_ddram_dready;
+`endif
   wire [28:0] dcs_ddram_addr; wire [7:0] dcs_ddram_bc; wire dcs_ddram_rd, dcs_ddram_we;
   wire [63:0] dcs_ddram_din;  wire [7:0] dcs_ddram_be; wire dcs_ddram_busy;
   wire [63:0] dcs_ddram_dout; wire dcs_ddram_dready;
@@ -760,9 +781,50 @@ module wolf_top
     .b_addr(dcs_ddram_addr), .b_burstcnt(dcs_ddram_bc), .b_rd(dcs_ddram_rd), .b_we(dcs_ddram_we),
     .b_din(dcs_ddram_din), .b_be(dcs_ddram_be),
     .b_busy(dcs_ddram_busy), .b_dout(dcs_ddram_dout), .b_dout_ready(dcs_ddram_dready),
+`ifdef CRT_RETIME
+    .ddram_addr(vgd_ddram_addr), .ddram_burstcnt(vgd_ddram_bc), .ddram_rd(vgd_ddram_rd), .ddram_we(vgd_ddram_we),
+    .ddram_din(vgd_ddram_din), .ddram_be(vgd_ddram_be),
+    .ddram_busy(vgd_ddram_busy), .ddram_dout(vgd_ddram_dout), .ddram_dout_ready(vgd_ddram_dready));
+
+  // ---- CRT frame store: one more nesting stage, LOWEST priority ------------
+  // Follows the idiom already in this file (VRAM|GFX -> +DCS): compose another
+  // proven wolf_ddr3_arb rather than widen one. The framebuffer takes the B
+  // (lowest) side deliberately -- it has the MOST slack of any requester. A
+  // line fetch has an entire line time (~63 us) and the write side stages a
+  // whole line before asking for the bus, whereas VRAM has a per-scanline
+  // deadline and starving GFX stalls the blitter. Slack ordering IS priority
+  // ordering. A late line costs one repeated line and is counted on
+  // dbg_crt_late; a starved blit costs game content.
+  wolf_ddr3_arb u_ddr3arb_crt (
+    .clk(clk), .b_allow(1'b1),
+    .a_addr(vgd_ddram_addr), .a_burstcnt(vgd_ddram_bc), .a_rd(vgd_ddram_rd), .a_we(vgd_ddram_we),
+    .a_din(vgd_ddram_din), .a_be(vgd_ddram_be),
+    .a_busy(vgd_ddram_busy), .a_dout(vgd_ddram_dout), .a_dout_ready(vgd_ddram_dready),
+    .b_addr(crt_ddram_addr), .b_burstcnt(crt_ddram_bc), .b_rd(crt_ddram_rd), .b_we(crt_ddram_we),
+    .b_din(crt_ddram_din), .b_be(crt_ddram_be),
+    .b_busy(crt_ddram_busy), .b_dout(crt_ddram_dout), .b_dout_ready(crt_ddram_dready),
     .ddram_addr(DDRAM_ADDR), .ddram_burstcnt(DDRAM_BURSTCNT), .ddram_rd(DDRAM_RD), .ddram_we(DDRAM_WE),
     .ddram_din(DDRAM_DIN), .ddram_be(DDRAM_BE),
     .ddram_busy(DDRAM_BUSY), .ddram_dout(DDRAM_DOUT), .ddram_dout_ready(DDRAM_DOUT_READY));
+
+  crt_fb_ddr #(.HACT(H_ACT), .VACT(V_ACT), .CDEPTH(4), .FB_BASE(29'h6800000))
+  u_crt_fb (
+    .clk(clk), .rst(core_rst), .ce_in(ce_pix),
+    .r_in(vid_r[7:4]), .g_in(vid_g[7:4]), .b_in(vid_b[7:4]),
+    .de_in(~hblank & ~vblank), .vs_in(vsync), .frame_done(),
+    .line_req(crt_line_req), .line_num(crt_line_num), .line_buf_sel(crt_buf_sel),
+    .line_ready(crt_line_ready),
+    .clk_rd(clk), .rd_x(crt_rd_x), .rd_buf_sel(crt_rd_buf), .rd_data(crt_rd_data),
+    .ddr_addr(crt_ddram_addr), .ddr_burstcnt(crt_ddram_bc),
+    .ddr_rd(crt_ddram_rd), .ddr_we(crt_ddram_we),
+    .ddr_din(crt_ddram_din), .ddr_be(crt_ddram_be),
+    .ddr_busy(crt_ddram_busy), .ddr_dout(crt_ddram_dout), .ddr_dout_ready(crt_ddram_dready),
+    .dbg_wr_lines(), .dbg_rd_lines(), .dbg_late_lines(dbg_crt_late));
+`else
+    .ddram_addr(DDRAM_ADDR), .ddram_burstcnt(DDRAM_BURSTCNT), .ddram_rd(DDRAM_RD), .ddram_we(DDRAM_WE),
+    .ddram_din(DDRAM_DIN), .ddram_be(DDRAM_BE),
+    .ddram_busy(DDRAM_BUSY), .ddram_dout(DDRAM_DOUT), .ddram_dout_ready(DDRAM_DOUT_READY));
+`endif
 `else
   assign gfx_dl_ack     = 1'b0;   // gfx_dl_* unused in this config (SDRAM-based gfx, or gfx deferred)
   assign gfx_dl_idle    = 1'b1;

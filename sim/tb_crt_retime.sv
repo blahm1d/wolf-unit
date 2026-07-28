@@ -46,6 +46,9 @@ module tb_crt_retime;
     always #5.2 clk_out = ~clk_out;   // deliberately unrelated rate & phase
 
     logic rst_in = 1, rst_out = 1, bypass = 0;
+    logic [2:0] scale_h = 3'd1, scale_v = 3'd1;
+    logic [11:0] crop_x = 12'd0, crop_y = 12'd0;
+    logic signed [11:0] pos_h = 12'sd0, pos_v = 12'sd0;
     logic [CDEPTH-1:0] r_in, g_in, b_in;
     logic de_in, hs_in, vs_in;
     logic [CDEPTH-1:0] r_out, g_out, b_out;
@@ -61,6 +64,10 @@ module tb_crt_retime;
         .r_in(r_in), .g_in(g_in), .b_in(b_in),
         .de_in(de_in), .hs_in(hs_in), .vs_in(vs_in),
         .clk_out(clk_out), .ce_out(1'b1), .rst_out(rst_out), .bypass(bypass),
+        .scale_h(scale_h), .scale_v(scale_v),
+        .crop_x(crop_x), .crop_y(crop_y), .pos_h(pos_h), .pos_v(pos_v),
+        .lb_line_req(), .lb_line_num(), .lb_buf_sel(), .lb_line_ready(1'b0),
+        .lb_rd_x(), .lb_rd_buf(), .lb_rd_data(16'd0),
         .r_out(r_out), .g_out(g_out), .b_out(b_out),
         .de_out(de_out), .hs_out(hs_out), .vs_out(vs_out),
         .hb_out(hb_out), .vb_out(vb_out),
