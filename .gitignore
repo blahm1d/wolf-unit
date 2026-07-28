@@ -34,3 +34,5 @@ sim/out_wolf_video.txt
 build/umk3_maindata.hex
 sim/build/
 sim/__pycache__/
+sim/work_top/
+sim/build/
