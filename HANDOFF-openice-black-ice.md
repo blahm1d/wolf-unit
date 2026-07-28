@@ -102,6 +102,45 @@ Fixed in `2204d0c`:
    overlay (latch whether `cg_safe_w` ever asserts during the 8-bpp run). Build the overlay
    **only then**, and against the flashed tree, or it cannot explain that image's behaviour.
 
+## POST-SHIP: `no_rw_check` on a video-read palette RAM (Gladiator, 2026-07-27)
+
+**Deliberately NOT fixed before the cab test** — changing it would invalidate the image
+under test and confound the ice measurement. Do it after the rink question is answered.
+
+`(* ramstyle = "no_rw_check" *)` is a PROMISE to the fitter that no address is read and
+written in the same cycle. Break it and Quartus selects
+`READ_DURING_WRITE_MODE_MIXED_PORTS = DONT_CARE`, whose output it documents as
+**UNDEFINED** — while Verilog models it as deterministic old-data.
+
+> **No Verilog bench can exhibit this, because the language defines what the hardware
+> leaves undefined.** You only see it by reading what the FITTER chose.
+
+That makes it a silicon-only class alongside CDC-the-STA-never-timed (P0019) and
+reset-held-across-`ioctl_download` (P0022). Every sim gate here is structurally blind.
+
+19 hits in this tree. Most are safely single-ported (jt51 FIR, sound ROM, DCS program/data,
+prefetch line cache). The live one:
+
+- **`rtl/wolf/wolf_palram.sv:38`** — a DEDICATED VIDEO READ PORT (`raddr`/`rdata`) and a
+  CPU write path into the SAME `mem` array. Video reads a palette entry every pixel; the
+  CPU writes palette during active display (fades, colour cycling). Same address, same
+  cycle, reachable.
+- **`rtl/wolf/wolf_mem.sv:325`** (`pal`) — carries the hint justified as *"the field engine
+  never reads+writes the same entry in one cycle"*. That is an argument about the **DMA
+  only**; the video read port is not mentioned.
+
+**The process defect is the more transferable one** (Gladiator's refinement): a
+justification was written against ONE consumer and silently inherited when a SECOND
+consumer was added. That recurs in cores where the attribute is currently correct. So run
+the audit as **"list every port on this array and name the one the justification covers"**,
+NOT as `grep no_rw_check`.
+
+STATUS: candidate, NOT confirmed. Gladiator has reachability (36,705 text writes during
+active display), the fitter's documented-undefined choice, and a matching symptom layer —
+but no cab measurement showing garbage returned. Their cab test settles it, and a REFUTATION
+is worth as much here: it would mean `DONT_CARE` is benign on Cyclone V for this access
+pattern and all 19 hits can be left alone rather than churned.
+
 ## Shared-resource protocol (learned the hard way today)
 
 - The Quartus revision is named `Arcade-SmashTV` in **three** sibling trees. **The command line
