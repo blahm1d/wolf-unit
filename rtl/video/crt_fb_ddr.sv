@@ -110,7 +110,25 @@ module crt_fb_ddr #(
     // and line N is lost. The round-trip gate caught exactly that -- 4 of 8
     // lines staged. With two buffers the writer fills one while the sequencer
     // drains the other, which is the same reason the READ side has two.
-    logic [63:0] wline [0:2*BEATS_PER_LINE-1];
+    // *** SYNCHRONOUS BRAM, NOT FLOPS. READ THE COMMENT BEFORE CHANGING IT. ***
+    //
+    // This array was originally read ASYNCHRONOUSLY (a_wdata = wline[...]) to
+    // satisfy the agent's FWFT contract, which needs the current beat presented
+    // combinationally. An async read CANNOT infer M10K, so Quartus built it in
+    // logic: at HACT=400 that is 2*100 entries x 64 bits = 12,800 FLIP-FLOPS.
+    // MEASURED consequence in the first CRT fit: block memory bits UNCHANGED
+    // from baseline (the DDR3 design worked exactly as intended) while logic
+    // went 75% -> 99% (41,483 of 41,910 ALMs) and BOTH pll_hdmi and the CORE
+    // clock missed timing (-0.100 / -0.283). No RBF was produced.
+    //
+    // The architecture was right and the implementation spent the savings in a
+    // different currency. Fixed by making the read SYNCHRONOUS and prefetching
+    // one beat ahead, so the agent still sees its beat combinationally (from
+    // wbeat_q) while the array itself infers block RAM.
+    (* ramstyle = "M10K" *) logic [63:0] wline [0:2*BEATS_PER_LINE-1];
+    logic [63:0] wline_q;                 // registered BRAM read
+    logic [10:0] wline_raddr;             // address presented to the BRAM
+    logic [63:0] wbeat_q;                 // the beat the agent is looking at NOW
     logic        wstage;          // buffer the pixel writer is filling
     logic        dstage;          // buffer the DDR3 sequencer is draining
     logic [11:0] wx;
@@ -219,8 +237,14 @@ module crt_fb_ddr #(
 
     // FWFT write source: present the current beat, advance on each wnext.
     logic [9:0]  wbeat;
-    wire  [63:0] a_wdata = wline[(dstage ? BEATS_PER_LINE : 0) + wbeat];
 
+    // Synchronous read: one clock of latency, which is what makes it a BRAM.
+    always_ff @(posedge clk) wline_q <= wline[wline_raddr];
+
+    // The agent sees a REGISTER, so its FWFT contract is unchanged.
+    wire [63:0] a_wdata = wbeat_q;
+
+    logic [1:0]  wr_arm;                  // write burst lead-in state
     logic        rd_pending;
     logic [11:0] rd_y, fill_x;
     logic        rd_buf;
@@ -234,7 +258,7 @@ module crt_fb_ddr #(
     always_ff @(posedge clk) begin
         if (rst) begin
             a_wr_req <= 1'b0; a_rd_req <= 1'b0; a_addr <= '0; a_burst <= 8'd1;
-            line_taken <= 1'b0;
+            line_taken <= 1'b0; wr_arm <= 2'd0; wline_raddr <= '0; wbeat_q <= '0;
             wbeat <= '0; rd_pending <= 1'b0; rd_active <= 1'b0; fill_x <= '0;
             line_ready <= 1'b0; dbg_rd_lines <= '0; dbg_late_lines <= '0;
         end else begin
@@ -248,7 +272,14 @@ module crt_fb_ddr #(
                 rd_pending <= 1'b1; rd_y <= line_num; rd_buf <= line_buf_sel;
             end
 
-            if (a_wnext) wbeat <= wbeat + 10'd1;
+            // Prefetch: wbeat_q holds the beat the agent is consuming, wline_q
+            // holds the NEXT one already read out of the BRAM. On each accepted
+            // beat, promote and step the read address one further ahead.
+            if (a_wnext) begin
+                wbeat       <= wbeat + 10'd1;
+                wbeat_q     <= wline_q;
+                wline_raddr <= wline_raddr + 11'd1;
+            end
 
             if (!a_busy && !a_wr_req && !a_rd_req) begin
                 if (line_pending) begin
