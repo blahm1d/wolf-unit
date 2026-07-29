@@ -441,6 +441,10 @@ module wolf_dma
   logic               fast_src_carry_r;       // hold the S_WR request/address until ack
   logic [31:0]        src_state_addr_r;        // address registered on entry to a fetch state
   logic               src_early_valid_r;       // registered address is valid already in S_PIX
+  // Scaled pixels always pass through S_PIX before their pointer is consumed
+  // by S_WR. Register the expensive dx*bpp term on that existing edge so the
+  // following source-address/cache cone contains only the final add and mux.
+  logic [12:0]        scale_advance_r;
   // ---- shared sequential unsigned divider (radix-2 restoring, 32-cycle) ----
   // Replaces the two combinational '/' sites (tx_skip = pre/xstep :466 and
   // tx2 = (ss_diff/xstep)*xstep :486). A 32/32 COMBINATIONAL divide (~3800-cell
@@ -463,10 +467,8 @@ module wolf_dma
   // S_SETUP precomputes rowbits = width*bpp (constant per blit); the pre-states
   // register the narrowed operands and then the *bpp products, so the apply
   // states (S_ROWADV / S_SAAPP) are pure adds. Bit-identical (bounded operands).
-  logic               clip_gap;              // timing bubble: forces >=2 cycles between an
-                                             // ix write and any clip-run o_r consume, making
-                                             // the sdc ix->o_r multicycle-2 architecturally
-                                             // safe (see S_PIX TIMING comment)
+  logic               clip_gap;              // preserves the existing every-other-cycle
+                                             // cadence for clipped-pixel advances
   logic [13:0]        rowbits_r;             // width_c * bpp_c (:580 factor)
   logic [8:0]         tyr_r;                 // ty_w, scale row count (<=256)
   logic [10:0]        w2p_r, w3p_r;          // (w2_ns/w3_ns > 0 ? : 0), <=width
@@ -642,12 +644,8 @@ module wolf_dma
   wire        in_clip    = (sx >= leftclip_c) && (sx <= rightclip_c); // :506
   wire [31:0] ix_u = $unsigned(ix);
   wire [31:0] dx_w = ((ix_u + xstep32) >> 8) - (ix_u >> 8); // :555-557
-  // Exclusive timing waypoint for the scaled look-ahead multiplier. Keeping
-  // both operands in one alias lets the SDC follow this exact cone even when
-  // Quartus packs/retimes its inputs into DSP input registers.
-  (* keep *) wire [12:0] sc_mul_args_w = {bpp_c, dx_w[8:0]};
-  (* keep *) wire [31:0] sc_next_o_w =
-      o_r + (sc_mul_args_w[8:0] * sc_mul_args_w[12:9]);
+  wire [12:0] scale_advance_w = {4'd0, dx_w[8:0]} * bpp_c;
+  wire [31:0] sc_next_o_w = o_r + {19'd0, scale_advance_r};
   wire [31:0] sc_next_byte0_w = {3'b000, sc_next_o_w[31:3]};
   wire [31:0] sc_next_byte1_w = sc_next_byte0_w + 32'd1;
   wire sc_next_straddle_w = ({2'd0, sc_next_o_w[2:0]} + {1'b0, bpp_c}) > 5'd8;
@@ -1009,6 +1007,7 @@ module wolf_dma
       fast_src_carry_r <= 1'b0;
       src_state_addr_r <= 32'd0;
       src_early_valid_r <= 1'b0;
+      scale_advance_r <= 13'd0;
       bc_a0 <= 32'hFFFFFFFF; bc_a1 <= 32'hFFFFFFFF; bc_d0 <= 8'd0; bc_d1 <= 8'd0;
       bc_v0 <= 1'b0; bc_v1 <= 1'b0;
       sa_cnt <= 32'd0; txm_r <= 32'd0;
@@ -1077,6 +1076,12 @@ module wolf_dma
         src_early_valid_r <= 1'b0;
 
       if (fsm_step_w) begin
+        // Drawn pixels consume this value in S_WR. Clipped pixels consume it
+        // on the S_PIX cycle after clip_gap, which holds ix stable and makes
+        // the value captured here identical to the one being consumed.
+        if ((state == S_PIX) && scale_c && pix_remain)
+          scale_advance_r <= scale_advance_w;
+
         // Register the following pixel's source address on the edge that
         // enters S_WR.  S_WR still launches the request for the entire next
         // cycle, so this adds no fetch latency; it only inserts the physical
@@ -1244,14 +1249,11 @@ module wolf_dma
         end
 
         // ---- pixel loop: while (ix < width) (:503-559) ---------------------
-        // TIMING (measured, gfx5 STA): the ix -> dx_w -> *bpp -> o_r chain is ~11ns,
-        // the single deepest cluster in the whole design (191 of the top 200 failing
-        // paths at 96 MHz). Between REAL pixels the FSM spaces updates by >=2 cycles
-        // (PXB0/PXB1/WR ack waits), but a CLIP RUN advanced every cycle — the one
-        // back-to-back case. clip_gap forces every clip advance (and the first after
-        // any other ix writer) onto every OTHER cycle, so rtl/sdram.sdc can declare
-        // the chain multicycle-2 SAFELY. Cost: clipped pixels skip at half rate
-        // (<=width extra cycles per clipped row-edge — noise vs the pixel loop).
+        // TIMING: S_PIX registers dx_w*bpp_c in scale_advance_r. S_WR (or the
+        // second half of a clipped-pixel pair) consumes that registered term,
+        // breaking the former ix -> multiply -> add -> cache-address path
+        // without adding an FSM state. clip_gap continues to make clipped
+        // pixels advance every other cycle, preserving their existing cadence.
         S_PIX: begin
           // W-THRU1 latches for the reduced-fetch paths (drawn pixel only)
           if (pix_remain && in_clip && need_px_c) begin
@@ -1284,7 +1286,7 @@ module wolf_dma
                 o_r <= o_r + bpp32;               // :551
               end else begin
                 ix  <= ix + xstep_s;              // :556
-                o_r <= o_r + (dx_w[8:0] * bpp_c); // :558 (narrowed: dx<=256, ==dx_w*bpp32)
+                o_r <= o_r + {19'd0, scale_advance_r}; // :558
               end
             end
           end
@@ -1308,7 +1310,7 @@ module wolf_dma
               o_r <= o_r + bpp32;                 // :551
             end else begin
               ix  <= ix + xstep_s;                // :556
-              o_r <= o_r + (dx_w[8:0] * bpp_c);   // :558 (narrowed: dx<=256, ==dx_w*bpp32)
+              o_r <= o_r + {19'd0, scale_advance_r}; // :558
             end
           end
         end
@@ -1506,35 +1508,18 @@ module wolf_dma
   end
 
   // synthesis translate_off
-  // Timing-contract check for the scaled look-ahead cone. sim_ix_age_r counts
-  // full intervening clk edges since the last ix write. Every RTL condition
-  // that selects sc_next_req_addr_w must see at least one intervening edge
-  // (launch -> intervening state/gap -> capture = a two-cycle path).
-  logic [2:0] sim_ix_age_r;
-  wire sim_ix_write_w = fsm_step_w && (
-      ((state == S_ROWCHK) && (iy < height_fp)) ||
-      (state == S_SKAPP) ||
-      (state == S_RPAPP) ||
-      ((state == S_PIX) && pix_remain && !in_clip && !clip_gap) ||
+  // Every scaled pointer consumer must use the dx*bpp term captured during
+  // the preceding S_PIX opportunity. ix is intentionally stable between the
+  // capture and either S_WR or the second half of clip_gap, so comparing the
+  // registered term to a fresh calculation directly checks that contract.
+  wire sim_scaled_advance_consume_w = fsm_step_w && scale_c && pix_remain && (
+      ((state == S_PIX) && !in_clip && !clip_gap) ||
       ((state == S_WR) && (!do_write_w || !fbq_full_w))
   );
-  wire sim_scaled_lookahead_capture_w = fsm_step_w && scale_c && (
-      ((state == S_WR) && (state_n == S_PIX)) ||
-      ((state == S_PIX) && pix_remain && !in_clip && !clip_gap)
-  );
-
   always_ff @(posedge clk) begin
-    if (rst) begin
-      sim_ix_age_r <= 3'd7;
-    end else begin
-      if (sim_scaled_lookahead_capture_w && (sim_ix_age_r < 3'd1))
-        $fatal(1, "wolf_dma: scaled look-ahead captured before ix two-cycle gap");
-
-      if (sim_ix_write_w)
-        sim_ix_age_r <= 3'd0;
-      else if (sim_ix_age_r != 3'd7)
-        sim_ix_age_r <= sim_ix_age_r + 3'd1;
-    end
+    if (!rst && sim_scaled_advance_consume_w &&
+        (scale_advance_r !== scale_advance_w))
+      $fatal(1, "wolf_dma: scaled advance consumed without matching S_PIX capture");
   end
   // synthesis translate_on
 

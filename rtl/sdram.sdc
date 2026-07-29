@@ -108,56 +108,12 @@ set_multicycle_path -setup -end 2 \
 set_multicycle_path -hold -end 1 \
   -from [get_registers {*u_vram_sdram|er_row[*]}] -to [get_registers {*u_phy|SDRAM_A[*]}]
 
-# DMA blitter per-pixel source-address chain: ix/xstep_c -> dx_w (add/shift/sub) ->
-# 9-bit multiply -> 32-bit add -> o_r, ~11 ns. MEASURED as THE design's timing debt
-# (gfx5 STA path extraction: 191 of the top 200 failing endpoints; worst -1.38).
-# Architecturally >=2 clk_sys between any ix/xstep_c write and the next o_r or
-# registered source-address capture:
-# real pixels are spaced by the PXB0/PXB1/WR ack waits (>=3 states), and the one
-# back-to-back case (clip-run advances in S_PIX, plus first-entry from S_RPAPP/S_WR)
-# is bubbled by clip_gap in wolf_dma.sv (advance every OTHER cycle) — so multicycle 2
-# is safe by construction, same pattern as the a_q/er_row/regf relaxations here.
-# src_state_addr_r is the local timing boundary before the GFX cache; all paths from
-# it into the cache remain one-cycle. Scoped tightly: ONLY ix/xstep_c -> o_r and
-# ix/xstep_c -> src_state_addr_r; pix_remain/state/fb_addr/cache inputs stay 1-cycle.
-set_multicycle_path -setup -end 2 \
-  -from [get_registers {*u_sys|u_dma|ix[*] *u_sys|u_dma|xstep_c[*]}] \
-  -to   [get_registers {*u_sys|u_dma|o_r[*] *u_sys|u_dma|src_state_addr_r[*]}]
-set_multicycle_path -hold -end 1 \
-  -from [get_registers {*u_sys|u_dma|ix[*] *u_sys|u_dma|xstep_c[*]}] \
-  -to   [get_registers {*u_sys|u_dma|o_r[*] *u_sys|u_dma|src_state_addr_r[*]}]
-
-# Scaled look-ahead multiplier operands only: ix/xstep_c/bpp_c ->
-# sc_mul_args_w -> the fitter-selected register boundary. Quartus may keep the
-# logical destination at src_state_addr_r or legally pack/retime it into this
-# one multiplier's DSP input DFFs. The exclusive kept alias makes the
-# exception independent of inferred Mult* names while preventing it from
-# touching the separate o_r-update multiplier or any current-address path.
-set dma_scaled_arg_nets [get_nets -no_duplicates {*u_sys|u_dma|sc_mul_args_w*}]
-set_multicycle_path -setup -end 2 \
-  -from [get_registers {*u_sys|u_dma|ix[*] *u_sys|u_dma|xstep_c[*] *u_sys|u_dma|bpp_c[*]}] \
-  -through $dma_scaled_arg_nets \
-  -to [get_registers {*u_sys|u_dma|*}]
-set_multicycle_path -hold -end 1 \
-  -from [get_registers {*u_sys|u_dma|ix[*] *u_sys|u_dma|xstep_c[*] *u_sys|u_dma|bpp_c[*]}] \
-  -through $dma_scaled_arg_nets \
-  -to [get_registers {*u_sys|u_dma|*}]
-
-# Scaled look-ahead address only: o_r/bpp_c -> sc_next_o_w -> src_state_addr_r.
-# S_RPGAP provides a full intervening edge after S_RPAPP; drawn pixels have
-# S_PIX (plus any source wait) between S_WR updates; and clipped S_PIX updates
-# are separated by clip_gap. Thus every sensitizable path through
-# sc_next_o_w has >=2 cycles. The ordinary current-address ROWCHK/ROWPREP path
-# does not pass through this kept net and remains a normal single-cycle path.
-set dma_scaled_next_o_nets [get_nets -no_duplicates {*u_sys|u_dma|sc_next_o_w*}]
-set_multicycle_path -setup -end 2 \
-  -from [get_registers {*u_sys|u_dma|o_r[*] *u_sys|u_dma|bpp_c[*]}] \
-  -through $dma_scaled_next_o_nets \
-  -to [get_registers {*u_sys|u_dma|src_state_addr_r[*]}]
-set_multicycle_path -hold -end 1 \
-  -from [get_registers {*u_sys|u_dma|o_r[*] *u_sys|u_dma|bpp_c[*]}] \
-  -through $dma_scaled_next_o_nets \
-  -to [get_registers {*u_sys|u_dma|src_state_addr_r[*]}]
+# DMA scaled-pixel timing is structural now: S_PIX registers dx_w*bpp_c in
+# scale_advance_r, then S_WR (or the second half of clip_gap) applies the
+# registered term to o_r and the following source address. The former
+# ix/xstep_c -> multiply -> add -> cache-address multicycle exceptions are
+# intentionally gone; both pipeline stages must close as ordinary one-cycle
+# paths at every timing corner.
 
 # DMA blitter setup clipping: regf (WIDTH/HEIGHT/XSTART/YSTART/...) -> width_f/height1
 # -> the S_SETUP state decision + width_c/height_c latch (~12 ns). The CPU programs the

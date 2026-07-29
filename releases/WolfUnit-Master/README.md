@@ -2,7 +2,7 @@
 
 This package uses one FPGA core:
 
-- `Arcade-WolfUnit.rbf`
+- `Arcade-WolfUnit-CRT-PVM-QDIAG.rbf`
 
 Every MRA sends a one-byte game profile to that same RBF before loading its
 program, graphics, and DCS sound ROMs.
@@ -59,7 +59,7 @@ two-player and three-player profiles.
 
 ## Install
 
-1. Copy `Arcade-WolfUnit.rbf` to `/media/fat/_Arcade/cores/`.
+1. Copy `Arcade-WolfUnit-CRT-PVM-QDIAG.rbf` to `/media/fat/_Arcade/cores/`.
 2. Copy the seven `.mra` files to `/media/fat/_Arcade/`.
 3. Copy the seven files from `nvram/` to `/media/fat/config/nvram/`.
    Create `config/nvram` if it does not already exist.
@@ -75,8 +75,9 @@ confirm that this is the game's CMOS-backed cabinet volume slider, not an FPGA
 or PCM gain. The same files subsequently retain settings, audits, unlocks, and
 high scores through the MRA index-4 save bridge.
 
-Autosave occurs when the OSD is opened after CMOS has changed. The OSD also
-offers explicit Save NVRAM and Clear NVRAM actions.
+Autosave occurs on either OSD edge after CMOS has changed, so a volume change
+made while the menu is open is saved when the menu closes. The OSD also offers
+explicit Save NVRAM and Clear NVRAM actions.
 
 The optional MiSTer RTC battery is not involved in this save path; it keeps
 wall-clock time only. Wolf CMOS data is persisted to the SD card in
@@ -84,12 +85,12 @@ wall-clock time only. Wolf CMOS data is persisted to the SD card in
 
 ## Build validation
 
-`Arcade-WolfUnit.rbf` is 4,151,848 bytes with SHA-256
-`A18E4E3BAC4CE5FB2ABA690A5DF2CB0F8B3C06D15F028EADCC7835BEAEF79823`.
+`Arcade-WolfUnit-CRT-PVM-QDIAG.rbf` is 4,190,256 bytes with SHA-256
+`9E156B9409B07003824FF1F61172598FEC978CE1806630A8FFC4184C3EF862D6`.
 
 All four Quartus timing corners report positive setup, hold, recovery, and
-removal margins; the worst setup margin is +0.211 ns and the worst hold margin
-is +0.113 ns. The project retains its inherited "design not fully constrained"
+removal margins; the worst setup margin is +0.277 ns and the worst hold margin
+is +0.097 ns. The project retains its inherited "design not fully constrained"
 advisory, so these figures describe every timing domain reported by the
 existing project constraints rather than claiming that advisory was removed.
 
