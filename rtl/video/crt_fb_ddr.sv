@@ -265,7 +265,10 @@ module crt_fb_ddr #(
     // every other beat because the agent can consume faster than that pipe).
     wire [10:0] wline_fetch_addr =
         wline_raddr + (a_wnext ? 11'd1 : 11'd0);
-    always_ff @(posedge clk) wbeat_q <= wline[wline_fetch_addr];
+    always_ff @(posedge clk) begin
+        if (rst) wbeat_q <= '0;
+        else     wbeat_q <= wline[wline_fetch_addr];
+    end
 
     // The agent sees a REGISTER, so its FWFT contract is unchanged.
     wire [63:0] a_wdata = wbeat_q;
@@ -286,7 +289,7 @@ module crt_fb_ddr #(
     always_ff @(posedge clk) begin
         if (rst) begin
             a_wr_req <= 1'b0; a_rd_req <= 1'b0; a_addr <= '0; a_burst <= 8'd1;
-            line_taken <= 1'b0; wr_arm <= 2'd0; wline_raddr <= '0; wbeat_q <= '0;
+            line_taken <= 1'b0; wr_arm <= 2'd0; wline_raddr <= '0;
             wbeat <= '0; rd_pending <= 1'b0; rd_active <= 1'b0; fill_x <= '0;
             rframe <= 1'b1; rd_frame <= 1'b1;
             line_ready <= 1'b0; dbg_rd_lines <= '0; dbg_late_lines <= '0;

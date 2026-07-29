@@ -5,8 +5,25 @@ This supersedes `HANDOFF-2026-07-28-B-crt-bram.md` for CRT work only. Read
 Wolf-wide do-not-repeat list.
 
 **Status: the licence-free gates are green. The next useful fact can only come
-from Quartus map/fit. No Quartus stage has been started and no box or queue has
-been claimed.**
+from Quartus map/fit. The first queued map attempt failed fast on a synthesis-
+only multiple driver, produced no RBF, released the box, and is fixed below.**
+
+## First queued map attempt
+
+Commit `82acb52` reached Quartus map on 2026-07-28 and stopped after 40 seconds:
+
+```
+Error (10028): Can't resolve multiple constant drivers for net "wbeat_q[...]"
+Error (10029): Constant driver at smashtv_core.v(...)
+Error (12152): Can't elaborate ... crt_fb_ddr:u_crt_fb
+```
+
+Cause: the registered `wline` read owned `wbeat_q`, but the sequencer reset
+block still assigned the same register. Icarus accepted the two `always_ff`
+drivers; Quartus correctly rejected them. The fix moved reset into the RAM-read
+block and removed the sequencer assignment, restoring a single owner. All
+licence-free gates and the generated production wrapper pass again. No RBF was
+created or copied.
 
 ## What changed
 
