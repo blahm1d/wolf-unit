@@ -1,13 +1,14 @@
-# HANDOFF C — CRT/PVM RTL complete; Quartus measurement required
+# HANDOFF C — CRT/PVM release built and timing clean
 
 This supersedes `HANDOFF-2026-07-28-B-crt-bram.md` for CRT work only. Read
 `HANDOFF-2026-07-28-wolf-and-crt.md` for the shared-box protocol and the
 Wolf-wide do-not-repeat list.
 
-**Status: the licence-free gates are green. Two queued Quartus measurements
-produced no RBF and released/dequeued normally. The second proved the remaining
-blocker is RAM inference, not the retimer's logic cost. The RAM shape has now
-been rewritten; verify it with map-only before spending another fit.**
+**Status: complete. The licence-free gates are green, both CRT line stores
+infer as M10K, the fitter uses 33,080/41,910 ALMs (79%), all timing corners
+pass, and a fresh verified RBF was assembled from commit `7c6408d`. The release
+also contains the DCS startup de-click fix and NVRAM persistence for volume
+changes made while the OSD is open.**
 
 ## First queued map attempt
 
@@ -54,6 +55,48 @@ The next revision makes both storage structures match the Quartus template:
 All pixel-identity, frame-fencing, timing, geometry, DDR-gap, and queue gates
 pass after this structural rewrite.
 
+## Final queued builds
+
+Commit `852c246` was the first full build after the RAM rewrite. Map and fit
+passed at 32,836/41,910 ALMs (78%), but the timing gate found one stock MiSTer
+scaler failure:
+
+```
+Slow 1100mV -40C setup: -0.145 ns, TNS -1.132 ns
+from: ascal|o_v_poly_t.g1[17]
+to:   ascal|o_v_poly_pix.g[0]
+```
+
+The core clock passed at +0.880 ns. A queued read-only TimeQuest report proved
+the failure was the stock `ascal` polyphase final adder in the HDMI domain, not
+the CRT, DCS, NVRAM, or Wolf core logic. The timing gate refused assembly, so
+that run produced no RBF.
+
+Commit `7c6408d` changed only the fitter seed from 5 to 6. No clock constraint,
+exception, RTL, or target was relaxed. The second full build passed:
+
+```
+Fitter: 33,080 / 41,910 ALMs (79%)
+Registers: 29,771
+Block memory: 3,094,100 / 5,662,720 bits (55%)
+RAM blocks: 406 / 553 (73%)
+
+Worst setup slack by corner: +0.567, +0.277, +3.278, +3.764 ns
+Worst hold slack by corner:  +0.203, +0.108, +0.130, +0.097 ns
+Worst recovery: +3.596 ns
+Worst removal:  +0.510 ns
+Worst minimum pulse width: +1.122 ns
+```
+
+Map hierarchy is now real and small:
+
+```
+crt_fb_ddr: 220 ALUTs, 311 registers, 22,400 memory bits
+crt_retime: 232 ALUTs, 164 registers
+wline:      M10K simple dual port, 200x64 = 12,800 bits
+lbuf:       M10K simple dual port, 200x48 =  9,600 bits
+```
+
 ## What changed
 
 - `crt_fb_ddr.wline` now has a single registered M10K read/FWFT head. The old
@@ -82,6 +125,22 @@ pass after this structural rewrite.
 - `tools/prebuild_check.sh` now validates the exact synthesis source list and
   binds the Quartus-native wrapper to the sv2v-generated core. It no longer
   calls the stale Questa/golden-tree elaboration script.
+
+## Sound-pop and volume-persistence release scope
+
+- Commit `d3e2909` is an ancestor of the release commit. Its DCS startup
+  envelope advances on the first 1024 audible samples, rather than expiring
+  during silent DSP boot. The deterministic startup-ramp and host-reset fade
+  gates pass.
+- Commit `852c246` makes autosave observe both OSD edges. The existing opening
+  edge still saves CMOS dirtied during play; the closing edge saves volume
+  changes made through the OSD after its opening edge has already passed.
+- `sim/run_wolf_nvram.sh` now covers the exact sequence: open OSD, accept the
+  existing upload, adjust volume so the game dirties CMOS, close OSD, and
+  require a second index-4 NVRAM upload request.
+- `sim/run_wolf_dcs_boot_samples.sh` remains observational and invalid in this
+  environment because the firmware model produced no PCM samples. It is not
+  cited as proof.
 
 ## Motaro/MK3 measurement, not a claimed fix
 
@@ -117,6 +176,9 @@ sim/run_crt_ddr_retime_e2e.sh
 
 sim/run_wolf_dma_queue_overflow.sh
 sim/run_wolf_dma_normal_queue_wrap.sh
+sim/run_wolf_nvram.sh
+sim/run_wolf_dcs_startup_ramp.sh
+sim/run_wolf_dcs_host_reset_fade.sh
 
 SV2V_EXTRA="-DCRT_RETIME=1 -DUSE_DDR3_GFX=1 -DUSE_DDR3_VRAM=1 -DDIAG_QUEUE=1"
 quartus/build_sv2v.sh
@@ -126,32 +188,25 @@ sim/elab_synth_top.sh
 The only elaboration warning is pre-existing:
 `wolf_video_top.active_row0_diag` expects 19 bits and receives 18.
 
-## Next action: Quartus build boundary
+## Final artifact
 
-Before claiming the box, run:
+Built from clean commit `7c6408de386ab94d88c3399968fb6a338b36a61f`
+with:
 
-```bash
-bash tools/prebuild_check.sh \
-  'CRT_RETIME=1,USE_DDR3_GFX=1,USE_DDR3_VRAM=1,DIAG_QUEUE=1' \
-  Arcade-WolfUnit-CRT-PVM-QDIAG
+```
+CRT_RETIME=1,USE_DDR3_GFX=1,USE_DDR3_VRAM=1,DIAG_QUEUE=1
 ```
 
-After answering its ASK items and following the shared-box claim protocol, the
-measurement build is:
+Artifact:
 
-```bash
-bash quartus/build_hw.sh \
-  'CRT_RETIME=1,USE_DDR3_GFX=1,USE_DDR3_VRAM=1,DIAG_QUEUE=1' \
-  Arcade-WolfUnit-CRT-PVM-QDIAG
+```
+releases/Arcade-WolfUnit-CRT-PVM-QDIAG.rbf
+size:   4,190,256 bytes
+sha256: 9e156b9409b07003824ff1f61172598fec978ce1806630a8ffc4184c3ef862d6
 ```
 
-Do not call the feature complete from simulation. The fit must prove:
+`quartus/verify_rbf.sh` reports `VERDICT: FRESH`: the RBF is newer than both
+the successful fit and assembler logs, and the assembler reports zero errors.
+The FIFO ticket and lock were released normally after Quartus exited.
 
-1. `wline` inferred M10K RAM instead of 12,800 flip-flops.
-2. ALMs fell materially from the failed 41,483/41,910 (99%) fit.
-3. `crt_retime` has real fitted hierarchy/logic, not declaration-only map hits.
-4. Block-memory growth is consistent with only the staging and display line
-   buffers (roughly 25.6 Kbits total payload), not a full on-chip frame.
-5. Timing passes the existing gate; a timing failure must produce no RBF.
-
-Golden tree and existing release images remain untouched.
+Golden tree and all pre-existing release images remain untouched.
