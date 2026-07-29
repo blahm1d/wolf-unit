@@ -138,12 +138,12 @@ wall-clock time only. Wolf CMOS data is persisted to the SD card in
 ## Build validation
 
 The production RBF was built successfully on 2026-07-29 from source commit
-`be5e1b34ae35f5b7cdc49fac853ca7f7cf776c2b` using placement seed 4:
+`9585f80cb380050df3696d4f12825288dabd9c22` using placement seed 4:
 
 ```
 Arcade-WolfUnit-CRT-Adjust.rbf
-size:   4,161,256 bytes
-sha256: bd5e9eeb99c75d7a0dbb2941b5d32ca5c858d6c1940189c539b247bed30878b9
+size:   4,182,548 bytes
+sha256: 4b3948d5d5616f1b55c6c1f08fa8a7d31c6a191fa389e8834127a9b16ffcf767
 ```
 
 The exact production configuration was:
@@ -163,16 +163,16 @@ reported setup, hold, recovery, removal, and minimum-pulse margin is positive:
 
 | Corner | Setup | Hold | Recovery | Removal | Min pulse |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Slow 1100 mV, 100 C | +0.250 ns | +0.244 ns | +3.700 ns | +0.692 ns | +1.122 ns |
-| Slow 1100 mV, -40 C | +0.025 ns | +0.133 ns | +3.874 ns | +0.661 ns | +1.122 ns |
-| Fast 1100 mV, 100 C | +3.162 ns | +0.131 ns | +4.922 ns | +0.348 ns | +1.122 ns |
-| Fast 1100 mV, -40 C | +3.603 ns | +0.087 ns | +5.215 ns | +0.296 ns | +1.122 ns |
+| Slow 1100 mV, 100 C | +0.126 ns | +0.242 ns | +3.388 ns | +1.006 ns | +1.122 ns |
+| Slow 1100 mV, -40 C | +0.120 ns | +0.122 ns | +3.530 ns | +0.909 ns | +1.122 ns |
+| Fast 1100 mV, 100 C | +2.820 ns | +0.130 ns | +4.768 ns | +0.558 ns | +1.122 ns |
+| Fast 1100 mV, -40 C | +3.350 ns | +0.112 ns | +5.080 ns | +0.448 ns | +1.122 ns |
 
 The corrected image reused the already-qualified seed-4 production
 configuration. Its hard timing gate found no negative slack or unmet
 requirement before allowing assembly.
 
-Fitter use is 32,940/41,910 ALMs (79%), 29,422 registers,
+Fitter use is 32,507/41,910 ALMs (78%), 29,350 registers,
 3,194,580/5,662,720 block-memory bits (56%), 417/553 M10K blocks (75%),
 52/112 DSP blocks (46%), and 3/6 PLLs (50%). The CRT Adjust 1024x24 line
 buffer is implemented in three physical M10Ks, not flip-flops.
