@@ -48,6 +48,14 @@ the first non-zero program sample arrives. After that envelope the path is an
 exact full-gain bypass. This targets the amplifier-like pop that occurred
 before game audio came online, rather than modifying the sound program.
 
+The DCS board reset also fully quiesces SPORT1 playback. A reset now aborts
+either boot or live ADSP execution, clears the circular-buffer size, increment,
+register selection, due flag, and live SPORT1/system-control shadows, and
+discards any pending DAC slot before rebooting sound bank 0. This prevents a
+stale circular buffer from resuming as the high-pitched tone reported after a
+player death and restart. The existing sample-cadenced reset fade is retained,
+so the correction does not reintroduce the amplifier pop.
+
 The game profiles were checked against the original Midway sources and current
 MAME implementation:
 
@@ -118,12 +126,12 @@ wall-clock time only. Wolf CMOS data is persisted to the SD card in
 ## Build validation
 
 The production RBF was built successfully on 2026-07-29 from source commit
-`0ca9acbd84088873f66299dd215f59ae1d7f094c` using placement seed 4:
+`be5e1b34ae35f5b7cdc49fac853ca7f7cf776c2b` using placement seed 4:
 
 ```
 Arcade-WolfUnit-CRT-Adjust.rbf
-size:   4,118,532 bytes
-sha256: 670605c0d0b25f514f46359d05b0cb613c7523d37db1c0dfd4c12b65e6290ff2
+size:   4,161,256 bytes
+sha256: bd5e9eeb99c75d7a0dbb2941b5d32ca5c858d6c1940189c539b247bed30878b9
 ```
 
 The exact production configuration was:
@@ -143,16 +151,16 @@ reported setup, hold, recovery, removal, and minimum-pulse margin is positive:
 
 | Corner | Setup | Hold | Recovery | Removal | Min pulse |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Slow 1100 mV, 100 C | +0.444 ns | +0.243 ns | +3.896 ns | +0.921 ns | +1.122 ns |
-| Slow 1100 mV, -40 C | +0.280 ns | +0.143 ns | +4.041 ns | +0.901 ns | +1.122 ns |
-| Fast 1100 mV, 100 C | +3.365 ns | +0.129 ns | +5.008 ns | +0.509 ns | +1.122 ns |
-| Fast 1100 mV, -40 C | +3.658 ns | +0.109 ns | +5.291 ns | +0.441 ns | +1.122 ns |
+| Slow 1100 mV, 100 C | +0.250 ns | +0.244 ns | +3.700 ns | +0.692 ns | +1.122 ns |
+| Slow 1100 mV, -40 C | +0.025 ns | +0.133 ns | +3.874 ns | +0.661 ns | +1.122 ns |
+| Fast 1100 mV, 100 C | +3.162 ns | +0.131 ns | +4.922 ns | +0.348 ns | +1.122 ns |
+| Fast 1100 mV, -40 C | +3.603 ns | +0.087 ns | +5.215 ns | +0.296 ns | +1.122 ns |
 
-The hard timing gate rejected seed 6 at -0.012 ns and seed 5 at -0.140 ns
-before assembly. Seed 4 closed without changing RTL, clocks, constraints, or
-exceptions.
+The corrected image reused the already-qualified seed-4 production
+configuration. Its hard timing gate found no negative slack or unmet
+requirement before allowing assembly.
 
-Fitter use is 32,262/41,910 ALMs (77%), 29,237 registers,
+Fitter use is 32,940/41,910 ALMs (79%), 29,422 registers,
 3,194,580/5,662,720 block-memory bits (56%), 417/553 M10K blocks (75%),
 52/112 DSP blocks (46%), and 3/6 PLLs (50%). The CRT Adjust 1024x24 line
 buffer is implemented in three physical M10Ks, not flip-flops.
@@ -163,7 +171,8 @@ copy beside the seven MRAs are byte-identical and have the SHA-256 shown above.
 Regression coverage includes all seven control/DIP profiles, exact game boot
 traces, PIC protocols, WWF I/O shuffle, full-image NVRAM save/restore,
 checksum-valid full-volume seeds, 203 DMA cases,
-scaled timeout/cadence behavior, real-ROM silent-boot measurement, final-pin
+scaled timeout/cadence behavior, real-ROM silent-boot measurement,
+state-independent DCS reset with stale-SPORT1 mutation coverage, final-pin
 signed-zero startup guarding and exact full-gain bypass, two-frame SRT
-liveness, real graphics-download RTL, and a paced byte-exact 20 MiB graphics
-transfer.
+liveness, real graphics-download RTL, and the previously qualified paced
+byte-exact 20 MiB graphics transfer.
