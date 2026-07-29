@@ -9,9 +9,21 @@ CORE="$ROOT/rtl/tms34010"
 RUN_DIR="$ROOT/sim/build/game_profiles/ase"
 NBAMAX_ZIP="${NBAMAX_ZIP:-D:/deck/fpga/nba maximum hangtime/nbamht.zip}"
 NBAMAX_TRACE="${NBAMAX_TRACE:-$ROOT/sim/build/wolf_profile_mame_boot.tr}"
+PROFILE_ROM_DIR="${WOLF_PROFILE_ROM_DIR:-$ROOT/sim/build/game_profiles/roms}"
 
 mkdir -p "$RUN_DIR"
 cd "$ROOT/sim"
+
+for profile in openice wwfmania mk3; do
+  u54="$PROFILE_ROM_DIR/$profile/u54.bin"
+  u63="$PROFILE_ROM_DIR/$profile/u63.bin"
+  [ -f "$u54" ] && [ -f "$u63" ] || {
+    echo "missing exact-ROM boot lanes: $u54 / $u63" >&2
+    exit 2
+  }
+  python make_maindata_hex.py \
+    "$u54" "$u63" "$ROOT/sim/build/game_profiles/${profile}_maindata.hex"
+done
 
 python prepare_nbamax_boot.py \
   "$NBAMAX_ZIP" "$NBAMAX_TRACE" "$ROOT/sim/build/game_profiles"

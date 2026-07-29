@@ -117,6 +117,15 @@ module tb_wolf_cmos_persistence;
       $fatal(1, "armed CMOS write failed: data=%04h pulses=%0d",
              rd[15:0], dirty_pulses);
 
+    // Cabinet code may periodically rewrite an unchanged bookkeeping value.
+    // That is not a dirty event and must not start another MiSTer autosave.
+    bus_write(32'h01480000, 32'h00000000);
+    bus_write(CMOS_WORD_10, 32'h00001234);
+    bus_read(CMOS_WORD_10, rd);
+    if (rd[15:0] !== 16'h1234 || dirty_pulses != 1)
+      $fatal(1, "unchanged CMOS rewrite generated another dirty pulse: pulses=%0d",
+             dirty_pulses);
+
     bus_write(CMOS_WORD_10, 32'h0000BEEF);
     bus_read(CMOS_WORD_10, rd);
     if (rd[15:0] !== 16'h1234 || dirty_pulses != 1)

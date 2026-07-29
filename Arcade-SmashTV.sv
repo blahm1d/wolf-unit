@@ -182,8 +182,11 @@ localparam CONF_STR = {
 	"O2,DCS Test Audio,DCS,Tone;",
 	`endif
 	"O46,Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
-	`ifdef CRT_RETIME
-	"OG,Video Timing,Native 54.7 Hz,PVM 59.9 Hz;",
+	`ifdef CRT_ADJUST
+	"P1O[16],CRT Adjust,Off,On;",
+	"H1P1O[21:17],CRT H-Size,0,-1,-2,-3,-4,-5,-6,-7,-8;",
+	"H1P1O[28:22],CRT H-Position,0,+1,+2,+3,+4,+5,+6,+7,+8,+9,+10,+11,+12,+13,+14,+15,+16,+17,+18,+19,+20,+21,+22,+23,+24,+25,+26,+27,+28,+29,+30,+31,+32,+33,+34,+35,+36,+37,+38,+39,+40,+41,+42,+43,+44,+45,+46,+47,+48,-4,-3,-2,-1;",
+	"H1P1O[33:29],CRT V-Shift,0,+1,+2,+3,+4,+5,+6,+7,+8,+9,+10,+11,+12,+13,+14,+15,-13,-12,-11,-10,-9,-8,-7,-6,-5,-4,-3,-2,-1;",
 	`endif
 	`ifndef WOLF_MASTER
 	`ifndef OPEN_ICE
@@ -259,7 +262,7 @@ always @(posedge clk_sys) cediv <= (cediv == 4'd9) ? 4'd0 : cediv + 4'd1;
 // HPS IO
 ////////////////////////////////////////////////////////////////////////////////
 wire  [1:0] buttons;
-wire [31:0] status;
+wire [127:0] status;
 wire        forced_scandoubler;
 wire [21:0] gamma_bus;
 wire        direct_video;
@@ -307,7 +310,11 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 
 	.buttons(buttons),
 	.status(status),
+	`ifdef CRT_ADJUST
+	.status_menumask({14'd0, ~status[16], direct_video}),
+	`else
 	.status_menumask(direct_video),
+	`endif
 	.forced_scandoubler(forced_scandoubler),
 	.gamma_bus(gamma_bus),
 	.direct_video(direct_video),
@@ -349,47 +356,6 @@ wire [15:0] dbg_gfx_srd, dbg_gfx_cgrd;
 wire dbg_dma_q_overflow;
 wire [8:0] dbg_dma_q_highwater;
 wire [7:0] ov_r, ov_g, ov_b; wire ov_hs, ov_vs, ov_hb, ov_vb, ov_de;
-`ifdef CRT_RETIME
-wire       pvm_enable = status[16];
-wire       crt_frame_ready;
-wire       pvm_active = pvm_enable && crt_frame_ready;
-wire [3:0] pvm_r, pvm_g, pvm_b;
-wire       pvm_hs, pvm_vs, pvm_hb, pvm_vb, pvm_de;
-wire       crt_line_req, crt_frame_start, crt_buf_sel, crt_line_ready, crt_rd_buf;
-wire [11:0] crt_line_num, crt_rd_x;
-wire [15:0] crt_rd_data;
-wire [15:0] dbg_crt_lines_late;
-
-// 8.000 MHz / 508 total pixels = 15.748 kHz horizontal.
-// 15.748 kHz / 263 total lines = 59.878 Hz progressive. The 240 active
-// lines leave 23 lines for vertical retrace, unlike native Wolf's 254/289
-// raster. The source remains at 54.707 Hz; only completed frames cross.
-crt_retime #(
-	.HACT(400), .VACT(254), .CDEPTH(4), .BUFFERS(2), .AUTO_SIZE(1'b1),
-	.OUT_HACT(400), .OUT_HFP(16), .OUT_HSYNC(38), .OUT_HBP(54),
-	.OUT_VACT(240), .OUT_VFP(3), .OUT_VSYNC(3), .OUT_VBP(17),
-	.OUT_HS_POL(1'b0), .OUT_VS_POL(1'b0), .FB_DDR(1'b1)
-) u_crt_retime (
-	.clk_in(clk_sys), .ce_in(ce_pix), .rst_in(reset),
-	.r_in(r[7:4]), .g_in(g[7:4]), .b_in(b[7:4]),
-	.de_in(de), .hs_in(hsync), .vs_in(vsync),
-	.clk_out(clk_sys), .ce_out(ce_pix), .rst_out(reset),
-	// Stay on the native raster until one complete source frame is resident;
-	// this prevents uninitialized DDR contents flashing during a runtime switch.
-	.bypass(~pvm_active),
-	.scale_h(3'd1), .scale_v(3'd1),
-	.crop_x(12'd0), .crop_y(12'd7), .pos_h(12'sd0), .pos_v(12'sd0),
-	.r_out(pvm_r), .g_out(pvm_g), .b_out(pvm_b), .de_out(pvm_de),
-	.hs_out(pvm_hs), .vs_out(pvm_vs), .hb_out(pvm_hb), .vb_out(pvm_vb),
-	.lb_line_req(crt_line_req), .lb_frame_start(crt_frame_start),
-	.lb_line_num(crt_line_num), .lb_buf_sel(crt_buf_sel),
-	.lb_line_ready(crt_line_ready), .lb_rd_x(crt_rd_x),
-	.lb_rd_buf(crt_rd_buf), .lb_rd_data(crt_rd_data),
-	.dbg_frames_written(), .dbg_frames_shown(),
-	.dbg_frames_repeated(), .dbg_frames_dropped(),
-	.dbg_lines_late(dbg_crt_lines_late)
-);
-`endif
 
 // arcade_video source: the boot overlay under +define+DIAG_BOOT, else the real core.
 // DIAG_GFX (the gfx-download audit rows) rides the same overlay — auto-enable it.
@@ -413,8 +379,7 @@ crt_retime #(
   `endif
 `endif
 // DIAG_QUEUE exposes the exact normal-DMA queue high-water mark and sticky
-// overflow state on the cabinet overlay. With CRT_RETIME it also shows the
-// number of output lines that missed their fetch deadline.
+// overflow state on the cabinet overlay.
 `ifdef DIAG_QUEUE
   `ifndef DIAG_BOOT
     `define DIAG_BOOT
@@ -471,24 +436,48 @@ wire       av_hs = ov_hs, av_vs = ov_vs, av_hb = ov_hb, av_vb = ov_vb;
 `elsif DIAG_GEOM
 wire [7:0] av_r = ov_r, av_g = ov_g, av_b = ov_b;
 wire       av_hs = ov_hs, av_vs = ov_vs, av_hb = ov_hb, av_vb = ov_vb;
-`elsif CRT_RETIME
-wire [7:0] av_r = {pvm_r,pvm_r}, av_g = {pvm_g,pvm_g}, av_b = {pvm_b,pvm_b};
-wire       av_hs = pvm_hs, av_vs = pvm_vs, av_hb = pvm_hb, av_vb = pvm_vb;
 `else
 wire [7:0] av_r = r, av_g = g, av_b = b;
 wire       av_hs = hsync, av_vs = vsync, av_hb = hblank, av_vb = vblank;
 `endif
 `endif
 
+`ifdef CRT_ADJUST
+wire [7:0] crt_r, crt_g, crt_b;
+wire       crt_hs, crt_vs, crt_hb, crt_vb, crt_ce;
+wolf_crt_adjust u_wolf_crt_adjust (
+	.clk(clk_sys), .ce_pix(ce_pix),
+	.active_in(status[16]),
+	.hsize_code(status[21:17]),
+	.hpos_code(status[28:22]),
+	.vshift_code(status[33:29]),
+	.r_in(av_r), .g_in(av_g), .b_in(av_b),
+	.hs_in(av_hs), .vs_in(av_vs), .hb_in(av_hb), .vb_in(av_vb),
+	.ce_pix_out(crt_ce),
+	.r_out(crt_r), .g_out(crt_g), .b_out(crt_b),
+	.hs_out(crt_hs), .vs_out(crt_vs), .hb_out(crt_hb), .vb_out(crt_vb)
+);
+
+wire [7:0] video_r = crt_r, video_g = crt_g, video_b = crt_b;
+wire       video_hs = crt_hs, video_vs = crt_vs;
+wire       video_hb = crt_hb, video_vb = crt_vb;
+wire       video_ce = crt_ce;
+`else
+wire [7:0] video_r = av_r, video_g = av_g, video_b = av_b;
+wire       video_hs = av_hs, video_vs = av_vs;
+wire       video_hb = av_hb, video_vb = av_vb;
+wire       video_ce = ce_pix;
+`endif
+
 arcade_video #(.WIDTH(512), .DW(24)) arcade_video
 (
 	.clk_video(clk_sys),
-	.ce_pix(ce_pix),
-	.RGB_in({av_r, av_g, av_b}),
-	.HBlank(av_hb),
-	.VBlank(av_vb),
-	.HSync(av_hs),
-	.VSync(av_vs),
+	.ce_pix(video_ce),
+	.RGB_in({video_r, video_g, video_b}),
+	.HBlank(video_hb),
+	.VBlank(video_vb),
+	.HSync(video_hs),
+	.VSync(video_vs),
 
 	.CLK_VIDEO(CLK_VIDEO),
 	.CE_PIXEL(CE_PIXEL),
@@ -1097,6 +1086,8 @@ localparam bit GAME_PIC_STATUS_DELAY = 1'b0;
 // including NBA Hangtime, Rampage, and UMK3.
 localparam bit GAME_PIC_STATUS_DELAY = 1'b1;
 `endif
+wire signed [15:0] wolf_audio_l_raw;
+wire signed [15:0] wolf_audio_r_raw;
 wolf_top #(
 	.ROM_HEX(""),
 	.PIC_RESPONSE_BYTES(GAME_PIC_RESPONSE),
@@ -1153,13 +1144,6 @@ wolf_top #(
 	.dbg_gfx_cgrd(dbg_gfx_cgrd),
 	.dbg_dma_q_overflow(dbg_dma_q_overflow),
 	.dbg_dma_q_highwater(dbg_dma_q_highwater),
-`ifdef CRT_RETIME
-	.crt_enable(pvm_enable), .crt_frame_ready(crt_frame_ready),
-	.crt_line_req(crt_line_req), .crt_frame_start(crt_frame_start),
-	.crt_line_num(crt_line_num), .crt_buf_sel(crt_buf_sel),
-	.crt_line_ready(crt_line_ready), .crt_rd_x(crt_rd_x),
-	.crt_rd_buf(crt_rd_buf), .crt_rd_data(crt_rd_data),
-`endif
 
 	.SDRAM_DQ(SDRAM_DQ),
 	.SDRAM_A(SDRAM_A),
@@ -1185,7 +1169,7 @@ wolf_top #(
 	.vid_r(r), .vid_g(g), .vid_b(b),
 	.hsync(hsync), .vsync(vsync), .hblank(hblank), .vblank(vblank), .de(de),
 
-	.audio_l(AUDIO_L), .audio_r(AUDIO_R),
+	.audio_l(wolf_audio_l_raw), .audio_r(wolf_audio_r_raw),
 
 	.pc_dbg(dbg_pc), .illegal_dbg(dbg_illegal),
 	.dbg_core_rst(dbg_core_rst), .dbg_sdram_ready(dbg_sdram_ready), .dbg_unp_done(dbg_unp_done),
@@ -1194,6 +1178,18 @@ wolf_top #(
 	.dbg_derailed(dbg_derailed), .dbg_culprit_pc(dbg_culprit_pc),
 	.dbg_culprit_instr(dbg_culprit_instr), .dbg_derail_pc(dbg_derail_pc),
 	.dbg_iol_drop(dbg_iol_drop), .dbg_iol_wrs(dbg_iol_wrs)
+);
+
+// Final physical-boundary guard. Declaration initializers force both MiSTer
+// PCM pins to signed zero from FPGA configuration onward. The release ramp
+// starts on the first real non-zero DCS sample, not during the silent boot.
+wolf_audio_guard u_wolf_audio_guard (
+	.clk(clk_sys),
+	.hold_zero(reset | dbg_core_rst | dcs_download | ~dcs_fifo_idle),
+	.audio_l_in(wolf_audio_l_raw),
+	.audio_r_in(wolf_audio_r_raw),
+	.audio_l_out(AUDIO_L),
+	.audio_r_out(AUDIO_R)
 );
 
 // ---- boot-instrument overlay (+define+DIAG_BOOT): paints the real core's boot state ----
@@ -1229,12 +1225,7 @@ smashtv_diag2_overlay u_diag2 (
 `elsif DIAG_QUEUE
 	// row2 = exact queue high-water mark (low 9 bits).
 	.culprit_instr({7'd0, dbg_dma_q_highwater}),
-`ifdef CRT_RETIME
-	// row3 = CRT output lines that missed their DDR fetch deadline.
-	.derail_pc({16'd0, dbg_crt_lines_late}),
-`else
 	.derail_pc(32'd0),
-`endif
 `elsif DIAG_FLIP
 	// FLIP-race: row2 = {13'd0, raced_sticky, busy_ever, blit_busy_now};
 	//   row3 = busy_total (free-running blit_busy-high cycle count; 00000000 = blit_busy STUCK LOW).
@@ -1250,15 +1241,8 @@ smashtv_diag2_overlay u_diag2 (
 	.culprit_instr(dbg_iol_wrs[19:4]), .derail_pc(dl_diag),
 `endif
 	// game video in -> overlay COMPOSITES (diag in top-left quadrant, game shows elsewhere)
-`ifdef CRT_RETIME
-	// Composite onto the selected native/PVM stream so DIAG_QUEUE can measure
-	// the CRT bandwidth and still be read from a PVM.
-	.g_r({pvm_r,pvm_r}), .g_g({pvm_g,pvm_g}), .g_b({pvm_b,pvm_b}),
-	.g_hs(pvm_hs), .g_vs(pvm_vs), .g_hb(pvm_hb), .g_vb(pvm_vb), .g_de(pvm_de),
-`else
 	.g_r(r), .g_g(g), .g_b(b),
 	.g_hs(hsync), .g_vs(vsync), .g_hb(hblank), .g_vb(vblank), .g_de(de),
-`endif
 	.vid_r(ov_r), .vid_g(ov_g), .vid_b(ov_b),
 	.hsync(ov_hs), .vsync(ov_vs), .hblank(ov_hb), .vblank(ov_vb), .de(ov_de));
 `elsif DIAG_GEOM

@@ -801,6 +801,15 @@ module wolf_mem
     hwin_q  <= hwin;                              // valid from M_HFIN (rd* captured by M_HR2)
   end
   wire  [47:0] hmerged2 = (hwin_q & ~smask_q) | (wsh_q & smask_q);
+  // Cabinet code can periodically rewrite unchanged bookkeeping words. Only
+  // actual bit changes should dirty the persistent image; otherwise the
+  // autosave bridge repeatedly asks MiSTer to save identical data.
+  wire hw_cmos_data_changed =
+      (hval[0] && (hmerged2[15:0] != hwin_q[15:0])) ||
+      ((lastb >= 6'd16) && hval[1] &&
+       (hmerged2[31:16] != hwin_q[31:16])) ||
+      ((lastb >= 6'd32) && hval[2] &&
+       (hmerged2[47:32] != hwin_q[47:32]));
 
   // shared engine ports (routed to the active array by hsel below).
   logic [17:0] eng_aa, eng_ba;  logic eng_awe, eng_bwe;  logic [15:0] eng_awd, eng_bwd;
@@ -1476,7 +1485,13 @@ module wolf_mem
                   if (lastb >= 6'd16 && (wrel+1) < CMOSW) nvram[wrel + 1] <= merged_s[31:16];
                   if (lastb >= 6'd32 && (wrel+2) < CMOSW) nvram[wrel + 2] <= merged_s[47:32];
                   cmos_we <= 1'b0;                       // one-shot consumed
-                  nvram_cpu_write <= 1'b1;
+                  if (((wrel < CMOSW) &&
+                       (nvram[wrel] != merged_s[15:0])) ||
+                      ((lastb >= 6'd16) && ((wrel+1) < CMOSW) &&
+                       (nvram[wrel + 1] != merged_s[31:16])) ||
+                      ((lastb >= 6'd32) && ((wrel+2) < CMOSW) &&
+                       (nvram[wrel + 2] != merged_s[47:32])))
+                    nvram_cpu_write <= 1'b1;
                 end
               end
 `endif
@@ -1622,7 +1637,8 @@ module wolf_mem
               state <= M_HW2;         // need a 3rd write (only 2 ports)
             end else begin
               if (region == R_CMOS) begin
-                if (hw_cmos_write_ok) nvram_cpu_write <= 1'b1;
+                if (hw_cmos_write_ok && hw_cmos_data_changed)
+                  nvram_cpu_write <= 1'b1;
                 hw_cmos_write_ok <= 1'b0;
               end
               mem_ack <= 1'b1;
@@ -1636,7 +1652,8 @@ module wolf_mem
         end
         M_HW2: begin                  // 3rd-word write (eng_awe drives hidx2)
           if (region == R_CMOS) begin
-            if (hw_cmos_write_ok) nvram_cpu_write <= 1'b1;
+            if (hw_cmos_write_ok && hw_cmos_data_changed)
+              nvram_cpu_write <= 1'b1;
             hw_cmos_write_ok <= 1'b0;
           end
           mem_ack <= 1'b1;

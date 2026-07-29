@@ -17,15 +17,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/build_syn/smashtv_core.v"
 mkdir -p "$ROOT/build_syn"
 
-# The current CRT frame store is the fourth stage of the shipping
-# VRAM+GFX+DCS DDR tree. Fail here instead of producing undriven CRT ports from
-# a macro combination that cannot own the physical DDR master.
+# The cabinet proved the full-frame 59.9 Hz retimer unstable under Hangtime
+# traffic. It is retired: production keeps Wolf's native 54.707 Hz raster and
+# uses the line-buffer-only CRT_ADJUST stage at the core video boundary.
 if [[ " ${SV2V_EXTRA:-} " == *"-DCRT_RETIME"* ]]; then
-  [[ " ${SV2V_EXTRA:-} " == *"-DUSE_DDR3_GFX"* &&
-     " ${SV2V_EXTRA:-} " == *"-DUSE_DDR3_VRAM"* ]] || {
-    echo "FAIL: CRT_RETIME requires USE_DDR3_GFX and USE_DDR3_VRAM" >&2
-    exit 2
-  }
+  echo "FAIL: CRT_RETIME is retired; use CRT_ADJUST at native refresh" >&2
+  exit 2
 fi
 
 # SV set in dependency order: packages FIRST, then the (P0017+P0019) TMS34010 core, then
@@ -39,9 +36,11 @@ while IFS= read -r f; do SV+=("$f"); done \
 SV+=( "$ROOT/rtl/wolf/wolf_mem.sv" "$ROOT/rtl/wolf/wolf_dma.sv" "$ROOT/rtl/wolf/wolf_pic.sv" \
       "$ROOT/rtl/yunit/vram_sdram.sv" "$ROOT/rtl/yunit/vram_sdram_top.sv" "$ROOT/rtl/wolf/ram_sdram.sv" \
       "$ROOT/rtl/sdram/stv_vram_ddr_agent.sv" "$ROOT/rtl/sdram/stv_vram_ddr_top.sv" \
-      "$ROOT/rtl/sdram/wolf_gfx_ddr_top.sv" "$ROOT/rtl/sdram/wolf_dcs_ddr_top.sv" "$ROOT/rtl/sdram/wolf_ddr3_arb.sv" "$ROOT/rtl/video/crt_fb_ddr.sv" "$ROOT/rtl/video/crt_retime.sv" \
+      "$ROOT/rtl/sdram/wolf_gfx_ddr_top.sv" "$ROOT/rtl/sdram/wolf_dcs_ddr_top.sv" "$ROOT/rtl/sdram/wolf_ddr3_arb.sv" \
       "$ROOT/rtl/wolf/wolf_memsys.sv" "$ROOT/rtl/wolf/wolf_dcs_stub.sv" \
       "$ROOT/rtl/dcs/adsp2105.sv" "$ROOT/rtl/wolf/wolf_dcs_board.sv" \
+      "$ROOT/rtl/wolf/wolf_audio_guard.sv" "$ROOT/rtl/video/crt_adjust.sv" \
+      "$ROOT/rtl/video/wolf_crt_adjust.sv" \
       "$ROOT/rtl/wolf/wolf_video.sv" "$ROOT/rtl/yunit/yunit_scanline.sv" \
       "$ROOT/rtl/wolf/wolf_video_top.sv" "$ROOT/rtl/wolf/wolf_palram.sv" "$ROOT/rtl/wolf/wolf_video_post.sv" \
       "$ROOT/rtl/sdram/yunit_sdram_arb.sv" "$ROOT/rtl/sdram/sdram_stock.sv" "$ROOT/rtl/sdram/yunit_sdram_adapter.sv" \

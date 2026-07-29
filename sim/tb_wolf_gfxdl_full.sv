@@ -56,7 +56,9 @@ module tb_wolf_gfxdl_full;
   // ---- DUT chain: interleave -> FIFO -> gfx_ddr_top -> arb -> faithful DDR3 model ------
   logic [24:0] il_lin = '0;
   wire  [24:0] il_dest;
-  wolf_gfx_interleave u_il (.lin_addr(il_lin), .dest_addr(il_dest));
+  wolf_gfx_interleave u_il (
+    .mk3_layout_i(1'b0), .lin_addr(il_lin), .dest_addr(il_dest)
+  );
 
   logic        push = 0;
   logic [24:0] push_addr = '0;
@@ -67,6 +69,7 @@ module tb_wolf_gfxdl_full;
   wolf_gfxdl_fifo u_fifo (
     .clk(clk), .sdram_por(sdram_por),
     .push(push), .push_addr(push_addr), .push_data(push_data), .wait_o(wait_o),
+    .idle_o(),
     .dl_wr(dl_wr), .dl_addr(dl_addr), .dl_data(dl_data), .dl_ack(dl_ack),
     .dbg_pushes(dbg_pushes));
 
@@ -80,9 +83,10 @@ module tb_wolf_gfxdl_full;
   wire         b_busy;  wire [63:0] b_dout;  wire b_dout_ready;
   wolf_gfx_ddr_top #(.GFX_DDR_BASE(GFX_DDR_BASE)) u_gfx (
     .clk(clk), .rst(rst), .sdram_por(sdram_por),
-    .src_req(src_req), .src_addr(src_addr), .src_data(src_data), .src_ack(src_ack),
+    .src_req(src_req), .src_addr(src_addr), .src_active(1'b0), .src_stream(1'b0),
+    .src_data(src_data), .src_ack(src_ack), .dcs_safe(),
     .cg_req(cg_req), .cg_addr(cg_addr), .cg_data(cg_data), .cg_ack(cg_ack),
-    .dl_wr(dl_wr), .dl_addr(dl_addr), .dl_data(dl_data), .dl_ack(dl_ack),
+    .dl_wr(dl_wr), .dl_addr(dl_addr), .dl_data(dl_data), .dl_ack(dl_ack), .dl_idle(),
     .dbg_wbeats(dbg_wbeats), .dbg_srd(dbg_srd), .dbg_cgrd(dbg_cgrd),
     .ddram_addr(b_addr), .ddram_burstcnt(b_burstcnt),
     .ddram_rd(b_rd), .ddram_we(b_we), .ddram_din(b_din), .ddram_be(b_be),
@@ -92,7 +96,7 @@ module tb_wolf_gfxdl_full;
   wire [63:0] p_din;   wire [7:0] p_be;
   wire        p_busy;  wire [63:0] p_dout;  wire p_dout_ready;
   wolf_ddr3_arb u_arb (
-    .clk(clk),
+    .clk(clk), .b_allow(1'b1),
     .a_addr(29'd0), .a_burstcnt(8'd0), .a_rd(1'b0), .a_we(1'b0),
     .a_din(64'd0), .a_be(8'd0), .a_busy(), .a_dout(), .a_dout_ready(),
     .b_addr(b_addr), .b_burstcnt(b_burstcnt), .b_rd(b_rd), .b_we(b_we),
