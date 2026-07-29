@@ -101,6 +101,9 @@ module crt_fb_ddr #(
 
     localparam int BEATS_PER_LINE = (HACT + 3) / 4;   // 4 px per 64-bit beat
     localparam int LINE_BYTES     = BEATS_PER_LINE * 8;
+    localparam int LINE_RAM_DEPTH = 2 * BEATS_PER_LINE;
+    localparam int LINE_RAM_AW    = $clog2(LINE_RAM_DEPTH);
+    localparam logic [LINE_RAM_AW-1:0] LINE1_BASE = BEATS_PER_LINE;
 
     // ======================================================================
     // WRITE SIDE — pack 4 pixels into a beat, buffer one line, burst it out.
@@ -127,8 +130,8 @@ module crt_fb_ddr #(
     // different currency. Fixed by making the read SYNCHRONOUS and prefetching
     // one beat ahead, so the agent still sees its beat combinationally (from
     // wbeat_q) while the array itself infers block RAM.
-    (* ramstyle = "M10K" *) logic [63:0] wline [0:2*BEATS_PER_LINE-1];
-    logic [10:0] wline_raddr;             // beat currently held in wbeat_q
+    (* ramstyle = "no_rw_check, M10K" *) logic [63:0] wline [0:LINE_RAM_DEPTH-1];
+    logic [LINE_RAM_AW-1:0] wline_raddr;  // beat currently held in wbeat_q
     logic [63:0] wbeat_q;                 // registered BRAM output / FWFT head
     logic        wstage;          // buffer the pixel writer is filling
     logic        dstage;          // buffer the DDR3 sequencer is draining
@@ -151,6 +154,21 @@ module crt_fb_ddr #(
     wire [15:0] px_packed = {4'd0, r_in, g_in, b_in};
     wire de_fall = ~de_in & de_q;
     wire vs_rise = vs_in & ~vs_q;
+    wire wline_full_we = capture_en && ce_in && capture_armed &&
+                         de_in && (wsub == 2'd3);
+    wire wline_tail_we = capture_en && ce_in && capture_armed &&
+                         de_fall && (wsub != 2'd0);
+    wire wline_we = wline_full_we || wline_tail_we;
+    wire [LINE_RAM_AW-1:0] wline_waddr =
+        (wstage ? LINE1_BASE : '0) + wx[LINE_RAM_AW+1:2];
+    wire [63:0] wline_wdata =
+        wline_full_we ? {px_packed, wacc[47:0]} : wacc;
+
+    // Canonical Quartus simple-dual-port write port: exactly one write address
+    // and one word per clock. Keep all array access out of the control block;
+    // multiple syntactic writes prevent the Quartus 17 RAM matcher firing.
+    always_ff @(posedge clk)
+        if (wline_we) wline[wline_waddr] <= wline_wdata;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -188,7 +206,6 @@ module crt_fb_ddr #(
                         2'd3: wacc[63:48] <= px_packed;
                     endcase
                     if (wsub == 2'd3) begin
-                        wline[(wstage ? BEATS_PER_LINE : 0) + wx[11:2]] <= {px_packed, wacc[47:0]};
                         wsub <= 2'd0;
                     end else begin
                         wsub <= wsub + 2'd1;
@@ -200,7 +217,6 @@ module crt_fb_ddr #(
                 if (capture_armed && de_fall) begin
                     // flush a partial final beat, hand this buffer to the
                     // sequencer, and start filling the OTHER one.
-                    if (wsub != 2'd0) wline[(wstage ? BEATS_PER_LINE : 0) + wx[11:2]] <= wacc;
                     line_pending <= 1'b1;
                     pending_y    <= wy;
                     dstage       <= wstage;
@@ -223,14 +239,27 @@ module crt_fb_ddr #(
     // LINE BUFFERS — the ONLY clock crossing, and it is a dual-clock RAM.
     // Two buffers so line N+1 is fetched while line N is being displayed.
     // ======================================================================
-    (* ramstyle = "M10K" *) logic [15:0] lbuf0 [0:HACT-1];
-    (* ramstyle = "M10K" *) logic [15:0] lbuf1 [0:HACT-1];
-    logic [15:0] lb0_q, lb1_q;
+    // Pack four pixels per word here too. The old 16-bit arrays wrote four
+    // different addresses on every DDR beat, which is a four-write-port RAM
+    // and therefore cannot map to M10K. One combined ping/pong array gives
+    // Quartus exactly one write port and one independent display-clock read.
+    (* ramstyle = "no_rw_check, M10K" *) logic [63:0] lbuf [0:LINE_RAM_DEPTH-1];
+    logic [63:0] lbuf_q;
+    logic [1:0]  rd_lane_q;
+    wire [LINE_RAM_AW-1:0] lbuf_raddr =
+        (rd_buf_sel ? LINE1_BASE : '0) + rd_x[LINE_RAM_AW+1:2];
     always_ff @(posedge clk_rd) begin
-        lb0_q <= lbuf0[rd_x];
-        lb1_q <= lbuf1[rd_x];
+        lbuf_q    <= lbuf[lbuf_raddr];
+        rd_lane_q <= rd_x[1:0];
     end
-    assign rd_data = rd_buf_sel ? lb1_q : lb0_q;
+    always_comb begin
+        case (rd_lane_q)
+            2'd0: rd_data = lbuf_q[15:0];
+            2'd1: rd_data = lbuf_q[31:16];
+            2'd2: rd_data = lbuf_q[47:32];
+            default: rd_data = lbuf_q[63:48];
+        endcase
+    end
 
     // ======================================================================
     // DDR3 via stv_vram_ddr_agent — the PROVEN pattern in this codebase.
@@ -263,12 +292,10 @@ module crt_fb_ddr #(
     // immediately after the edge. This sustains one beat/clock without adding
     // a second output register (the old wline_q -> wbeat_q pipeline repeated
     // every other beat because the agent can consume faster than that pipe).
-    wire [10:0] wline_fetch_addr =
-        wline_raddr + (a_wnext ? 11'd1 : 11'd0);
-    always_ff @(posedge clk) begin
-        if (rst) wbeat_q <= '0;
-        else     wbeat_q <= wline[wline_fetch_addr];
-    end
+    wire [LINE_RAM_AW-1:0] wline_fetch_addr =
+        wline_raddr + (a_wnext ? 1'b1 : 1'b0);
+    always_ff @(posedge clk)
+        wbeat_q <= wline[wline_fetch_addr];
 
     // The agent sees a REGISTER, so its FWFT contract is unchanged.
     wire [63:0] a_wdata = wbeat_q;
@@ -285,6 +312,14 @@ module crt_fb_ddr #(
                              + (pending_y * BEATS_PER_LINE[25:0]);
     wire [25:0] rd_beat_addr = (rd_frame ? BUFSTRIDE[25:0] >> 3 : 26'd0)
                              + (rd_y * BEATS_PER_LINE[25:0]);
+    wire lbuf_we = rd_active && a_rd_valid;
+    wire [LINE_RAM_AW-1:0] lbuf_waddr =
+        (rd_buf ? LINE1_BASE : '0) + fill_x[LINE_RAM_AW+1:2];
+
+    // Canonical mixed-clock simple-dual-port write port. Packing the complete
+    // Avalon beat is both cheaper and preserves every pixel lane verbatim.
+    always_ff @(posedge clk)
+        if (lbuf_we) lbuf[lbuf_waddr] <= a_rdata;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -313,7 +348,7 @@ module crt_fb_ddr #(
             // current FWFT head. If Avalon stalls, both address and data hold.
             if (a_wnext) begin
                 wbeat       <= wbeat + 10'd1;
-                wline_raddr <= wline_raddr + 11'd1;
+                wline_raddr <= wline_raddr + 1'b1;
             end
 
             if (!a_busy && !a_wr_req && !a_rd_req) begin
@@ -321,7 +356,7 @@ module crt_fb_ddr #(
                     if (wr_arm == 2'd0) begin
                         // Point at beat 0 and spend one clock filling the
                         // synchronous BRAM output before exposing the request.
-                        wline_raddr <= dstage ? BEATS_PER_LINE[10:0] : 11'd0;
+                        wline_raddr <= dstage ? LINE1_BASE : '0;
                         wbeat       <= '0;
                         wr_arm      <= 2'd1;
                     end else begin
@@ -345,17 +380,6 @@ module crt_fb_ddr #(
                 wr_arm <= 2'd0;
 
             if (rd_active && a_rd_valid) begin
-                if (rd_buf) begin
-                    lbuf1[fill_x + 12'd0] <= a_rdata[15:0];
-                    lbuf1[fill_x + 12'd1] <= a_rdata[31:16];
-                    lbuf1[fill_x + 12'd2] <= a_rdata[47:32];
-                    lbuf1[fill_x + 12'd3] <= a_rdata[63:48];
-                end else begin
-                    lbuf0[fill_x + 12'd0] <= a_rdata[15:0];
-                    lbuf0[fill_x + 12'd1] <= a_rdata[31:16];
-                    lbuf0[fill_x + 12'd2] <= a_rdata[47:32];
-                    lbuf0[fill_x + 12'd3] <= a_rdata[63:48];
-                end
                 if (fill_x + 12'd4 >= HACT[11:0]) begin
                     rd_active    <= 1'b0;
                     line_ready   <= 1'b1;

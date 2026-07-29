@@ -4,9 +4,10 @@ This supersedes `HANDOFF-2026-07-28-B-crt-bram.md` for CRT work only. Read
 `HANDOFF-2026-07-28-wolf-and-crt.md` for the shared-box protocol and the
 Wolf-wide do-not-repeat list.
 
-**Status: the licence-free gates are green. The next useful fact can only come
-from Quartus map/fit. The first queued map attempt failed fast on a synthesis-
-only multiple driver, produced no RBF, released the box, and is fixed below.**
+**Status: the licence-free gates are green. Two queued Quartus measurements
+produced no RBF and released/dequeued normally. The second proved the remaining
+blocker is RAM inference, not the retimer's logic cost. The RAM shape has now
+been rewritten; verify it with map-only before spending another fit.**
 
 ## First queued map attempt
 
@@ -24,6 +25,34 @@ drivers; Quartus correctly rejected them. The fix moved reset into the RAM-read
 block and removed the sequencer assignment, restoring a single owner. All
 licence-free gates and the generated production wrapper pass again. No RBF was
 created or copied.
+
+## Second queued attempt: map passed, fit exposed the real area
+
+Commit `10639a7` passed map, then fit stopped after 12 minutes with device
+capacity exceeded:
+
+```
+Fitter ALMs needed: 47,927 / 41,910 = 114%
+crt_retime:             222 ALUTs,   164 registers
+crt_fb_ddr:          21,551 ALUTs, 19,567 registers, 0 memory bits
+```
+
+The report still said it could not infer `wline`, `lbuf0`, or `lbuf1`. This is
+why the fit was worse than the original 99% result: once the retimer made the
+read buffers live, all three intended memories became logic.
+
+The next revision makes both storage structures match the Quartus template:
+
+- `wline`: one 64-bit write port plus one unconditional registered read port;
+  no reset on the RAM output, correct bounded address width.
+- display line store: one combined 200x64 ping/pong array instead of two
+  400x16 arrays. Each DDR beat is now one RAM write, not four simultaneous
+  pixel-address writes; the display read registers one 64-bit word and selects
+  its delayed pixel lane.
+- both arrays use `ramstyle = "no_rw_check, M10K"`.
+
+All pixel-identity, frame-fencing, timing, geometry, DDR-gap, and queue gates
+pass after this structural rewrite.
 
 ## What changed
 
