@@ -29,6 +29,10 @@ overlay is compiled in. Its RBF name intentionally differs from the earlier
 `QDIAG` image so MiSTer creates a fresh settings entry with Test Switch
 defaulting to Off.
 
+The Video Timing menu uses MiSTer's encoded `OG` selector for status bit 16;
+selecting PVM 59.9 Hz therefore drives the same bit consumed by the CRT
+retimer.
+
 The game profiles were checked against the original Midway sources and current
 MAME implementation:
 
@@ -71,19 +75,24 @@ two-player and three-player profiles.
    Create `config/nvram` if it does not already exist.
 4. Keep the matching MAME ROM ZIPs in `/media/fat/games/mame/`.
 
-The supplied 49,152-byte NVRAM images were verified from each game's own DCS
-command at cabinet volume 204/255 (`0xCC`, paired with complement `0x33`).
+The supplied 49,152-byte NVRAM images start at full cabinet volume 255/255.
+Each game's own adjustment record, one's-complement checksum, and WWF's
+additional integrity byte were updated together; all seven full-volume images
+retain `0xFF` after a clean MAME boot.
 The original
 [Open Ice sound code](https://github.com/historicalsource/open-ice/blob/761bb8c92c2038c0f6317307db131e4d7e5df7c6/CODE/HHSND.ASM#L1249-L1361)
 and
 [Hangtime sound code](https://github.com/historicalsource/nba-hangtime/blob/7748fbae7bd695bc2316f48f08a3e2b848842850/SRC/SOUNDS.ASM#L512-L579)
 confirm that this is the game's CMOS-backed cabinet volume slider, not an FPGA
-or PCM gain. The same files subsequently retain settings, audits, unlocks, and
-high scores through the MRA index-4 save bridge.
+or PCM gain. The same files subsequently retain settings, audits, character
+unlocks, and high scores through the MRA index-4 save bridge.
 
-Autosave occurs on either OSD edge after CMOS has changed, so a volume change
-made while the menu is open is saved when the menu closes. The OSD also offers
-explicit Save NVRAM and Clear NVRAM actions.
+With Autosave enabled, a complete NVRAM upload is requested after CMOS has
+been quiet for one second. This saves unlocks and high scores without requiring
+the player to open the menu. Autosave also occurs immediately on either OSD
+edge after CMOS has changed, so a volume change made while the menu is open is
+saved when the menu closes. The OSD offers explicit Save NVRAM and Clear NVRAM
+actions as well.
 
 The optional MiSTer RTC battery is not involved in this save path; it keeps
 wall-clock time only. Wolf CMOS data is persisted to the SD card in
@@ -97,7 +106,8 @@ requires `WOLF_MASTER=1` and rejects diagnostic, synthetic DCS test, and
 dedicated-game macros when the shared production package is selected.
 
 Regression coverage includes all seven control/DIP profiles, exact game boot
-traces, PIC protocols, WWF I/O shuffle, NVRAM save/restore, 163 DMA cases,
+traces, PIC protocols, WWF I/O shuffle, full-image NVRAM save/restore,
+checksum-valid full-volume seeds, 203 DMA cases,
 scaled timeout/cadence behavior, signed startup-audio fading and exact full-gain
 bypass, two-frame SRT liveness, real graphics-download RTL, and a paced
 byte-exact 20 MiB graphics transfer.

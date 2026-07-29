@@ -183,7 +183,7 @@ localparam CONF_STR = {
 	`endif
 	"O46,Scandoubler Fx,None,HQ2x,CRT 25%,CRT 50%,CRT 75%;",
 	`ifdef CRT_RETIME
-	"O10,Video Timing,Native 54.7 Hz,PVM 59.9 Hz;",
+	"OG,Video Timing,Native 54.7 Hz,PVM 59.9 Hz;",
 	`endif
 	`ifndef WOLF_MASTER
 	`ifndef OPEN_ICE

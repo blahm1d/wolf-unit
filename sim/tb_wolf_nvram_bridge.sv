@@ -18,8 +18,12 @@ module tb_wolf_nvram_bridge;
   logic [7:0] nvram_ext_wdata, nvram_ext_rdata = 8'd0;
   logic nvram_busy, nvram_dirty;
   logic [7:0] mem [0:7];
+  logic [7:0] saved [0:7];
 
-  wolf_nvram_bridge #(.NVRAM_BYTES(8)) dut (
+  wolf_nvram_bridge #(
+    .NVRAM_BYTES(8),
+    .AUTOSAVE_DELAY_CYCLES(8)
+  ) dut (
     .clk, .rst_pon, .ioctl_download, .ioctl_upload, .ioctl_wr,
     .ioctl_index, .ioctl_addr, .ioctl_dout, .ioctl_din,
     .ioctl_upload_req, .autosave, .manual_save, .clear_nvram,
@@ -42,6 +46,14 @@ module tb_wolf_nvram_bridge;
   task automatic tick(input integer count);
     repeat (count) @(posedge clk);
     #1;
+  endtask
+
+  task automatic game_write(input integer addr, input logic [7:0] data);
+    mem[addr] = data;
+    cpu_write_pulse = 1'b1;
+    tick(1);
+    cpu_write_pulse = 1'b0;
+    tick(1);
   endtask
 
   initial begin
@@ -85,12 +97,51 @@ module tb_wolf_nvram_bridge;
     if (ioctl_upload_req || nvram_dirty)
       $fatal(1, "accepted upload did not clear pending/dirty state");
     ioctl_upload = 1'b0;
+    osd_status = 1'b0;
     tick(1);
+
+    // Game records are not special-cased: volume, unlocked characters, audits,
+    // and high scores all live in the same image.  Dirty two independent
+    // records, upload the complete image, destroy local state, then restore it.
+    game_write(1, 8'h5A); // unlocked-character record stand-in
+    game_write(6, 8'hC7); // high-score record stand-in
+    if (!nvram_dirty || ioctl_upload_req)
+      $fatal(1, "game records did not dirty NVRAM");
+    tick(7);
+    if (!ioctl_upload_req)
+      $fatal(1, "quiet-period autosave did not request game-record save");
+
+    ioctl_upload = 1'b1;
+    for (integer i = 0; i < 8; i++) begin
+      ioctl_addr = i;
+      tick(2);
+      saved[i] = ioctl_din;
+    end
+    ioctl_upload = 1'b0;
+    tick(1);
+    if (saved[1] !== 8'h5A || saved[6] !== 8'hC7)
+      $fatal(1, "unlock/high-score records missing from upload");
+
+    for (integer i = 0; i < 8; i++) mem[i] = 8'h00;
+    ioctl_download = 1'b1;
+    ioctl_wr = 1'b1;
+    for (integer i = 0; i < 8; i++) begin
+      ioctl_addr = i;
+      ioctl_dout = saved[i];
+      tick(1);
+    end
+    ioctl_download = 1'b0;
+    ioctl_wr = 1'b0;
+    tick(1);
+    if (mem[1] !== 8'h5A || mem[6] !== 8'hC7)
+      $fatal(1, "unlock/high-score records did not survive reload");
 
     // Volume Up/Down is selected while the OSD is already open.  Model the
     // resulting game-side CMOS write after the opening-edge upload, then close
     // the OSD.  The close must request a second upload or the chosen volume is
     // lost at power-off.
+    osd_status = 1'b1;
+    tick(1);
     cpu_write_pulse = 1'b1;
     tick(1);
     cpu_write_pulse = 1'b0;

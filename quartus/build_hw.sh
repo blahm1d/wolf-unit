@@ -25,6 +25,7 @@ export SV2V="${SV2V:-/c/tools/sv2v/sv2v-Windows/sv2v.exe}"
 MACROS=()
 SV2V_DEFS=()
 wolf_master_enabled=0
+crt_retime_enabled=0
 if [ -n "$MACRO" ]; then
   IFS=',' read -r -a MACROS <<< "$MACRO"
   for feature in "${MACROS[@]}"; do
@@ -35,6 +36,9 @@ if [ -n "$MACRO" ]; then
     SV2V_DEFS+=("-D$feature")
     if [ "$feature" = "WOLF_MASTER" ] || [ "$feature" = "WOLF_MASTER=1" ]; then
       wolf_master_enabled=1
+    fi
+    if [ "$feature" = "CRT_RETIME" ] || [ "$feature" = "CRT_RETIME=1" ]; then
+      crt_retime_enabled=1
     fi
   done
 
@@ -71,6 +75,19 @@ if [ "${PRODUCTION_RELEASE:-0}" = "wolf-master" ] &&
    [ "$wolf_master_enabled" != "1" ]; then
   echo "FAIL: Wolf master production release requires WOLF_MASTER=1" >&2
   exit 2
+fi
+if [ "${PRODUCTION_RELEASE:-0}" = "wolf-master" ] &&
+   [ "$crt_retime_enabled" = "1" ]; then
+  grep -Fq '"OG,Video Timing,Native 54.7 Hz,PVM 59.9 Hz;"' \
+    "$ROOT/Arcade-SmashTV.sv" || {
+      echo "FAIL: CRT production release requires the bit-16 OG timing option" >&2
+      exit 2
+    }
+  grep -Eq 'pvm_enable[[:space:]]*=[[:space:]]*status\[16\]' \
+    "$ROOT/Arcade-SmashTV.sv" || {
+      echo "FAIL: CRT timing option is not consumed from status[16]" >&2
+      exit 2
+    }
 fi
 if [ "${PRODUCTION_RELEASE:-0}" != "0" ]; then
   echo "production macro audit: no diagnostic overlay/test macros enabled"

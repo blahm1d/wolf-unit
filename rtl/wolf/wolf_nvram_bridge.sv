@@ -7,7 +7,8 @@
 
 `default_nettype none
 module wolf_nvram_bridge #(
-  parameter integer NVRAM_BYTES = 49152
+  parameter integer NVRAM_BYTES = 49152,
+  parameter integer AUTOSAVE_DELAY_CYCLES = 80000000
 )(
   input  wire logic        clk,
   input  wire logic        rst_pon,
@@ -38,6 +39,11 @@ module wolf_nvram_bridge #(
   logic [15:0] clear_addr;
   logic old_clear, old_manual, old_osd;
   logic save_pending;
+  localparam integer AUTOSAVE_COUNTER_WIDTH =
+      (AUTOSAVE_DELAY_CYCLES <= 1) ? 1 : $clog2(AUTOSAVE_DELAY_CYCLES + 1);
+  localparam logic [AUTOSAVE_COUNTER_WIDTH-1:0] AUTOSAVE_RELOAD =
+      AUTOSAVE_DELAY_CYCLES;
+  logic [AUTOSAVE_COUNTER_WIDTH-1:0] autosave_count;
 
   wire nvram_download = ioctl_download && (ioctl_index == 8'd4);
   wire nvram_upload = ioctl_upload && (ioctl_index == 8'd4);
@@ -65,12 +71,30 @@ module wolf_nvram_bridge #(
       old_osd <= 1'b0;
       save_pending <= 1'b0;
       nvram_dirty <= 1'b0;
+      autosave_count <= '0;
     end else begin
       old_clear <= clear_nvram;
       old_manual <= manual_save;
       old_osd <= osd_status;
 
       if (cpu_write_pulse) nvram_dirty <= 1'b1;
+
+      // Do not make high scores, audits, or character unlocks depend on the
+      // player opening the menu before power-off.  Once CMOS has been quiet
+      // for one second at the 80 MHz system clock, request a whole-image
+      // upload.  Menu-edge and manual saves below remain immediate.
+      if (!autosave) begin
+        autosave_count <= '0;
+      end else if (cpu_write_pulse) begin
+        autosave_count <= AUTOSAVE_RELOAD;
+      end else if (autosave_count != 0) begin
+        if (autosave_count == 1) begin
+          autosave_count <= '0;
+          if (nvram_dirty) save_pending <= 1'b1;
+        end else begin
+          autosave_count <= autosave_count - 1'b1;
+        end
+      end
 
       if (clear_nvram && !old_clear && !clearing) begin
         clearing <= 1'b1;
@@ -98,11 +122,14 @@ module wolf_nvram_bridge #(
       if (nvram_upload) begin
         save_pending <= 1'b0;
         nvram_dirty <= 1'b0;
+        autosave_count <= '0;
       end
 
       // A restored save is authoritative and starts clean.
-      if (nvram_download && ioctl_wr && nvram_addr_valid)
+      if (nvram_download && ioctl_wr && nvram_addr_valid) begin
         nvram_dirty <= 1'b0;
+        autosave_count <= '0;
+      end
     end
   end
 endmodule

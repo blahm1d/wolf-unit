@@ -23,4 +23,8 @@ grep -q '^PASS tb_wolf_nvram_bridge$' "$BUILD/bridge.log"
 "$VVP" "$BUILD/cmos.vvp" | tee "$BUILD/cmos.log"
 grep -q '^PASS tb_wolf_cmos_persistence$' "$BUILD/cmos.log"
 
+python "$ROOT/sim/wolf_nvram_seeds.py" |
+  tee "$BUILD/seeds.log"
+grep -q '^PASS Ultimate Mortal Kombat 3.nvm: volume=0xFF' "$BUILD/seeds.log"
+
 echo "PASS: Wolf NVRAM bridge and CMOS persistence"
