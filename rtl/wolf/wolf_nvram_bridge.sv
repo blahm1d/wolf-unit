@@ -85,8 +85,13 @@ module wolf_nvram_bridge #(
         end
       end
 
+      // Save on either OSD edge.  Opening the OSD preserves the usual MiSTer
+      // "save dirty CMOS when the menu appears" behavior.  The closing edge is
+      // equally important here because Volume Up/Down lives in that menu: the
+      // game writes its selected volume into CMOS while the OSD is already
+      // open, after the opening edge has passed.
       if ((manual_save && !old_manual) ||
-          (autosave && nvram_dirty && osd_status && !old_osd))
+          (autosave && nvram_dirty && (osd_status != old_osd)))
         save_pending <= 1'b1;
 
       // hps_io accepted the request and began the index-4 upload.

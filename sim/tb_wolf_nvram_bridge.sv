@@ -87,6 +87,28 @@ module tb_wolf_nvram_bridge;
     ioctl_upload = 1'b0;
     tick(1);
 
+    // Volume Up/Down is selected while the OSD is already open.  Model the
+    // resulting game-side CMOS write after the opening-edge upload, then close
+    // the OSD.  The close must request a second upload or the chosen volume is
+    // lost at power-off.
+    cpu_write_pulse = 1'b1;
+    tick(1);
+    cpu_write_pulse = 1'b0;
+    tick(1);
+    if (!nvram_dirty || ioctl_upload_req)
+      $fatal(1, "in-OSD volume CMOS write did not become dirty");
+    osd_status = 1'b0;
+    tick(1);
+    if (!ioctl_upload_req)
+      $fatal(1, "OSD close did not request save of chosen volume");
+
+    ioctl_upload = 1'b1;
+    tick(1);
+    if (ioctl_upload_req || nvram_dirty)
+      $fatal(1, "volume-setting upload did not clear pending/dirty state");
+    ioctl_upload = 1'b0;
+    tick(1);
+
     clear_nvram = 1'b1;
     tick(1);
     clear_nvram = 1'b0;
