@@ -201,6 +201,7 @@ localparam CONF_STR = {
 	"OB,Volume Up,Off,On;",
 	`ifdef WOLF_MASTER
 	"OC,Sports Cabinet,2 Players,4 Players;",
+	"T[34],Open EJB Menu (MK3/UMK3 Title);",
 	`elsif NBA_HANGTIME
 	"OC,Cabinet,2 Players,4 Players;",
 	`elsif OPEN_ICE
@@ -641,9 +642,22 @@ wolf_gfxdl_fifo u_dcsdlfifo (
 // CONTROLS -> Wolf-unit input word {DSW, IN2, IN1, IN0} (active-low).
 `ifdef WOLF_MASTER
 wire [15:0] in0, in1, in2, dsw;
+wire ejb_p1_block, ejb_p2_block, ejb_busy;
+wire [15:0] ejb_joystick_0 = joystick_0 | (ejb_p1_block ? 16'h0040 : 16'h0000);
+wire [15:0] ejb_joystick_1 = joystick_1 | (ejb_p2_block ? 16'h0040 : 16'h0000);
+wolf_ejb_injector u_ejb_injector (
+	.clk(clk_sys),
+	.rst(RESET | status[0] | buttons[1] | ~locked),
+	.frame_tick(dbg_vblank_irq),
+	.trigger(status[34]),
+	.game_profile(active_game_profile),
+	.p1_block(ejb_p1_block),
+	.p2_block(ejb_p2_block),
+	.busy(ejb_busy)
+);
 wolf_game_inputs #(.PROFILE(3), .RUNTIME_SELECT(1'b1)) u_game_inputs (
 	.game_profile(active_game_profile),
-	.joystick_0(joystick_0), .joystick_1(joystick_1),
+	.joystick_0(ejb_joystick_0), .joystick_1(ejb_joystick_1),
 	.joystick_2(joystick_2), .joystick_3(joystick_3),
 	.status(status), .in0(in0), .in1(in1), .in2(in2), .dsw(dsw)
 );

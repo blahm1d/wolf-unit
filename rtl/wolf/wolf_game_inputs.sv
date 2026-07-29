@@ -6,6 +6,111 @@
 
 `default_nettype none
 
+// Frame-synchronous implementation of the documented MK3/UMK3 Ultimate EJB
+// sequence.  MAME validation shows that the ROM recognizes two frames down,
+// two frames up, and the final group is four (not three) P2 Block presses:
+//   P1x5 P2x10 P1x3 P2x1 P1x2 P2x2 P1x3 P2x4
+//
+// The trigger is intentionally ignored outside the two MK profiles.  If an
+// MRA profile changes mid-sequence, injection stops before another game's
+// harness can see a synthetic button.
+module wolf_ejb_injector (
+    input  logic       clk,
+    input  logic       rst,
+    input  logic       frame_tick,
+    input  logic       trigger,
+    input  logic [2:0] game_profile,
+    output logic       p1_block,
+    output logic       p2_block,
+    output logic       busy
+);
+    localparam logic [2:0] PROFILE_MK3  = 3'd2;
+    localparam logic [2:0] PROFILE_UMK3 = 3'd3;
+
+    logic       trigger_q;
+    logic       frame_tick_q;
+    logic       press_phase;
+    logic       phase_frame;
+    logic [2:0] group_index;
+    logic [3:0] presses_left;
+
+    wire mk_profile = (game_profile == PROFILE_MK3) ||
+                      (game_profile == PROFILE_UMK3);
+    wire trigger_rise = trigger & ~trigger_q;
+    wire frame_rise = frame_tick & ~frame_tick_q;
+
+    function automatic logic [3:0] group_count(input logic [2:0] index);
+        case (index)
+            3'd0: group_count = 4'd5;
+            3'd1: group_count = 4'd10;
+            3'd2: group_count = 4'd3;
+            3'd3: group_count = 4'd1;
+            3'd4: group_count = 4'd2;
+            3'd5: group_count = 4'd2;
+            3'd6: group_count = 4'd3;
+`ifdef MUTATE_EJB_LAST3
+            3'd7: group_count = 4'd3;
+`else
+            3'd7: group_count = 4'd4;
+`endif
+            default: group_count = 4'd0;
+        endcase
+    endfunction
+
+    always_comb begin
+        p1_block = busy && press_phase && !group_index[0];
+        p2_block = busy && press_phase &&  group_index[0];
+    end
+
+    always_ff @(posedge clk) begin
+        trigger_q    <= trigger;
+        frame_tick_q <= frame_tick;
+
+        if (rst) begin
+            trigger_q    <= 1'b0;
+            frame_tick_q <= 1'b0;
+            press_phase  <= 1'b0;
+            phase_frame  <= 1'b0;
+            group_index  <= 3'd0;
+            presses_left <= 4'd0;
+            busy          <= 1'b0;
+        end else if (busy && !mk_profile) begin
+            press_phase  <= 1'b0;
+            phase_frame  <= 1'b0;
+            presses_left <= 4'd0;
+            busy          <= 1'b0;
+        end else if (!busy && trigger_rise && mk_profile) begin
+            press_phase  <= 1'b1;
+            phase_frame  <= 1'b0;
+            group_index  <= 3'd0;
+            presses_left <= group_count(3'd0);
+            busy          <= 1'b1;
+        end else if (busy && frame_rise) begin
+            if (!phase_frame) begin
+                phase_frame <= 1'b1;
+            end else begin
+                phase_frame <= 1'b0;
+                if (press_phase) begin
+                    // Two sampled frames down have completed.
+                    press_phase <= 1'b0;
+                end else if (presses_left > 4'd1) begin
+                    // Two sampled frames up: repeat this player's Block.
+                    presses_left <= presses_left - 4'd1;
+                    press_phase  <= 1'b1;
+                end else if (group_index == 3'd7) begin
+                    // The final two-frame release is part of the contract.
+                    presses_left <= 4'd0;
+                    busy          <= 1'b0;
+                end else begin
+                    group_index  <= group_index + 3'd1;
+                    presses_left <= group_count(group_index + 3'd1);
+                    press_phase  <= 1'b1;
+                end
+            end
+        end
+    end
+endmodule
+
 module wolf_game_inputs #(
     parameter integer PROFILE = 3,
     parameter bit RUNTIME_SELECT = 1'b0

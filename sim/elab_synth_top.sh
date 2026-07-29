@@ -10,5 +10,7 @@ OUT="$ROOT/sim/build/emu_synth_elab.vvp"
 mkdir -p "$ROOT/sim/build"
 
 iverilog -g2012 -i -s emu ${SV2V_EXTRA:-} -I"$ROOT" -o "$OUT" \
-  "$ROOT/Arcade-SmashTV.sv" "$ROOT/build_syn/smashtv_core.v"
+  "$ROOT/Arcade-SmashTV.sv" \
+  "$ROOT/rtl/wolf/wolf_game_inputs.sv" \
+  "$ROOT/build_syn/smashtv_core.v"
 echo "PASS: production wrapper binds the converted wolf_top"

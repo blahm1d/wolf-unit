@@ -617,7 +617,31 @@ module wolf_memsys
   // ---- output mux -------------------------------------------------------
   // Route the request: DMA region -> the DMA FSM (mem_req_m held low so
   // wolf_mem ignores it); everything else -> wolf_mem.
-  assign mem_req_m = mem_req && !is_dma_now;
+  //
+  // SRT-vs-DMA ordering barrier:
+  // MAME executes the Wolf DMA draw synchronously on the COMMAND write, so a
+  // later TMS34010 SRT page erase is necessarily ordered after every pixel of
+  // that draw. Our renderer is serialized and TIMED_IRQ_PUMP can expose the
+  // modeled completion to software while the private renderer/normal queue is
+  // still working. Letting the SRT D lane start in that interval drains only
+  // the C-lane writes accepted so far; the resumed DMA can then repaint stale
+  // sprite pixels after the logically later erase. Hold the CPU request at
+  // this boundary until wolf_dma.busy falls. That signal falls only after the
+  // final queued command and the complete downstream write path have drained.
+  // The CPU already holds mem_req/mem_srt stable until ack, so no payload
+  // capture is needed here.
+`ifdef SYNTHESIS
+  wire mem_srt_i = mem_srt;
+`else
+  // Legacy unit benches may leave the post-P0027 sideband unconnected.
+  wire mem_srt_i = (mem_srt === 1'b1);
+`endif
+`ifdef MUTATE_SRT_DMA_ORDER
+  wire srt_dma_wait_w = 1'b0;
+`else
+  wire srt_dma_wait_w = mem_req && !is_dma_now && mem_srt_i && blit_busy;
+`endif
+  assign mem_req_m = mem_req && !is_dma_now && !srt_dma_wait_w;
   assign mem_ack   = is_dma_now ? dma_ack : mem_ack_m;
   assign mem_rdata = is_dma_now ? {16'h0000, dma_reg_rdata} : mem_rdata_m;
 

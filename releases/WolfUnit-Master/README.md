@@ -24,6 +24,12 @@ without changing pixel cadence. The build also corrects the software-visible
 completion cadence so a game's timeout pair cannot truncate a still-rendering
 component.
 
+SRT page erasure is also ordered behind the private renderer's complete command
+and write drain. This closes a separate stale-sprite window in which software
+could begin erasing the old page while queued DMA work was still painting, then
+have a projectile such as Kabal's ground saw reappear after the logically later
+erase.
+
 This is a production image: no boot, queue, geometry, or other diagnostic
 overlay is compiled in. Its RBF name intentionally differs from the earlier
 `QDIAG` image so MiSTer creates a fresh settings entry with Test Switch
@@ -89,6 +95,12 @@ Each MRA replaces the generic core button names with the exact game controls
 and default controller mapping. The OSD Sports Cabinet switch affects only
 Open Ice, NBA Hangtime, and NBA Maximum Hangtime; it is ignored by the fixed
 two-player and three-player profiles.
+
+For MK3 and UMK3, select `Open EJB Menu (MK3/UMK3 Title)` while the title logo
+is on screen and leave both Block buttons released. The core enters the
+ROM-recognized P1/P2 Block sequence at two frames down and two frames up,
+including the correct final four P2 presses. Other game profiles ignore this
+action.
 
 ## Install
 
@@ -174,5 +186,7 @@ checksum-valid full-volume seeds, 203 DMA cases,
 scaled timeout/cadence behavior, real-ROM silent-boot measurement,
 state-independent DCS reset with stale-SPORT1 mutation coverage, final-pin
 signed-zero startup guarding and exact full-gain bypass, two-frame SRT
-liveness, real graphics-download RTL, and the previously qualified paced
-byte-exact 20 MiB graphics transfer.
+liveness, SRT-after-DMA retirement (including an 800-stale-pixel ordering
+mutation), MK3/UMK3 EJB timing and final-count mutation coverage, real
+graphics-download RTL, and the previously qualified paced byte-exact 20 MiB
+graphics transfer.
