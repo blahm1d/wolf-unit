@@ -1459,6 +1459,9 @@ module adsp2105 #(
             data_bank <= 11'h0; reboot_pending <= 1'b0; launch_boot(11'h0); // power-on boot, bank 0
             latch_control <= 16'h0C00; output_data <= 16'h0; // dcs_reset: both latches EMPTY (dcs.cpp:585-586)
             ab_active <= 1'b0; dac_slot_ctr <= 16'h0; dac_slot_go <= 1'b0; // SPORT1 autobuffer idle
+            ab_ireg <= 3'd0; ab_base <= 16'h0; ab_size <= 16'h0; ab_incs <= 16'h0;
+            ab_drain_cnt <= 16'h0;
+            ctl_s1_autobuf <= 16'h0; ctl_syscontrol <= 16'h0;
             irq2_line <= 1'b0; irq2_latch <= 1'b0; irq1_pulse <= 1'b0;     // dcs.cpp:582 IRQ2 clear;
                                                     // adsp2100.cpp:661-663 device_reset clears irq state
             host_rst_r <= 1'b0;
@@ -1466,6 +1469,28 @@ module adsp2105 #(
             // period mirrors zeroed dcs.cpp:578; latch cleared adsp2100.cpp:661-663)
             tim_scale <= 9'd1; tim_count <= 16'h0; tim_period <= 16'h0;
             tim_scale_cnt <= 9'd1; tim_irq_latch <= 1'b0;
+        end else if (host_rst || host_rst_r) begin
+            // BOARD reset is asynchronous to ADSP instruction/boot progress.
+            // It must abort S_BOOT and every execution/stall state immediately;
+            // sampling it only in instruction-boundary states loses a short
+            // reset during boot and leaves the old SPORT1 DMA armed.
+            dr_done <= 1'b0; dr_idx <= 0; div_done <= 1'b0; div_i <= 5'd0;
+            pc <= 14'h0000; o_valid <= 1'b0; o_unimpl <= 1'b0;
+            loop_sp <= 0; pc_sp <= 0; cntr_sp <= 0; cntr <= 14'h0; stat_sp <= 0;
+            astat<=0; mstat<=0; sstat<=0; imask<=0; icntl<=0; px<=0;
+            afb[0]<=0; afb[1]<=0; mfb[0]<=0; mfb[1]<=0; sbb[0]<=0; sbb[1]<=0; mrzb[0]<=0; mrzb[1]<=0;
+            for (k=0;k<8;k=k+1) begin iR[k]<=0; mR[k]<=0; lR[k]<=0; baseR[k]<=0; lmask[k]<=14'h3fff; end
+            for (k=0;k<32;k=k+1) gr[k]<=0;
+            for (k=0;k<4;k=k+1)  loop_end[k]<=NO_LOOP;
+            data_bank <= 11'h0; reboot_pending <= 1'b0; launch_boot(11'h0);
+            ab_active <= 1'b0; dac_slot_ctr <= 16'h0; dac_slot_go <= 1'b0;
+            ab_ireg <= 3'd0; ab_base <= 16'h0; ab_size <= 16'h0; ab_incs <= 16'h0;
+            ab_drain_cnt <= 16'h0;
+            ctl_s1_autobuf <= 16'h0; ctl_syscontrol <= 16'h0;
+            dac_sample <= 16'h0;
+            latch_control <= 16'h0C00;
+            irq2_line <= 1'b0; irq2_latch <= 1'b0; irq1_pulse <= 1'b0;
+            tim_scale <= 9'd1; tim_scale_cnt <= 9'd1; tim_irq_latch <= 1'b0;
         end else if (cpu_ce) begin case (state)
 
           S_BOOT: begin
@@ -1514,12 +1539,12 @@ module adsp2105 #(
           end
 
           // ---- the CHECK states: S_DECODE + every stall state ----------------
-          // reboot / board-reset (host_rst_r) / generated-IRQ are evaluated at
+          // firmware reboot / generated-IRQ are evaluated at
           // the TOP of every clock of these states, in the baseline priority
-          // order (Phase 7: same slots the reset/IRQ replay compares occupied)
-          // -- the exact clock positions the Phase-2 chain evaluated them
-          // (every fetch-valid clock before EXEC; never during the fetch
-          // bubble, never during boot). S_EXEC commits unconditionally; a
+          // order (Phase 7: same slots the reset/IRQ replay compares occupied).
+          // Board reset is handled above the state machine so it can abort boot
+          // or an in-flight instruction. S_EXEC otherwise commits
+          // unconditionally; a
           // pending event is taken at the next boundary's S_DECODE, which is
           // the same instruction boundary the baseline took it at.
           S_DECODE, S_DRAIN, S_DIV, S_ROM, S_MEM: begin
@@ -1543,34 +1568,6 @@ module adsp2105 #(
                 // does NOT run dcs_reset (adsp_control_w case SYSCONTROL_REG,
                 // dcs.cpp:1872-1879 = pulse CPU reset + dcs_boot only), so
                 // tim_scale/count/period persist; enable dies with MSTAT<=0.
-            end else if (host_rst_r) begin
-            dr_done <= 1'b0; dr_idx <= 0; div_done <= 1'b0; div_i <= 5'd0;   // discard in-flight Phase-2 progress
-            // ---- BOARD async reset (Phase 7 §4.2, dcs.cpp:1456 reset_w ->
-            //      dcs_reset): reset bank to 0 + reload bank 0 (dcs.cpp:551-553
-            //      + dcs_boot 593). Replaces the reset_ats[] replay; the pin is
-            //      driven by board glue on silicon / the TB in sim. Body is the
-            //      old captured-reset body verbatim minus the replay pointer.
-            //      (Like the old branch, ab_* persists: MAME dcs_reset kills the
-            //      dmadac via the SYSCONTROL/S1_AUTOBUF mirrors, unobservable
-            //      here until the firmware re-arms TX1 -- baseline-identical.)
-            pc <= 14'h0000; o_valid <= 1'b0; o_unimpl <= 1'b0;
-            loop_sp <= 0; pc_sp <= 0; cntr_sp <= 0; cntr <= 14'h0; stat_sp <= 0;
-            astat<=0; mstat<=0; sstat<=0; imask<=0; icntl<=0; px<=0;
-            afb[0]<=0; afb[1]<=0; mfb[0]<=0; mfb[1]<=0; sbb[0]<=0; sbb[1]<=0; mrzb[0]<=0; mrzb[1]<=0;
-            for (k=0;k<8;k=k+1) begin iR[k]<=0; mR[k]<=0; lR[k]<=0; baseR[k]<=0; lmask[k]<=14'h3fff; end
-            for (k=0;k<32;k=k+1) gr[k]<=0;   // both banks (N14)
-            for (k=0;k<4;k=k+1)  loop_end[k]<=NO_LOOP;
-            data_bank <= 11'h0; launch_boot(11'h0);
-            latch_control <= 16'h0C00; // board reset_w -> dcs_reset SETs both latches EMPTY
-                // (dcs.cpp:585-586); output_data persists (dcs_reset does not clear it)
-            irq2_line <= 1'b0; irq2_latch <= 1'b0; irq1_pulse <= 1'b0; // dcs_reset clears IRQ2
-                // (dcs.cpp:582) + CPU reset clears irq state; input_data persists
-            // Phase-7 timer at dcs_reset: scale back to 1 (dcs.cpp:598); pending
-            // latch cleared (CPU reset clears irq state, adsp2100.cpp:661-663);
-            // enable dies with MSTAT<=0 above. count/period members persist in
-            // MAME (dcs_reset touches neither m_timer_start_count nor
-            // m_timer_period) -- keep the live shadows too.
-            tim_scale <= 9'd1; tim_scale_cnt <= 9'd1; tim_irq_latch <= 1'b0;
             end else if (((icntl[2] ? irq2_latch : irq2_line) && imask[5]) ||
                      (irq1_pulse && imask[2]) ||
                      (tim_irq_latch && imask[0])) begin
@@ -2180,7 +2177,7 @@ module adsp2105 #(
         endcase
 
         // ---- board reset line input register (Phase 7 §4.2): sampled every
-        //      clock; the boundary-check states consume host_rst_r.
+        //      clock; the state-independent reset branch consumes host_rst_r.
         if (!rst) host_rst_r <= host_rst;
         // ---- DAC-rate slot accumulator (Phase 8a item 1): one dac_ce_in pulse =
         //      one output sample slot consumed by the SPORT1 DAC frame. While the
@@ -2198,7 +2195,7 @@ module adsp2105 #(
         //      COMMIT's `dac_slot_go<=0` (S_EXEC, earlier) so a pulse landing on
         //      the very commit clock re-raises correctly (cannot happen: the
         //      commit is `count` slots after the previous raise).
-        if (!rst && dac_ce_in && ab_active) begin
+        if (!rst && !host_rst && !host_rst_r && dac_ce_in && ab_active) begin
             if (dac_slot_ctr <= 16'd1) begin
                 dac_slot_ctr <= ab_drain_cnt;   // reload one buffer-half of slots
                 dac_slot_go  <= 1'b1;            // a drain is due at the next boundary
@@ -2210,7 +2207,7 @@ module adsp2105 #(
         //      also sets the CPU-side latch (adsp2100.cpp:1164-1171). Placed last so
         //      it wins over a same-cycle auto-ack (an ADSP read of DM 0x3400 in the
         //      FSM case above SET_INPUT_EMPTY; a coincident host write re-fills).
-        if (host_cmd_w && !rst) begin
+        if (host_cmd_w && !rst && !host_rst && !host_rst_r) begin
             input_data <= host_cmd_data;
             if (!irq2_line) irq2_latch <= 1'b1;
             irq2_line  <= 1'b1;
@@ -2223,7 +2220,7 @@ module adsp2105 #(
         //      write (SET_OUTPUT_FULL) that races a host read is resolved OUTPUT_
         //      EMPTY here -- but the two never coincide in practice (different
         //      clock domains on silicon; the mailbox is half-duplex per direction).
-        if (host_resp_rd && !rst)
+        if (host_resp_rd && !rst && !host_rst && !host_rst_r)
             latch_control <= latch_control | 16'h0400;  // SET_OUTPUT_EMPTY (dcs.cpp:182)
         // ---- Phase 8c: consolidated single PM write port (drives both duplicated
         //      copies). The 4 former `PM[x]<=y sites set pm_we/pm_wa/pm_wd (blocking)

@@ -50,6 +50,7 @@ module tb_wolf_dcs_board;
     integer fails = 0;
     integer ce_count = 0;
     integer slot_count = 0;
+    integer stale_pushes = 0;
     task automatic check(input [255:0] name, input [15:0] got, input [15:0] exp);
         if (got !== exp) begin
             $display("FAIL %0s got=%04x expected=%04x", name, got, exp);
@@ -207,6 +208,46 @@ module tb_wolf_dcs_board;
         check("host reset mutes pending PCM", audio, 16'h0000);
         @(negedge clk);
         host_reset = 1'b0;
+
+        // Reproduce the cabinet failure mode directly: a live SPORT1 circular
+        // buffer and a pending DAC slot exist when the main board resets DCS.
+        // The reset contract must quiesce every producer-side state element,
+        // not only empty the wrapper FIFO, or stale samples can resume as a
+        // persistent tone after reset release.
+        @(negedge clk);
+        dut.u_adsp.ab_active = 1'b1;
+        dut.u_adsp.ab_ireg = 3'd7;
+        dut.u_adsp.ab_base = 16'h1230;
+        dut.u_adsp.ab_size = 16'h0200;
+        dut.u_adsp.ab_incs = 16'h0001;
+        dut.u_adsp.ab_drain_cnt = 16'h0100;
+        dut.u_adsp.dac_slot_ctr = 16'h0001;
+        dut.u_adsp.dac_slot_go = 1'b1;
+        dut.u_adsp.ctl_s1_autobuf = 16'h0e82;
+        dut.u_adsp.ctl_syscontrol = 16'h0800;
+        dut.dac_slot_pending = 1'b1;
+        host_reset = 1'b1;
+        repeat (16) @(posedge clk);
+        #1;
+        check("host reset kills SPORT1 active", dut.u_adsp.ab_active, 16'h0000);
+        check("host reset clears SPORT1 size", dut.u_adsp.ab_size, 16'h0000);
+        check("host reset clears SPORT1 increment", dut.u_adsp.ab_incs, 16'h0000);
+        check("host reset clears SPORT1 due flag", dut.u_adsp.dac_slot_go, 16'h0000);
+        check("host reset clears S1 control", dut.u_adsp.ctl_s1_autobuf, 16'h0000);
+        check("host reset clears SYS control", dut.u_adsp.ctl_syscontrol, 16'h0000);
+        check("host reset clears pending DAC slot", dut.dac_slot_pending, 16'h0000);
+
+        @(negedge clk);
+        host_reset = 1'b0;
+        stale_pushes = 0;
+        repeat (4 * DAC_DIV) begin
+            @(posedge clk);
+            if (dut.dcs_sample_we)
+                stale_pushes = stale_pushes + 1;
+        end
+        check("no stale PCM after reset release", stale_pushes, 16'h0000);
+        check("post-reset FIFO remains empty", dut.pcm_used, 16'h0000);
+        check("post-reset output remains silent", audio, 16'h0000);
 
         if (fails == 0) $display("PASS wolf_dcs_board");
         else $display("FAIL wolf_dcs_board errors=%0d", fails);

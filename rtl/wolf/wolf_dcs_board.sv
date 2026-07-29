@@ -98,7 +98,7 @@ module wolf_dcs_board #(
     logic dac_slot_pending;
     wire  dcs_dac_ce = dac_slot_ce | dac_slot_pending;
     always_ff @(posedge clk) begin
-        if (rst)
+        if (rst || host_reset)
             dac_slot_pending <= 1'b0;
         else if (dac_slot_ce)
             dac_slot_pending <= !dcs_ce;

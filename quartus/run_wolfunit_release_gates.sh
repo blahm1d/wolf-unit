@@ -6,6 +6,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 bash "$ROOT/sim/run_wolf_game_profiles.sh"
 bash "$ROOT/sim/run_wolf_nvram.sh"
+bash "$ROOT/sim/run_wolf_dcs_board.sh"
+bash "$ROOT/sim/run_wolf_dcs_host_reset_fade.sh"
 bash "$ROOT/sim/run_wolf_dcs_online_pop.sh"
 python "$ROOT/tools/wolf_crt_adjust_gate.py"
 bash "$ROOT/sim/run_wolf_crt_adjust.sh"
