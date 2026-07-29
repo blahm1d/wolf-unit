@@ -41,6 +41,13 @@ direct native stream. The implementation follows
 read-rate generator from `hs_ref_out`, and does not modify MiSTer's `sys/`
 framework.
 
+The DCS output now has a final physical-boundary guard. Audio pins stay at
+signed digital zero during FPGA/core reset and ROM download, remain zero for
+the real DCS program's silent boot, and begin a 4,096-sample release only when
+the first non-zero program sample arrives. After that envelope the path is an
+exact full-gain bypass. This targets the amplifier-like pop that occurred
+before game audio came online, rather than modifying the sound program.
+
 The game profiles were checked against the original Midway sources and current
 MAME implementation:
 
@@ -110,7 +117,16 @@ wall-clock time only. Wolf CMOS data is persisted to the SD card in
 
 ## Build validation
 
-The replacement production configuration is:
+The production RBF was built successfully on 2026-07-29 from source commit
+`0ca9acbd84088873f66299dd215f59ae1d7f094c` using placement seed 4:
+
+```
+Arcade-WolfUnit-CRT-Adjust.rbf
+size:   4,118,532 bytes
+sha256: 670605c0d0b25f514f46359d05b0cb613c7523d37db1c0dfd4c12b65e6290ff2
+```
+
+The exact production configuration was:
 
 ```
 WOLF_MASTER=1
@@ -120,9 +136,29 @@ USE_DDR3_VRAM=1
 ```
 
 `CRT_RETIME`, every `DIAG_*` mode, the synthetic DCS test, and dedicated-game
-macros are rejected by the production build gate. The final source commit,
-RBF size/hash, all-corner timing margins, and fitter use are recorded after the
-queued Quartus build completes.
+macros are rejected by the production build gate.
+
+Map, fit, all-corner TimeQuest, and assembly completed with zero errors. Every
+reported setup, hold, recovery, removal, and minimum-pulse margin is positive:
+
+| Corner | Setup | Hold | Recovery | Removal | Min pulse |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Slow 1100 mV, 100 C | +0.444 ns | +0.243 ns | +3.896 ns | +0.921 ns | +1.122 ns |
+| Slow 1100 mV, -40 C | +0.280 ns | +0.143 ns | +4.041 ns | +0.901 ns | +1.122 ns |
+| Fast 1100 mV, 100 C | +3.365 ns | +0.129 ns | +5.008 ns | +0.509 ns | +1.122 ns |
+| Fast 1100 mV, -40 C | +3.658 ns | +0.109 ns | +5.291 ns | +0.441 ns | +1.122 ns |
+
+The hard timing gate rejected seed 6 at -0.012 ns and seed 5 at -0.140 ns
+before assembly. Seed 4 closed without changing RTL, clocks, constraints, or
+exceptions.
+
+Fitter use is 32,262/41,910 ALMs (77%), 29,237 registers,
+3,194,580/5,662,720 block-memory bits (56%), 417/553 M10K blocks (75%),
+52/112 DSP blocks (46%), and 3/6 PLLs (50%). The CRT Adjust 1024x24 line
+buffer is implemented in three physical M10Ks, not flip-flops.
+
+`quartus/verify_rbf.sh` reports `VERDICT: FRESH`. The root release RBF and the
+copy beside the seven MRAs are byte-identical and have the SHA-256 shown above.
 
 Regression coverage includes all seven control/DIP profiles, exact game boot
 traces, PIC protocols, WWF I/O shuffle, full-image NVRAM save/restore,
