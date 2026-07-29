@@ -43,7 +43,7 @@ set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION
 set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
 set_global_assignment -name ALM_REGISTER_PACKING_EFFORT HIGH
 set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 3.0
-set_global_assignment -name SEED 5
+set_global_assignment -name SEED 4
 
 # Smash T.V. is a horizontal core — no framebuffer/rotation (MISTER_FB off).
 
