@@ -21,17 +21,10 @@ if [[ "$QOUT" != "$QSF_QOUT" ]]; then
   exit 2
 fi
 
-# Remove prior success evidence before this run. A failed stage must not leave an
-# older raw/release RBF or log set that a later preflight could mistake for current.
-rm -f "$ROOT/build_syn/hw_map.log" "$ROOT/build_syn/hw_fit.log" \
-      "$ROOT/build_syn/hw_sta.log" "$ROOT/build_syn/hw_asm.log" \
-      "$INPUT_HASH" "$ROOT/$QOUT/$REV.rbf" "$ROOT/releases/$OUTNAME.rbf"
-mkdir -p "$ROOT/build_syn"
-: > "$RUN_MARKER"
-
 export SV2V="${SV2V:-/c/tools/sv2v/sv2v-Windows/sv2v.exe}"
 MACROS=()
 SV2V_DEFS=()
+wolf_master_enabled=0
 if [ -n "$MACRO" ]; then
   IFS=',' read -r -a MACROS <<< "$MACRO"
   for feature in "${MACROS[@]}"; do
@@ -40,12 +33,59 @@ if [ -n "$MACRO" ]; then
       exit 2
     }
     SV2V_DEFS+=("-D$feature")
+    if [ "$feature" = "WOLF_MASTER" ] || [ "$feature" = "WOLF_MASTER=1" ]; then
+      wolf_master_enabled=1
+    fi
   done
+
+  # A production package must never accidentally ship one of the cabinet
+  # overlays or synthetic test modes. Diagnostic builds remain supported when
+  # PRODUCTION_RELEASE is unset; immutable release runners set it explicitly.
+  # The wolf-master mode additionally guarantees that one shared RBF consumes
+  # the profile byte supplied by each MRA instead of falling back to UMK3.
+  if [ "${PRODUCTION_RELEASE:-0}" != "0" ]; then
+    for feature in "${MACROS[@]}"; do
+      feature_name="${feature%%=*}"
+      case "$feature_name" in
+        DIAG_*|DCS_ONLY_TEST)
+          echo "FAIL: production release rejects diagnostic macro $feature_name" >&2
+          exit 2
+          ;;
+      esac
+      if [ "${PRODUCTION_RELEASE:-0}" = "wolf-master" ]; then
+        case "$feature_name" in
+          OPEN_ICE|WWF_MANIA|MK3|NBA_HANGTIME|NBA_MAXIMUM|RAMPAGE_WT)
+            echo "FAIL: Wolf master release rejects dedicated-game macro $feature_name" >&2
+            exit 2
+            ;;
+        esac
+      fi
+    done
+  fi
 
   # Most Wolf-unit RTL is converted before Quartus sees it, so every feature
   # define must reach sv2v as well as quartus_map.
   export SV2V_EXTRA="${SV2V_EXTRA:+$SV2V_EXTRA }${SV2V_DEFS[*]}"
 fi
+if [ "${PRODUCTION_RELEASE:-0}" = "wolf-master" ] &&
+   [ "$wolf_master_enabled" != "1" ]; then
+  echo "FAIL: Wolf master production release requires WOLF_MASTER=1" >&2
+  exit 2
+fi
+if [ "${PRODUCTION_RELEASE:-0}" != "0" ]; then
+  echo "production macro audit: no diagnostic overlay/test macros enabled"
+fi
+
+# Remove prior success evidence only after all invocation/macro validation has
+# passed. A rejected production command must not delete the last trusted RBF.
+# Once a real run begins, a failed stage must not leave older logs or images
+# that a later preflight could mistake for current.
+rm -f "$ROOT/build_syn/hw_map.log" "$ROOT/build_syn/hw_fit.log" \
+      "$ROOT/build_syn/hw_sta.log" "$ROOT/build_syn/hw_asm.log" \
+      "$INPUT_HASH" "$ROOT/$QOUT/$REV.rbf" "$ROOT/releases/$OUTNAME.rbf"
+mkdir -p "$ROOT/build_syn"
+: > "$RUN_MARKER"
+
 echo "=== sv2v ==="
 bash "$ROOT/quartus/build_sv2v.sh"
 

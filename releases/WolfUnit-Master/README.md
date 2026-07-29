@@ -2,7 +2,7 @@
 
 This package uses one FPGA core:
 
-- `Arcade-WolfUnit-CRT-PVM-QDIAG.rbf`
+- `Arcade-WolfUnit-CRT-PVM-MOTARO.rbf`
 
 Every MRA sends a one-byte game profile to that same RBF before loading its
 program, graphics, and DCS sound ROMs.
@@ -17,11 +17,17 @@ program, graphics, and DCS sound ROMs.
 | 5 | NBA Maximum Hangtime | Hangtime controls/DIPs, development-528 PIC |
 | 6 | Rampage World Tour | three players, captured 465 PIC, 16 MHz CPU enable |
 
-The hardware baseline retains the cabinet-proven UMK3 SRT/erase renderer. The
-failed Open Ice scaled-pixel datapath retiming experiment is not present. This
-build instead corrects the software-visible completion cadence for scaled Wolf
-DMA commands so the game's timeout pair cannot truncate a still-rendering
+The hardware baseline retains the cabinet-proven UMK3 SRT/erase renderer and
+the 256-entry Wolf command queue. Scaled sprite address advancement is now
+pipelined through the existing pixel state, eliminating its timing waiver
+without changing pixel cadence. The build also corrects the software-visible
+completion cadence so a game's timeout pair cannot truncate a still-rendering
 component.
+
+This is a production image: no boot, queue, geometry, or other diagnostic
+overlay is compiled in. Its RBF name intentionally differs from the earlier
+`QDIAG` image so MiSTer creates a fresh settings entry with Test Switch
+defaulting to Off.
 
 The game profiles were checked against the original Midway sources and current
 MAME implementation:
@@ -59,7 +65,7 @@ two-player and three-player profiles.
 
 ## Install
 
-1. Copy `Arcade-WolfUnit-CRT-PVM-QDIAG.rbf` to `/media/fat/_Arcade/cores/`.
+1. Copy `Arcade-WolfUnit-CRT-PVM-MOTARO.rbf` to `/media/fat/_Arcade/cores/`.
 2. Copy the seven `.mra` files to `/media/fat/_Arcade/`.
 3. Copy the seven files from `nvram/` to `/media/fat/config/nvram/`.
    Create `config/nvram` if it does not already exist.
@@ -85,14 +91,10 @@ wall-clock time only. Wolf CMOS data is persisted to the SD card in
 
 ## Build validation
 
-`Arcade-WolfUnit-CRT-PVM-QDIAG.rbf` is 4,190,256 bytes with SHA-256
-`9E156B9409B07003824FF1F61172598FEC978CE1806630A8FFC4184C3EF862D6`.
-
-All four Quartus timing corners report positive setup, hold, recovery, and
-removal margins; the worst setup margin is +0.277 ns and the worst hold margin
-is +0.097 ns. The project retains its inherited "design not fully constrained"
-advisory, so these figures describe every timing domain reported by the
-existing project constraints rather than claiming that advisory was removed.
+The packaged RBF's size, SHA-256, resource use, and all-corner timing margins
+are recorded here after the production Quartus build completes. The build gate
+requires `WOLF_MASTER=1` and rejects diagnostic, synthetic DCS test, and
+dedicated-game macros when the shared production package is selected.
 
 Regression coverage includes all seven control/DIP profiles, exact game boot
 traces, PIC protocols, WWF I/O shuffle, NVRAM save/restore, 163 DMA cases,
