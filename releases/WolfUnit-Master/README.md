@@ -100,10 +100,50 @@ wall-clock time only. Wolf CMOS data is persisted to the SD card in
 
 ## Build validation
 
-The packaged RBF's size, SHA-256, resource use, and all-corner timing margins
-are recorded here after the production Quartus build completes. The build gate
-requires `WOLF_MASTER=1` and rejects diagnostic, synthetic DCS test, and
-dedicated-game macros when the shared production package is selected.
+The production Quartus build completed on 2026-07-28 from source commit
+`574cbcb3923d0387cd762f3064d4758dc9e06d01`.
+
+```
+Arcade-WolfUnit-CRT-PVM-MOTARO.rbf
+size:   4,127,832 bytes
+sha256: aa76a64daafd920d7e57350462ccf3d5c27cabbd88ed8935fbe2b5537cb42400
+```
+
+The exact map command enabled:
+
+```
+WOLF_MASTER=1
+CRT_RETIME=1
+USE_DDR3_GFX=1
+USE_DDR3_VRAM=1
+```
+
+No `DIAG_*`, synthetic DCS test, or dedicated-game macro was present. The
+production build gate requires `WOLF_MASTER=1` and rejects those non-production
+configurations for this package.
+
+Quartus completed map, fit, all-corner TimeQuest, and assembly with zero
+errors. Every reported setup, hold, recovery, removal, and minimum-pulse margin
+was positive:
+
+| Corner | Setup | Hold | Recovery | Removal | Min pulse |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Slow 1100 mV, 100 C | +0.232 ns | +0.237 ns | +3.893 ns | +0.779 ns | +1.122 ns |
+| Slow 1100 mV, -40 C | +0.284 ns | +0.185 ns | +4.014 ns | +0.738 ns | +1.122 ns |
+| Fast 1100 mV, 100 C | +3.295 ns | +0.131 ns | +4.962 ns | +0.403 ns | +1.122 ns |
+| Fast 1100 mV, -40 C | +3.595 ns | +0.115 ns | +5.236 ns | +0.344 ns | +1.122 ns |
+
+Fitter use was 33,065/41,910 ALMs (79%), 29,327 registers,
+3,094,100/5,662,720 block-memory bits (55%), 406/553 M10K blocks (73%),
+52/112 DSP blocks (46%), and 3/6 PLLs (50%).
+
+The fitter RAM table confirms that the CRT framebuffer's 200x64 write-line
+store and 200x48 display-line store are each implemented in two M10Ks, for
+12,800 and 9,600 bits respectively. They are not flip-flop arrays.
+
+The copy in this directory and the copy in `releases/` are byte-identical.
+`quartus/verify_rbf.sh` reports `VERDICT: FRESH` against the successful fit and
+assembler logs.
 
 Regression coverage includes all seven control/DIP profiles, exact game boot
 traces, PIC protocols, WWF I/O shuffle, full-image NVRAM save/restore,

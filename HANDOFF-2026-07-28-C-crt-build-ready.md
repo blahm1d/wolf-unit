@@ -1,5 +1,9 @@
 # HANDOFF C — CRT/PVM release built and timing clean
 
+> Historical QDIAG build record. Superseded by
+> `HANDOFF-2026-07-28-D-wolf-crt-production.md`; do not ship the QDIAG RBF
+> described below.
+
 This supersedes `HANDOFF-2026-07-28-B-crt-bram.md` for CRT work only. Read
 `HANDOFF-2026-07-28-wolf-and-crt.md` for the shared-box protocol and the
 Wolf-wide do-not-repeat list.
