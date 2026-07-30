@@ -1,5 +1,31 @@
 # Arcade-UMK3_MiSTer — STATUS (entry point)
 
+## ◆ 2026-07-30 — DCS SOUND-ROM WINDOW WIDENED 4 MB -> 8 MB (`62789e3`) — five-chip community sets un-wrapped
+Community five-chip DCS sets (NBA Jam TE SE 5.0.5, U2-U6 = 5 MB) overflowed the old 22-bit
+download window: U6 wrapped to offset 0 and OVERWROTE U2's ADSP boot page -> DCS never synced,
+game hung at the sound-hardware warning. Root cause was pure truncation: the DCS1 board has
+eight 1 MB sockets (U2-U9) and MAME's bank register is `data & 0x7ff` (4 KB pages = 8 MB); the
+core carried a 22-bit byte address everywhere. Now 23-bit end to end (emu-top push
+`ioctl_addr[22:0]` -> `wolf_gfxdl_fifo` -> `wolf_dcs_ddr_top` (20-bit beat port) ->
+`wolf_dcs_board`/`adsp2105`/`dcs_mem`; the full 11-bit `data_bank` reaches `rom_addr`). DDR
+window UNCHANGED at beat `0x6c00000`: gfx (32 MB @`0x6800000`) ends exactly there and nothing
+sits above, so 8 MB fits in place. **Four-chip sets are bit-identical** (bank < 0x400 keeps
+bit 22 = 0; proven, not just argued). Gates, all PASS: NEW `sim/run_wolf_dcs_widen.sh`
+(five-chip download no-wrap + >=4 MB byte-exact readback + 33,280-write four-chip
+address-identity vs the legacy mapping, against the faithful `ddr3_avalon_model`); REAL-firmware
+boots through the widened path for BOTH NHL Open Ice (4-chip) and NBA Jam TE SE (5-chip,
+`u2="..//NBAJ"` instrument-validated); all six DCS unit gates; full
+`run_wolfunit_release_gates.sh` (4 exact-MAME-PC profile boots + RWT smoke). MRA:
+`releases/WolfUnit-CommunityHacks-Fixed-20260730/` NBA Jam TE SE index 2 RESTORES U6
+(crc f4915367, byte-verified in the community zip) — REQUIRES this core build. Also landed
+`00c41cd`: adopted the in-tree manual-NVRAM CMOS-quiesce refinement (complete + gate-green,
+found uncommitted; one declaration-order fix for ModelSim strictness, semantics identical).
+Sim ROM staging convention: `../rom/u{2..9}.bin` relative to the repo root (D:/deck/fpga/rom —
+currently holds the TE SE five-chip set; the Open Ice set is in D:/deck/fpga/rom_umk3_stash).
+NOTE (out of scope, flagged): `crt_fb_ddr` FB_BASE and `wolf_gfx_ddr_top` GFX_DDR_BASE are BOTH
+`29'h6800000` — the CRT frame store overlaps the first ~1.2 MB of the gfx image on paper; audit
+before trusting CRT-capture mode on games with live low-window gfx.
+
 ## ◆ 2026-07-19 — SRT SIDEBAND WIRED END-TO-END (P0027 Phase 2: memsys + DDR3 D-lane) — UNCOMMITTED
 The TMS34010 core's SRT (shift-register-transfer) sideband — root cause of the Hangtime/UMK3
 stale-hidden-page symptoms, implemented in the core as `mem_srt` (commit 7d0b4c23, P0027) — is now
