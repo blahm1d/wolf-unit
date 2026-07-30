@@ -7,8 +7,7 @@
 
 `default_nettype none
 module wolf_nvram_bridge #(
-  parameter integer NVRAM_BYTES = 49152,
-  parameter integer AUTOSAVE_DELAY_CYCLES = 80000000
+  parameter integer NVRAM_BYTES = 49152
 )(
   input  wire logic        clk,
   input  wire logic        rst_pon,
@@ -21,10 +20,8 @@ module wolf_nvram_bridge #(
   output logic [7:0]       ioctl_din,
   output logic             ioctl_upload_req,
 
-  input  wire logic        autosave,
   input  wire logic        manual_save,
   input  wire logic        clear_nvram,
-  input  wire logic        osd_status,
   input  wire logic        cpu_write_pulse,
 
   output logic             nvram_ext_en,
@@ -37,13 +34,8 @@ module wolf_nvram_bridge #(
 );
   logic clearing;
   logic [15:0] clear_addr;
-  logic old_clear, old_manual, old_osd;
+  logic old_clear, old_manual, old_nvram_upload;
   logic save_pending;
-  localparam integer AUTOSAVE_COUNTER_WIDTH =
-      (AUTOSAVE_DELAY_CYCLES <= 1) ? 1 : $clog2(AUTOSAVE_DELAY_CYCLES + 1);
-  localparam logic [AUTOSAVE_COUNTER_WIDTH-1:0] AUTOSAVE_RELOAD =
-      AUTOSAVE_DELAY_CYCLES;
-  logic [AUTOSAVE_COUNTER_WIDTH-1:0] autosave_count;
 
   wire nvram_download = ioctl_download && (ioctl_index == 8'd4);
   wire nvram_upload = ioctl_upload && (ioctl_index == 8'd4);
@@ -68,33 +60,13 @@ module wolf_nvram_bridge #(
       clear_addr <= 16'd0;
       old_clear <= 1'b0;
       old_manual <= 1'b0;
-      old_osd <= 1'b0;
+      old_nvram_upload <= 1'b0;
       save_pending <= 1'b0;
       nvram_dirty <= 1'b0;
-      autosave_count <= '0;
     end else begin
       old_clear <= clear_nvram;
       old_manual <= manual_save;
-      old_osd <= osd_status;
-
-      if (cpu_write_pulse) nvram_dirty <= 1'b1;
-
-      // Do not make high scores, audits, or character unlocks depend on the
-      // player opening the menu before power-off.  Once CMOS has been quiet
-      // for one second at the 80 MHz system clock, request a whole-image
-      // upload.  Menu-edge and manual saves below remain immediate.
-      if (!autosave) begin
-        autosave_count <= '0;
-      end else if (cpu_write_pulse) begin
-        autosave_count <= AUTOSAVE_RELOAD;
-      end else if (autosave_count != 0) begin
-        if (autosave_count == 1) begin
-          autosave_count <= '0;
-          if (nvram_dirty) save_pending <= 1'b1;
-        end else begin
-          autosave_count <= autosave_count - 1'b1;
-        end
-      end
+      old_nvram_upload <= nvram_upload;
 
       if (clear_nvram && !old_clear && !clearing) begin
         clearing <= 1'b1;
@@ -103,33 +75,42 @@ module wolf_nvram_bridge #(
         if (clear_addr == NVRAM_BYTES-1) begin
           clearing <= 1'b0;
           nvram_dirty <= 1'b1;
-          save_pending <= 1'b1;
         end else begin
           clear_addr <= clear_addr + 1'b1;
         end
       end
 
-      // Save on either OSD edge.  Opening the OSD preserves the usual MiSTer
-      // "save dirty CMOS when the menu appears" behavior.  The closing edge is
-      // equally important here because Volume Up/Down lives in that menu: the
-      // game writes its selected volume into CMOS while the OSD is already
-      // open, after the opening edge has passed.
-      if ((manual_save && !old_manual) ||
-          (autosave && nvram_dirty && (osd_status != old_osd)))
+      // Manual Save NVRAM is the only action allowed to request an upload.
+      // CMOS writes, menu transitions, and Clear NVRAM merely mark the image
+      // dirty; they can never produce a background "Saving NVRAM" notification.
+      if (manual_save && !old_manual)
         save_pending <= 1'b1;
 
-      // hps_io accepted the request and began the index-4 upload.
-      if (nvram_upload) begin
+`ifdef MUTATE_WOLF_NVRAM_AUTOSAVE
+      // Regression-only resurrection of the removed background save path.
+      if (cpu_write_pulse)
+        save_pending <= 1'b1;
+`endif
+
+      // hps_io accepted the request and began the index-4 upload.  Clear the
+      // dirty snapshot once, at upload start; writes during the transfer must
+      // remain dirty for the next save.
+      if (nvram_upload && !old_nvram_upload) begin
         save_pending <= 1'b0;
         nvram_dirty <= 1'b0;
-        autosave_count <= '0;
       end
 
       // A restored save is authoritative and starts clean.
       if (nvram_download && ioctl_wr && nvram_addr_valid) begin
+        save_pending <= 1'b0;
         nvram_dirty <= 1'b0;
-        autosave_count <= '0;
       end
+
+      // This assignment intentionally follows upload/download cleanup.  A CPU
+      // CMOS write coincident with either transfer is newer than that snapshot
+      // and must not be lost.
+      if (cpu_write_pulse)
+        nvram_dirty <= 1'b1;
     end
   end
 endmodule

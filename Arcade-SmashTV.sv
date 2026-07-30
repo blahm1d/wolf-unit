@@ -208,7 +208,6 @@ localparam CONF_STR = {
 	"OC,Cabinet,2 Players,4 Players;",
 	`endif
 	"-;",
-	"OD,Autosave NVRAM,On,Off;",
 	"TE,Save NVRAM;",
 	"TF,Clear NVRAM;",
 	"-;",
@@ -882,10 +881,8 @@ wolf_nvram_bridge #(.NVRAM_BYTES(49152)) u_nvram_bridge (
 	.ioctl_dout(ioctl_dout),
 	.ioctl_din(ioctl_din),
 	.ioctl_upload_req(ioctl_upload_req),
-	.autosave(~status[13]), // option is displayed On first; status bit means Off
 	.manual_save(status[14]),
 	.clear_nvram(status[15]),
-	.osd_status(OSD_STATUS),
 	.cpu_write_pulse(nvram_cpu_write),
 	.nvram_ext_en(nvram_ext_en),
 	.nvram_ext_wr(nvram_ext_wr),
