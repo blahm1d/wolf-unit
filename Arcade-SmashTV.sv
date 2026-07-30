@@ -870,6 +870,8 @@ wire  [7:0] nvram_ext_wdata;
 wire  [7:0] nvram_ext_rdata;
 wire        nvram_cpu_write;
 wire        nvram_dirty;
+wire        cmos_quiesce;
+wire        cmos_cpu_busy;
 
 wolf_nvram_bridge #(.NVRAM_BYTES(49152)) u_nvram_bridge (
 	.clk(clk_sys),
@@ -885,6 +887,8 @@ wolf_nvram_bridge #(.NVRAM_BYTES(49152)) u_nvram_bridge (
 	.manual_save(status[14]),
 	.clear_nvram(status[15]),
 	.cpu_write_pulse(nvram_cpu_write),
+	.cmos_cpu_busy(cmos_cpu_busy),
+	.cmos_quiesce(cmos_quiesce),
 	.nvram_ext_en(nvram_ext_en),
 	.nvram_ext_wr(nvram_ext_wr),
 	.nvram_ext_addr(nvram_ext_addr),
@@ -1126,6 +1130,8 @@ wolf_top #(
 	.nvram_ext_wdata(nvram_ext_wdata),
 	.nvram_ext_rdata(nvram_ext_rdata),
 	.nvram_cpu_write(nvram_cpu_write),
+	.cmos_quiesce(cmos_quiesce),
+	.cmos_cpu_busy(cmos_cpu_busy),
 
 	.ioctl_download(game_download),
 	.ioctl_wr(yt_ioctl_wr),

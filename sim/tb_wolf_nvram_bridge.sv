@@ -13,6 +13,7 @@ module tb_wolf_nvram_bridge;
   logic ioctl_upload_req;
   logic manual_save = 1'b0, clear_nvram = 1'b0;
   logic cpu_write_pulse = 1'b0;
+  logic cmos_cpu_busy = 1'b0, cmos_quiesce;
   logic nvram_ext_en, nvram_ext_wr;
   logic [15:0] nvram_ext_addr;
   logic [7:0] nvram_ext_wdata, nvram_ext_rdata = 8'd0;
@@ -28,6 +29,7 @@ module tb_wolf_nvram_bridge;
     .clk, .rst_pon, .ioctl_download, .ioctl_upload, .ioctl_wr,
     .ioctl_index, .ioctl_addr, .ioctl_dout, .ioctl_din,
     .ioctl_upload_req, .manual_save, .clear_nvram, .cpu_write_pulse,
+    .cmos_cpu_busy, .cmos_quiesce,
     .nvram_ext_en, .nvram_ext_wr, .nvram_ext_addr, .nvram_ext_wdata,
     .nvram_ext_rdata, .nvram_busy, .nvram_dirty
   );
@@ -200,6 +202,19 @@ module tb_wolf_nvram_bridge;
     tick(32);
     if (ioctl_upload_req || !nvram_dirty || upload_req_rises != 5)
       $fatal(1, "post-snapshot CMOS write was lost or autosaved");
+
+    // A manual save must freeze the CMOS producer and wait for a transaction
+    // already in flight before advertising upload to hps_io.  Otherwise a
+    // completed OSD save can contain a mixed, checksum-invalid CMOS image.
+    cmos_cpu_busy = 1'b1;
+    press_save();
+    if (ioctl_upload_req || !cmos_quiesce)
+      $fatal(1, "save did not wait for in-flight CMOS access");
+    cmos_cpu_busy = 1'b0;
+    tick(1);
+    if (!ioctl_upload_req)
+      $fatal(1, "save did not start after CMOS access drained");
+    accept_upload();
 
     $display("PASS tb_wolf_nvram_bridge");
     $finish;

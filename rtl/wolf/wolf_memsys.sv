@@ -169,6 +169,8 @@ module wolf_memsys
   input  logic [7:0]  nvram_ext_wdata,
   output logic [7:0]  nvram_ext_rdata,
   output logic        nvram_cpu_write,
+  input  logic        cmos_quiesce,
+  output logic        cmos_cpu_busy,
 
   // Observability
   output logic        vram_wr_busy,  // VRAM write path draining (accept-level) -> DPYSTRT flip gate
@@ -343,7 +345,8 @@ module wolf_memsys
     .erase_lines(erase_lines), .erase_busy(erase_busy),
     .nvram_ext_en(nvram_ext_en), .nvram_ext_wr(nvram_ext_wr),
     .nvram_ext_addr(nvram_ext_addr), .nvram_ext_wdata(nvram_ext_wdata),
-    .nvram_ext_rdata(nvram_ext_rdata), .nvram_cpu_write(nvram_cpu_write)
+    .nvram_ext_rdata(nvram_ext_rdata), .nvram_cpu_write(nvram_cpu_write),
+    .cmos_quiesce(cmos_quiesce), .cmos_cpu_busy(cmos_cpu_busy)
 `ifdef USE_SDRAM_VRAM
     // dbg_vram_cst (VRAM-SDRAM C-lane drain FSM passthrough) only EXISTS on wolf_mem's port
     // list under USE_SDRAM_VRAM (wolf_mem.sv's whole VRAM-SDRAM port block is `ifdef`-guarded);

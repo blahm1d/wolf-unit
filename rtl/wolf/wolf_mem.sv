@@ -205,7 +205,9 @@ module wolf_mem
   input  logic [15:0]           nvram_ext_addr,
   input  logic [7:0]            nvram_ext_wdata,
   output logic [7:0]            nvram_ext_rdata,
-  output logic                  nvram_cpu_write
+  output logic                  nvram_cpu_write,
+  input  logic                  cmos_quiesce,
+  output logic                  cmos_cpu_busy
 `ifdef YM_EXT_RD
   // Phase 6 W1: external read-only-region port (SDRAM-backed). The unpacked gfx
   // array (1.5 MB) and program ROM (256 KB) OOM Quartus as on-chip RAM, so the CPU
@@ -381,9 +383,14 @@ module wolf_mem
   logic        cmos_we   = 1'b0;
   logic        hw_cmos_write_ok = 1'b0;
   wire         nvram_ext_active = (nvram_ext_en === 1'b1);
+  wire         cmos_quiesce_on = (cmos_quiesce === 1'b1);
   wire         nvram_ext_write = nvram_ext_active &&
                                   (nvram_ext_wr === 1'b1) &&
                                   (nvram_ext_addr < (CMOS_WORDS * 2));
+  wire         cmos_req_now = (mem_addr[31:20] == 12'h014) && !mem_addr[19];
+  // (cmos_cpu_busy is assigned below, after state/region are declared --
+  //  ModelSim vlog rejects a module-scope assign that references variables
+  //  declared later in the file; iverilog accepted the forward reference.)
   assign gfxbank_o = gfxbank;
   // Autoerase: T/Wolf video has NO autoerase_line (midtunit_v.cpp) — this stays 0
   // FOREVER so the retained (Y-unit) autoerase engine never triggers. The frame
@@ -541,6 +548,8 @@ module wolf_mem
   wire  [5:0] sz    = sz_q;
 
   logic [3:0] region;
+  // A CPU CMOS transaction in flight (see the cmos_quiesce M_IDLE gate above).
+  assign cmos_cpu_busy = (state != M_IDLE) && (region == R_CMOS);
   always_comb begin
     // Decode on high bits of the bit-address. Several Wolf regions share a
     // top-12-bit megabyte -> an a_q[19] sub-decode splits the low/high half
@@ -1261,7 +1270,10 @@ module wolf_mem
       unique case (state)
         M_IDLE: begin
           mem_ack <= 1'b0;
-          if (mem_req && !mem_ack) begin
+          // A save bridge quiesce blocks only a *new* CPU CMOS operation.
+          // One already latched before the save is allowed to complete, then
+          // the bridge starts the read-only upload from a stable image.
+          if (mem_req && !mem_ack && !(cmos_quiesce_on && cmos_req_now)) begin
             a_q   <= mem_addr;
             we_q  <= mem_we;
             wd_q  <= mem_wdata;

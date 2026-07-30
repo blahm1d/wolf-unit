@@ -23,6 +23,8 @@ module wolf_nvram_bridge #(
   input  wire logic        manual_save,
   input  wire logic        clear_nvram,
   input  wire logic        cpu_write_pulse,
+  input  wire logic        cmos_cpu_busy,
+  output logic             cmos_quiesce,
 
   output logic             nvram_ext_en,
   output logic             nvram_ext_wr,
@@ -40,11 +42,15 @@ module wolf_nvram_bridge #(
   wire nvram_download = ioctl_download && (ioctl_index == 8'd4);
   wire nvram_upload = ioctl_upload && (ioctl_index == 8'd4);
   wire nvram_addr_valid = ioctl_addr < NVRAM_BYTES;
+  wire cmos_cpu_busy_on = (cmos_cpu_busy === 1'b1);
 
   // Restore/clear must hold the game reset because they write CMOS. Upload is
   // read-only: wolf_mem stalls only a simultaneous CPU CMOS access, avoiding a
   // visible game reboot whenever MiSTer saves from the OSD.
   assign nvram_busy = nvram_download || clearing;
+  // Freeze new CMOS transactions before exposing an upload request.  This
+  // makes the saved image a coherent point-in-time snapshot.
+  assign cmos_quiesce = save_pending || nvram_upload || nvram_busy;
   assign nvram_ext_en = nvram_busy || nvram_upload;
   assign nvram_ext_wr = clearing ||
                         (nvram_download && ioctl_wr && nvram_addr_valid);
@@ -52,7 +58,7 @@ module wolf_nvram_bridge #(
   assign nvram_ext_wdata = clearing ? 8'h00 : ioctl_dout;
   assign ioctl_din = (ioctl_index == 8'd4 && nvram_addr_valid)
                    ? nvram_ext_rdata : 8'h00;
-  assign ioctl_upload_req = save_pending;
+  assign ioctl_upload_req = save_pending && !cmos_cpu_busy_on && !nvram_busy;
 
   always_ff @(posedge clk) begin
     if (rst_pon) begin

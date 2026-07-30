@@ -70,6 +70,8 @@ module wolf_top
   input  logic [7:0]  nvram_ext_wdata,
   output logic [7:0]  nvram_ext_rdata,
   output logic        nvram_cpu_write,
+  input  logic        cmos_quiesce,
+  output logic        cmos_cpu_busy,
 
   // ioctl ROM download -> SDRAM word writes (gfx@GFXW_BASE, prog ROM@ROMW_BASE).
   // The MRA/loader presents a linear WORD address matching the SDRAM layout.
@@ -493,6 +495,7 @@ module wolf_top
     .nvram_ext_en(nvram_ext_en), .nvram_ext_wr(nvram_ext_wr),
     .nvram_ext_addr(nvram_ext_addr), .nvram_ext_wdata(nvram_ext_wdata),
     .nvram_ext_rdata(nvram_ext_rdata), .nvram_cpu_write(nvram_cpu_write),
+    .cmos_quiesce(cmos_quiesce), .cmos_cpu_busy(cmos_cpu_busy),
     .dbg_vram_cst(dbg_vram_cst),
     .dbg_dma_q_overflow(dbg_dma_q_overflow), .dbg_dma_q_highwater(dbg_dma_q_highwater),
 `ifdef DIAG_FACEOFF
