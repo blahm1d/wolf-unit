@@ -17,6 +17,31 @@ program, graphics, and DCS sound ROMs.
 | 5 | NBA Maximum Hangtime | Hangtime controls/DIPs, development-528 PIC |
 | 6 | Rampage World Tour | three players, captured 465 PIC, 16 MHz CPU enable |
 
+## TW-unit games (community Wolf-unit ports of T/Y-unit titles)
+
+Three additional MRAs run community hacks that rebuild earlier Midway games as
+native Wolf-unit images on the MK3/Hangtime code bases (hacks by Asure &
+Creeping1; no ROM data distributed). They reuse the profile table above --
+these are Wolf-unit programs, not T-unit ROMs, so no extra hardware mode is
+involved:
+
+| MRA | Profile | ROM zips (games/mame/) |
+| --- | --- | --- |
+| Mortal Kombat (v5.1 Beta) Wolf Unit | 2 (MK3) | MK1_rel5.5.zip + mk1_wolf.zip |
+| Mortal Kombat II (L3.1W) Wolf Unit | 2 (MK3) | mk2_wolf_32w.zip + mk2_wolf_31w.zip |
+| NBA Jam TE Special Edition 5.0.5 (Wolf Unit) | 5 (Max Hangtime) | NBAJAM_TE_SE_EDITION_5.0.5_Wolf-UNIT.zip |
+
+NBA Jam TE SE sends the full five-chip DCS set (U2-U6, 5 MB) and REQUIRES the
+2026-07-30 or later RBF in this package: the DCS download window is now 8 MB
+(all eight DCS1 sockets U2-U9). Older cores wrapped U6 over U2's ADSP boot
+page and hung at the sound-hardware warning. Four-chip titles are address-for-
+address identical to the previous cabinet-proven build (regression-gated).
+Native T-unit ROM sets (mk2.zip, nbajam.zip, ...) remain out of scope -- they
+expect T-unit hardware and belong to the separate T-unit core.
+
+First boot of each TW title may run a one-time CMOS/factory init; that is
+normal.
+
 The hardware baseline retains the cabinet-proven UMK3 SRT/erase renderer and
 the 256-entry Wolf command queue. Scaled sprite address advancement is now
 pipelined through the existing pixel state, eliminating its timing waiver
