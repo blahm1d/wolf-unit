@@ -32,10 +32,13 @@ VVP=${VVP:-/c/iverilog/bin/vvp}
 PY=${PY:-python}
 B="sim/build"
 GFX="${GFX:-$B/umk3_gfx.hex}"
-PHASE="${PHASE:-$B/umk3_motaro_flipphase.txt}"
-FRAME_TRACE="${FRAME_TRACE:-$B/motaro_frame_trace.txt}"
+# REAL Motaro (reached live via the cheat harness -- snapshot-proven Kitana vs
+# Motaro, 299 GOs/frame). The earlier generic-fight proxy (motaro_frame_trace /
+# umk3_motaro_flipphase, 250 GOs) is retained only for comparison.
+PHASE="${PHASE:-$B/umk3_motaro_live.txt}"
+FRAME_TRACE="${FRAME_TRACE:-$B/motaro_real_frame_trace.txt}"
 CRLAT="${CRLAT:-30}"                 # conservative DDR read-response latency
-EXPECT_HASH="${EXPECT_HASH:-692fc07399ae3f81}"
+EXPECT_HASH="${EXPECT_HASH:-500e91d0ff8ae88f}"
 FAIL=0
 
 test -f "$GFX"   || { echo "MISSING $GFX (build umk3 gfx hex first)"; exit 90; }
@@ -69,7 +72,7 @@ if [ -z "$DLM" ] || [ "$DLM" -le 0 ]; then
   echo "FAIL[A]: physical render did NOT fit the native frame budget at latency $CRLAT (margin=$DLM)"; FAIL=1
 fi
 # Determinism: the accepted-write hash is stable.
-grep -q "^WRITE ORACLE: blits=250 writes=109412 fnv64=${EXPECT_HASH}\$" "$LOG" || {
+grep -q "^WRITE ORACLE: blits=299 writes=136001 fnv64=${EXPECT_HASH}\$" "$LOG" || {
   echo "FAIL[A]: write oracle drifted (expected fnv64=$EXPECT_HASH)"; FAIL=1; }
 # No queue overflow (dropped work would itself corrupt the frame).
 grep -Eq '^QUEUE TELEMETRY: highwater=[0-9]+ overflow=0' "$LOG" || {
@@ -93,7 +96,8 @@ if grep -q 'STARVED' "$B/motaro_flipstim.log"; then
   echo "FAIL[A]: a frame STARVED at the measured phase -- page WOULD publish stale"; FAIL=1
 fi
 NC=$(grep -c 'COMMIT' "$B/motaro_flipstim.log")
-echo "PAGE-FENCE[A2]: $NC/12 measured frames commit before their flip deadline"
+NW=$(grep -c 'frame [0-9]* VS=' "$B/motaro_flipstim.log")
+echo "PAGE-FENCE[A2]: $NC/$NW measured frames commit before their flip deadline"
 
 echo "=== [A3] discrimination: the flip FSM bench + a stretched-busy mutation ==="
 # Prove the FSM bench is discriminating using the FAST latency-10 render_busy

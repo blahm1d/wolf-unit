@@ -3,7 +3,30 @@
 Continues `HANDOFF-2026-07-30-motaro-flashing.md`. No Quartus, no RTL edits, no
 build. All numbers from iverilog + MAME on branch `crt-retime`.
 
-## Headline
+## Update: now on the GENUINE Motaro scene (not a proxy)
+
+The first pass used a generic heavy fight as a render-load proxy (it was not
+Motaro -- snapshot-refuted). The GENUINE UMK3 Motaro fight has since been reached
+live (cheat harness: P1 held invincible + P2 auto-KO'd up the ladder;
+snapshot-proven "KITANA vs MOTARO"), and his real GO stream captured live:
+**299 GOs/frame, 251,171 modeled px** (heavier than the 250-GO/199,556-px proxy).
+The conclusion is unchanged and now rests on the real scene:
+
+| DDR read latency | frame-budget margin (REAL Motaro) | flip commits | queue high-water | physical vs CPU-model |
+| ---: | ---: | :--- | ---: | ---: |
+| 10 | 580,842 | 16/16 | 76 | +52,951 |
+| 20 | 461,416 | 16/16 | 132 | −140,653 |
+| 30 (conservative) | 283,762 | 16/16 | 178 | −354,467 |
+
+Write oracle stable at `blits=299 writes=136001 fnv64=500e91d0ff8ae88f`; flip
+offline cross-check 16/16 COMMIT, 0 STARVED at both latency 10 and 30. The page
+fence holds under the real Motaro load. Note the conservative (latency-30) frame
+margin for REAL Motaro is **283,762 clocks -- BELOW the 500k target** and tighter
+than the proxy's 475k, so the margin work (handoff item 4) is still owed and is
+now quantified against the real scene. The tables below are the original
+proxy-based pass, retained for the method trail.
+
+## Headline (proxy pass, superseded by the table above)
 
 **The leading theory did not reproduce.** A page-publication regression built
 from REAL Motaro data shows the displayed video page is **never published while
