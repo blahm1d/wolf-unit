@@ -52,7 +52,7 @@ module crt_fb_ddr #(
     parameter int HACT     = 400,        // source pixels per line
     parameter int VACT     = 254,        // source lines per frame
     parameter int CDEPTH   = 4,          // bits per colour channel
-    parameter [28:0] FB_BASE = 29'h1000000,  // DDR3 byte base of buffer 0
+    parameter [28:0] FB_BASE = 29'h1000000,  // DDR3 BEAT base of buffer 0 (64-bit beats)
     parameter int BUFSTRIDE = 32'h100000     // bytes between the two buffers
 )(
     input  wire        clk,               // core + DDR3 domain

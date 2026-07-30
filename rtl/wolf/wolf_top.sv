@@ -822,7 +822,12 @@ module wolf_top
     .ddram_din(DDRAM_DIN), .ddram_be(DDRAM_BE),
     .ddram_busy(DDRAM_BUSY), .ddram_dout(DDRAM_DOUT), .ddram_dout_ready(DDRAM_DOUT_READY));
 
-  crt_fb_ddr #(.HACT(H_ACT), .VACT(V_ACT), .CDEPTH(4), .FB_BASE(29'h6800000))
+  // FB_BASE is a BEAT address (the agent adds it in 64-bit-beat space). 29'h6d00000
+  // (byte 0x36800000) is the first free window above the 8 MB DCS sound-ROM store
+  // (beats 0x6c00000..0x6d00000). The original value, 29'h6800000, was GFX_DDR_BASE
+  // itself: with PVM capture on, every captured frame overwrote the first ~1.2 MB of
+  // the packed gfx image -- the u133-u130 bank every shipped title blits from.
+  crt_fb_ddr #(.HACT(H_ACT), .VACT(V_ACT), .CDEPTH(4), .FB_BASE(29'h6d00000))
   u_crt_fb (
     .clk(clk), .rst(core_rst), .capture_en(crt_enable), .ce_in(ce_pix),
     .r_in(vid_r[7:4]), .g_in(vid_g[7:4]), .b_in(vid_b[7:4]),

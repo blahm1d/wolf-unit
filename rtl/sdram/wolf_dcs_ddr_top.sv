@@ -9,7 +9,8 @@
 //
 // Window: beats DCS_DDR_BASE .. +0x100000 (byte 0x36000000..0x367FFFFF).
 // The gfx image (GFX_DDR_BASE 29'h6800000, 32 MB) ends exactly at 29'h6c00000
-// and nothing is allocated above the DCS window, so 8 MB fits in place.
+// so 8 MB fits in place. Above the DCS window, CRT_RETIME builds place the
+// crt_fb_ddr frame store at beat 0x6d00000 (~1.2 MB); nothing else is allocated.
 //
 // Read side is the DCS core's cache-fill interface: one requested beat, held
 // until its Avalon response arrives. Writes are accepted into an 8-byte buffer
