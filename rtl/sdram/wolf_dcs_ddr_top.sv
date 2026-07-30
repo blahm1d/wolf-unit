@@ -1,9 +1,15 @@
-// wolf_dcs_ddr_top.sv -- packed UMK3 DCS sound-ROM store on HPS DDR3.
+// wolf_dcs_ddr_top.sv -- packed Wolf DCS sound-ROM store on HPS DDR3.
 //
-// The MRA downloads a dense 4 MB byte image in physical-chip order
-// U2|U3|U4|U5. Unlike the interleaved graphics stream, every eight consecutive
-// bytes form one complete DDR3 beat, so this block commits full 64-bit writes
-// (BE=FF) and never relies on the f2h bridge's unreliable partial byte enables.
+// The MRA downloads a dense byte image in physical-chip order U2|U3|...|U9,
+// up to 8 MB (the DCS1 board's eight 1 MB sockets; four-chip sets send 4 MB,
+// the NBA Jam TE SE community set five). Unlike the interleaved graphics
+// stream, every eight consecutive bytes form one complete DDR3 beat, so this
+// block commits full 64-bit writes (BE=FF) and never relies on the f2h
+// bridge's unreliable partial byte enables.
+//
+// Window: beats DCS_DDR_BASE .. +0x100000 (byte 0x36000000..0x367FFFFF).
+// The gfx image (GFX_DDR_BASE 29'h6800000, 32 MB) ends exactly at 29'h6c00000
+// and nothing is allocated above the DCS window, so 8 MB fits in place.
 //
 // Read side is the DCS core's cache-fill interface: one requested beat, held
 // until its Avalon response arrives. Writes are accepted into an 8-byte buffer
@@ -19,14 +25,14 @@ module wolf_dcs_ddr_top #(
 
     // Byte stream after HPS backpressure FIFO
     input  logic        dl_wr,
-    input  logic [21:0] dl_addr,
+    input  logic [22:0] dl_addr,
     input  logic [7:0]  dl_data,
     output logic        dl_ack,
     output logic        dl_busy,
 
     // ADSP cache-fill beat port
     input  logic        rom_req,
-    input  logic [18:0] rom_addr,
+    input  logic [19:0] rom_addr,
     output logic        rom_rdy,
     output logic [63:0] rom_q,
 
@@ -57,10 +63,10 @@ module wolf_dcs_ddr_top #(
     );
 
     logic        buf_valid, wr_pending, wr_inflight, rd_inflight;
-    logic [18:0] buf_beat;
+    logic [19:0] buf_beat;
     logic [7:0]  buf_mask;
     logic [63:0] buf_data;
-    wire [18:0]  dl_beat = dl_addr[21:3];
+    wire [19:0]  dl_beat = dl_addr[22:3];
     wire [7:0]   dl_lane = (8'h01 << dl_addr[2:0]);
     wire         dl_same = buf_valid && (dl_beat == buf_beat);
     wire         dl_take = dl_wr && !sdram_por && !wr_pending && !wr_inflight &&
@@ -78,10 +84,10 @@ module wolf_dcs_ddr_top #(
         ag_wr_req = !ag_busy && wr_pending && !wr_inflight;
         ag_rd_req = !ag_busy && !wr_pending && !wr_inflight && rom_req && !rd_inflight;
         if (ag_wr_req) begin
-            ag_addr  = {7'd0, buf_beat};
+            ag_addr  = {6'd0, buf_beat};
             ag_wdata = buf_data;
         end else begin
-            ag_addr  = {7'd0, rom_addr};
+            ag_addr  = {6'd0, rom_addr};
             ag_wdata = 64'd0;
         end
     end

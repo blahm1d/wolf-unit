@@ -621,10 +621,12 @@ end
 // ---- DCS (ADSP-2105) sound: DEFERRED for the first flash — no sound ROMs in the MRA.
 //      wolf_top's snd_dl_* download port is tied off at the instance below.
 
-// ---- DCS1 sound ROM (MRA index 2): dense raw U2|U3|U4|U5 byte stream ---------
-// The DCS core addresses this packed 4 MB layout (chip select = address bits
-// 21:20). Reuse the proven HPS backpressure FIFO; the address width carries the
-// 22-bit DCS byte address.
+// ---- DCS1 sound ROM (MRA index 2): dense raw U2|U3|...|U9 byte stream --------
+// The DCS core addresses this packed layout, up to 8 MB (chip select = address
+// bits 22:20 -- the DCS1 board's eight 1 MB sockets; four-chip sets send 4 MB,
+// five-chip community sets like NBA Jam TE SE send 5 MB and previously WRAPPED
+// at the old 4 MB window, U6 overwriting U2's ADSP boot page). Reuse the proven
+// HPS backpressure FIFO; the address width carries the 23-bit DCS byte address.
 wire dcs_download = ioctl_download & (ioctl_index == 2);
 wire        dcsdl_dl_wr;
 wire [24:0] dcsdl_dl_addr;
@@ -633,7 +635,7 @@ wire        dcs_dl_ack;
 wire        dcs_fifo_idle;
 wolf_gfxdl_fifo u_dcsdlfifo (
 	.clk(clk_sys), .sdram_por(sdram_por),
-	.push(dcs_download & ioctl_wr), .push_addr({3'b000, ioctl_addr[21:0]}), .push_data(ioctl_dout[7:0]),
+	.push(dcs_download & ioctl_wr), .push_addr({2'b00, ioctl_addr[22:0]}), .push_data(ioctl_dout[7:0]),
 	.wait_o(dcsdl_wait), .idle_o(dcs_fifo_idle),
 	.dl_wr(dcsdl_dl_wr), .dl_addr(dcsdl_dl_addr), .dl_data(dcsdl_dl_data), .dl_ack(dcs_dl_ack),
 	.dbg_pushes());
@@ -918,7 +920,7 @@ assign SDRAM_BA = 2'd0;
 assign SDRAM_DQ = 16'hzzzz;
 
 wire        dcs_rom_req;
-wire [18:0] dcs_rom_addr;
+wire [19:0] dcs_rom_addr;
 wire        dcs_rom_rdy;
 wire [63:0] dcs_rom_q;
 wire        dcs_dl_busy;
@@ -926,7 +928,7 @@ wolf_dcs_ddr_top u_dcs_ddr (
 	.clk(clk_sys),
 	.sdram_por(sdram_por),
 	.dl_wr(dcsdl_dl_wr),
-	.dl_addr(dcsdl_dl_addr[21:0]),
+	.dl_addr(dcsdl_dl_addr[22:0]),
 	.dl_data(dcsdl_dl_data),
 	.dl_ack(dcs_dl_ack),
 	.dl_busy(dcs_dl_busy),
@@ -1148,7 +1150,7 @@ wolf_top #(
 	// terms prevent reset chatter between packed sound-ROM beats.
 	.dcs_dl_active(dcs_download | ~dcs_fifo_idle),
 	.dcs_dl_wr(dcsdl_dl_wr),
-	.dcs_dl_addr(dcsdl_dl_addr[21:0]),
+	.dcs_dl_addr(dcsdl_dl_addr[22:0]),
 	.dcs_dl_data(dcsdl_dl_data),
 	.dcs_dl_ack(dcs_dl_ack),
 

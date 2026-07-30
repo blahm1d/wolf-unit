@@ -14,7 +14,7 @@ module tb_wolf_dcs_host_reset_fade;
     reg rst = 1'b1;
     reg host_reset = 1'b0;
     wire rom_req;
-    wire [18:0] rom_addr;
+    wire [19:0] rom_addr;
     wire signed [15:0] audio;
     wire rom_rdy = rom_req;
     reg [63:0] rom_q;

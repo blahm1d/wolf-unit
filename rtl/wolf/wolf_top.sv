@@ -88,11 +88,12 @@ module wolf_top
   input  logic [17:0] snd_dl_addr,
   input  logic [7:0]  snd_dl_data,
 
-  // DCS1 sound ROM download: packed byte stream U2|U3|U4|U5 (4 MB). This
-  // remains separate from the legacy CVSD-shaped snd_dl_* port above.
+  // DCS1 sound ROM download: packed byte stream U2|U3|...|U9 (up to 8 MB;
+  // four-chip sets send 4 MB). This remains separate from the legacy
+  // CVSD-shaped snd_dl_* port above.
   input  logic        dcs_dl_active,
   input  logic        dcs_dl_wr,
-  input  logic [21:0] dcs_dl_addr,
+  input  logic [22:0] dcs_dl_addr,
   input  logic [7:0]  dcs_dl_data,
   output logic        dcs_dl_ack,
 
@@ -383,7 +384,7 @@ module wolf_top
   logic signed [15:0] dcs_audio;
 `ifdef USE_DDR3_GFX
   wire        dcs_rom_req, dcs_rom_rdy;
-  wire [18:0] dcs_rom_addr;
+  wire [19:0] dcs_rom_addr;
   wire [63:0] dcs_rom_q;
 `ifdef CRT_RETIME
   wire [28:0] vgd_ddram_addr; wire [7:0] vgd_ddram_bc; wire vgd_ddram_rd, vgd_ddram_we;

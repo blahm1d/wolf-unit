@@ -95,10 +95,10 @@ module adsp2105 #(
     output wire [15:0] host_status_r,
     output wire [15:0] host_response_r,
     input  wire        host_resp_rd,
-    // Packed 4 MB U2|U3|U4|U5 ROM backing. Only active when EXT_ROM=1;
+    // Packed 8 MB U2|U3|...|U9 ROM backing. Only active when EXT_ROM=1;
     // rom_ddr_addr is a 64-bit beat offset and rom_ddr_req is held until ready.
     output wire        rom_ddr_req,
-    output wire [18:0] rom_ddr_addr,
+    output wire [19:0] rom_ddr_addr,
     input  wire        rom_ddr_rdy,
     input  wire [63:0] rom_ddr_q,
     // ---- DAC-rate clock enable (Phase 8a item 1, SYNTH-REFACTOR-PLAN §0/§3):
@@ -245,7 +245,7 @@ module adsp2105 #(
     // rom_req with rom_addr stable and waits for rom_rdy; on silicon this
     // port is the real HPS DDR3 read path (Partition C).
     wire        rom_req;
-    wire [21:0] rom_addr;
+    wire [22:0] rom_addr;
     wire        rom_rdy;
     wire [7:0]  rom_q;
     dcs_mem #(.DDR_LATENCY(DDR_LATENCY), .PF_LINES(PF_LINES),
@@ -260,7 +260,7 @@ module adsp2105 #(
     // Phase 5: the DATAPATH no longer calls this (bank window + S_BOOT go
     // through the DDR3-shaped rom_req/rom_rdy port); the only remaining caller
     // is the S_DRAIN RG_BANK fallback (unreachable, sim-only value keeper).
-    function [7:0] snd_byte(input [21:0] idx);
+    function [7:0] snd_byte(input [22:0] idx);
 `ifndef SYNTHESIS
         snd_byte = u_mem.rom_byte(idx);   // hierarchical fn call (sim only; Quartus can't resolve)
 `else
@@ -585,7 +585,7 @@ module adsp2105 #(
     integer    dr_acc;         // address accumulator (baseline ab_reg semantics)
     integer    dr_cnt;         // sample count latched at stream start
     reg [1:0]  dr_region;      // region of the in-flight read
-    reg [21:0] dr_rom_a;       // (unreachable) bank-window fallback address
+    reg [22:0] dr_rom_a;       // (unreachable) bank-window fallback address
     reg [15:0] dr_smp;         // captured sample
     wire        drain_pend  = ab_active && dac_slot_go;
     // (N20: the old drain_cnt_w runtime division is gone -- S_DRAIN reuses the
@@ -619,10 +619,15 @@ module adsp2105 #(
     // Phase-2 chain held it via fetch_ready. It drops in S_FETCH -> dcs_mem
     // returns to R_IDLE between instructions, as before. The address is stable
     // across the handoff (latched value == the comb pre-decode).
-    assign rom_addr = boot_active ? boot_rom_addr24[21:0]                    // truncates like the old
+    // 23-bit byte address: the full 11-bit bank register (dcs.cpp data&0x7ff,
+    // 4 KB pages) reaches the ROM port -- 8 MB addressable, chips U2..U9. The
+    // old [21:0] port dropped bank bit 10 (mod-4MB wrap); that matched MAME's
+    // set_entry(bank % banks) only for <=4 MB images and silently aliased
+    // five-chip community sets.
+    assign rom_addr = boot_active ? boot_rom_addr24[22:0]
                     : (state == S_DECODE)
-                      ? ({data_bank, 12'h0} + {10'h0, pre_addr[11:0]})       //   reg[21:0] ri
-                      : ({data_bank, 12'h0} + {10'h0, ea_addr_r[11:0]});
+                      ? ({data_bank, 12'h0} + {11'h0, pre_addr[11:0]})
+                      : ({data_bank, 12'h0} + {11'h0, ea_addr_r[11:0]});
     assign rom_req  = boot_active
                     | (state == S_DECODE && pre_bank_rd)
                     | ((state == S_DRAIN || state == S_DIV || state == S_ROM ||
@@ -1374,7 +1379,7 @@ module adsp2105 #(
         // Phase 2/6: FSM state + drain-stream progress + ctl shadows
         state = S_FETCH; dr_done = 1'b0; dr_idx = 0; dr_acc = 0; dr_cnt = 0;
         div_done = 1'b0; div_i = 5'd0; div_q = 16'h0; ab_drain_cnt = 16'h0;  // N20
-        dr_region = RG_DM; dr_rom_a = 22'h0; dr_smp = 16'h0;
+        dr_region = RG_DM; dr_rom_a = 23'h0; dr_smp = 16'h0;
         ctl_s1_autobuf = 16'h0; ctl_syscontrol = 16'h0;  // == cleared DM array
     end
 
@@ -1684,7 +1689,7 @@ module adsp2105 #(
             if (dr_idx < dr_cnt) begin
                 // issue read dr_idx this clock (port address = dr_cur via the muxes)
                 dr_region <= dm_region(dr_cur[15:0]);
-                dr_rom_a  <= ({data_bank, 12'h0} + {10'h0, dr_cur[11:0]});
+                dr_rom_a  <= ({data_bank, 12'h0} + {11'h0, dr_cur[11:0]});
                 dr_acc    <= dr_cur + {16'h0, ab_incs};        // dcs.cpp:1975 reg += m_incs
                 dr_idx    <= dr_idx + 1;
             end else begin

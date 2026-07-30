@@ -19,7 +19,7 @@ module tb_wolf_dcs_board;
     wire [7:0] host_resp_data;
     wire [15:0] host_status;
     wire rom_req;
-    wire [18:0] rom_addr;
+    wire [19:0] rom_addr;
     wire signed [15:0] audio;
 
     // A deterministic one-cycle external beat response is enough for this

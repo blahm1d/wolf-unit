@@ -34,9 +34,9 @@ module wolf_dcs_board #(
     output logic [7:0]  host_resp_data,
     output logic [15:0] host_status,
 
-    // Packed U2|U3|U4|U5 sound-ROM beat port (4 MB / 8 = 2^19 beats)
+    // Packed U2|U3|...|U9 sound-ROM beat port (8 MB / 8 = 2^20 beats)
     output logic        rom_req,
-    output logic [18:0] rom_addr,
+    output logic [19:0] rom_addr,
     input  logic        rom_rdy,
     input  logic [63:0] rom_q,
 

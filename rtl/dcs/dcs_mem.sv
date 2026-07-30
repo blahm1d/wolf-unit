@@ -68,14 +68,16 @@ module dcs_mem #(
     input  wire        rom_req,
     input  wire        rom_boot,    // attribution only (sim hit-rate counters):
                                     // 1 = S_BOOT stream, 0 = bank-window read
-    input  wire [21:0] rom_addr,
+    input  wire [22:0] rom_addr,
     output wire        rom_rdy,
     output wire [7:0]  rom_q,
-    // Packed U2|U3|U4|U5 backing for integration. Address is a 64-bit beat
-    // offset within the 4 MB image. Hold ext_req until ext_rdy; ext_q is
-    // consumed on that cycle. EXT_ROM=0 retains the golden simulation model.
+    // Packed U2|U3|...|U9 backing for integration. Address is a 64-bit beat
+    // offset within the 8 MB image (chips beyond the downloaded set read as
+    // whatever the DDR window holds; real firmware never banks past its ROMs).
+    // Hold ext_req until ext_rdy; ext_q is consumed on that cycle. EXT_ROM=0
+    // retains the golden simulation model.
     output wire        ext_req,
-    output wire [18:0] ext_addr,
+    output wire [19:0] ext_addr,
     input  wire        ext_rdy,
     input  wire [63:0] ext_q
 );
@@ -83,33 +85,41 @@ module dcs_mem #(
     // Sim backing store for the DDR3 ROM (on silicon this is HPS DDR3 content,
     // ioctl-loaded via the MRA; the arrays NEVER ship -- only the rom_req/rom_rdy
     // port above, SYNTH-REFACTOR-PLAN §2c). Guarded out of synthesis so the
-    // elaboration gate does not instantiate 4 MB of registers (32 Mbit >> the
+    // elaboration gate does not instantiate 8 MB of registers (64 Mbit >> the
     // device); under SYNTHESIS rom_byte is a stub and the real DDR3 read replaces
     // ddr_beat on silicon (roadmap E, f2sdram).
     reg [7:0]  u2 [0:1048575];    // U2 sound ROM bytes (= low byte of dcs region word)
     reg [7:0]  u3 [0:1048575];    // U3
     reg [7:0]  u4 [0:1048575];    // U4
     reg [7:0]  u5 [0:1048575];    // U5
+    reg [7:0]  u6 [0:1048575];    // U6 (five-chip community sets; zero if absent)
+    reg [7:0]  u7 [0:1048575];    // U7
+    reg [7:0]  u8 [0:1048575];    // U8
+    reg [7:0]  u9 [0:1048575];    // U9
 `endif
 
-    // ---- ROM byte fetch (linear U2|U3|U4|U5, chip-select in idx[21:20]) --------
+    // ---- ROM byte fetch (linear U2|U3|...|U9, chip-select in idx[22:20]) -------
     // Sim backing (DCSExplorer MakeROMPointer chip-select); on silicon the DDR3
     // address decode is the same linear layout, offset into the 8 MB region.
 `ifndef SYNTHESIS
-    function [7:0] rom_byte(input [21:0] idx);
-        case (idx[21:20])
-          2'd0: rom_byte = u2[idx[19:0]];
-          2'd1: rom_byte = u3[idx[19:0]];
-          2'd2: rom_byte = u4[idx[19:0]];
-          2'd3: rom_byte = u5[idx[19:0]];
+    function [7:0] rom_byte(input [22:0] idx);
+        case (idx[22:20])
+          3'd0: rom_byte = u2[idx[19:0]];
+          3'd1: rom_byte = u3[idx[19:0]];
+          3'd2: rom_byte = u4[idx[19:0]];
+          3'd3: rom_byte = u5[idx[19:0]];
+          3'd4: rom_byte = u6[idx[19:0]];
+          3'd5: rom_byte = u7[idx[19:0]];
+          3'd6: rom_byte = u8[idx[19:0]];
+          3'd7: rom_byte = u9[idx[19:0]];
         endcase
     endfunction
 `else
     // synth-time placeholder: the DDR3 beat comes from the real HPS DDR3 on
     // silicon (roadmap E); for the elaboration gate a deterministic placeholder
     // keeps the prefetch-cache + DDR round-trip FSM synthesizable without the
-    // 4 MB arrays. (Worded to avoid a "// synthesis <attr>" pragma misparse.)
-    function [7:0] rom_byte(input [21:0] idx); rom_byte = idx[7:0]; endfunction
+    // 8 MB arrays. (Worded to avoid a "// synthesis <attr>" pragma misparse.)
+    function [7:0] rom_byte(input [22:0] idx); rom_byte = idx[7:0]; endfunction
 `endif
 
     // ======================================================================
@@ -123,7 +133,7 @@ module dcs_mem #(
     // cycle) and one write (the fill) per clock.
     // ======================================================================
     localparam IDXW = $clog2(PF_LINES);
-    localparam TAGW = 19 - IDXW;              // 22-bit byte addr - 3 offset - IDXW index
+    localparam TAGW = 20 - IDXW;              // 23-bit byte addr - 3 offset - IDXW index
 
     // Phase 8c area fix: force the wide cache stores into M10K. Without the hint
     // Quartus left pf_data (512x64=32 Kbit) + pf_tag as a register array + a 512:1
@@ -135,7 +145,7 @@ module dcs_mem #(
 
     localparam [2:0] R_IDLE=3'd0, R_ADDR=3'd1, R_LOOK=3'd2, R_FILL=3'd3, R_SERVE=3'd4;
     reg [2:0]  rstate = R_IDLE;
-    reg [21:0] srv_addr;         // address being served (latched at lookup)
+    reg [22:0] srv_addr;         // address being served (latched at lookup)
     reg        srv_boot;         // attribution of the in-flight request
     reg [7:0]  srv_byte;         // the served byte (rom_q)
     reg [15:0] ddr_cnt;          // DDR3 round-trip countdown
@@ -158,9 +168,9 @@ module dcs_mem #(
     wire           mem_ce = (CORE_CE_EN != 0) ? core_ce : 1'b1;
 
     wire [IDXW-1:0] req_idx = rom_addr[3 +: IDXW];
-    wire [TAGW-1:0] req_tag = rom_addr[21 -: TAGW];
+    wire [TAGW-1:0] req_tag = rom_addr[22 -: TAGW];
     wire [IDXW-1:0] srv_idx = srv_addr[3 +: IDXW];
-    wire [TAGW-1:0] srv_tag = srv_addr[21 -: TAGW];
+    wire [TAGW-1:0] srv_tag = srv_addr[22 -: TAGW];
 
     assign rom_rdy = (rstate == R_SERVE) && rom_req && (rom_addr == srv_addr);
     assign rom_q   = srv_byte;
@@ -168,7 +178,7 @@ module dcs_mem #(
     // slowed FSM reaches its next CE edge. This prevents the one-outstanding
     // Avalon adapter from issuing a duplicate beat request.
     assign ext_req  = (EXT_ROM != 0) && (rstate == R_FILL) && !ext_rsp_valid;
-    assign ext_addr = srv_addr[21:3];
+    assign ext_addr = srv_addr[22:3];
 
     // Unconditional registered read of the cache stores (M10K read port). Reads
     // srv_idx every clock; the value is valid one clock later (consumed in R_LOOK,
@@ -202,10 +212,10 @@ module dcs_mem #(
 
     // sim backing for the DDR3 beat: 8 bytes at the line-aligned address.
     // On silicon this becomes the f2sdram read data (64-bit beat).
-    function [63:0] ddr_beat_fn(input [21:0] a);
+    function [63:0] ddr_beat_fn(input [22:0] a);
         integer bi;
         for (bi = 0; bi < 8; bi = bi + 1)
-            ddr_beat_fn[8*bi +: 8] = rom_byte({a[21:3], 3'b000} + bi[21:0]);
+            ddr_beat_fn[8*bi +: 8] = rom_byte({a[22:3], 3'b000} + bi[22:0]);
     endfunction
 
     integer ri;
@@ -304,6 +314,11 @@ module dcs_mem #(
 `ifndef SYNTHESIS
     initial begin
         for (k=0;k<PF_LINES;k=k+1) pf_valid[k]=1'b0;
+        // Chips beyond the installed set read back 0 (defined, matches a
+        // zero-filled DDR window) rather than X.
+        for (k=0;k<1048576;k=k+1) begin
+            u6[k]=8'h00; u7[k]=8'h00; u8[k]=8'h00; u9[k]=8'h00;
+        end
         romfd = $fopen("../rom/u2.bin", "rb");
         if (romfd) begin k = $fread(u2, romfd); $fclose(romfd); end
         romfd = $fopen("../rom/u3.bin", "rb");
@@ -312,6 +327,14 @@ module dcs_mem #(
         if (romfd) begin k = $fread(u4, romfd); $fclose(romfd); end
         romfd = $fopen("../rom/u5.bin", "rb");
         if (romfd) begin k = $fread(u5, romfd); $fclose(romfd); end
+        romfd = $fopen("../rom/u6.bin", "rb");
+        if (romfd) begin k = $fread(u6, romfd); $fclose(romfd); end
+        romfd = $fopen("../rom/u7.bin", "rb");
+        if (romfd) begin k = $fread(u7, romfd); $fclose(romfd); end
+        romfd = $fopen("../rom/u8.bin", "rb");
+        if (romfd) begin k = $fread(u8, romfd); $fclose(romfd); end
+        romfd = $fopen("../rom/u9.bin", "rb");
+        if (romfd) begin k = $fread(u9, romfd); $fclose(romfd); end
     end
 `endif
 endmodule

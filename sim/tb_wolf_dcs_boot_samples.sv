@@ -33,7 +33,7 @@ module tb_wolf_dcs_boot_samples;
 
     reg rst = 1'b1;
     wire rom_req;
-    wire [18:0] rom_addr;
+    wire [19:0] rom_addr;
     wire signed [15:0] audio;
     wire rom_rdy = rom_req;
     reg [63:0] rom_q;
@@ -72,7 +72,7 @@ module tb_wolf_dcs_boot_samples;
         #1;
         nz_rom = 0;
         for (b = 0; b < 4096; b = b + 1)
-            if (dut.u_adsp.u_mem.rom_byte(b[21:0]) !== 8'h00) nz_rom = nz_rom + 1;
+            if (dut.u_adsp.u_mem.rom_byte(b[22:0]) !== 8'h00) nz_rom = nz_rom + 1;
         $display("ROM-LOAD CHECK: %0d of first 4096 sound-ROM bytes are non-zero", nz_rom);
         $display("  u2[0..7] = %02x %02x %02x %02x %02x %02x %02x %02x",
                  dut.u_adsp.u_mem.rom_byte(0), dut.u_adsp.u_mem.rom_byte(1),
