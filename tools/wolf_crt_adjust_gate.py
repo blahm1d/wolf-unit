@@ -18,6 +18,8 @@ def require(condition: bool, message: str) -> None:
 
 require("59.9" not in TOP and "CRT_RETIME" not in TOP,
         "retired 59.9 Hz frame-retimer remains in the emu wrapper")
+require('"P1,CRT Adjust;"' in TOP,
+        "CRT Adjust page header is missing; P1 options would be hidden")
 require('"P1O[16],CRT Adjust,Off,On;"' in TOP,
         "CRT Adjust on/off option is missing")
 require('"H1P1O[21:17],CRT H-Size,0,-1,-2,-3,-4,-5,-6,-7,-8;"' in TOP,
