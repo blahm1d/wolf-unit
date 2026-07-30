@@ -203,17 +203,30 @@ module tb_wolf_nvram_bridge;
     if (ioctl_upload_req || !nvram_dirty || upload_req_rises != 5)
       $fatal(1, "post-snapshot CMOS write was lost or autosaved");
 
-    // A manual save must freeze the CMOS producer and wait for a transaction
-    // already in flight before advertising upload to hps_io.  Otherwise a
-    // completed OSD save can contain a mixed, checksum-invalid CMOS image.
+    // REGRESSION (cab: "saves don't stick"): the upload request MUST be a
+    // STABLE level once a save is pending -- it must NOT flicker with the CPU's
+    // per-access cmos_cpu_busy. hps_io samples the request on a slow poll; a
+    // request that drops whenever the game touches CMOS gets missed/aborted, so
+    // the save never lands and every boot re-hits the CMOS-invalid screen.
+    // Coherency is handled by cmos_quiesce freezing CMOS WRITES for the whole
+    // save, not by gating the request. So: assert the request while cmos_cpu_busy
+    // is HIGH, hold cmos_cpu_busy high, and require the request to stay HIGH
+    // (stable) with cmos_quiesce asserted throughout.
     cmos_cpu_busy = 1'b1;
     press_save();
-    if (ioctl_upload_req || !cmos_quiesce)
-      $fatal(1, "save did not wait for in-flight CMOS access");
+    if (!ioctl_upload_req || !cmos_quiesce)
+      $fatal(1, "manual save must advertise a stable request + quiesce even while CMOS is busy");
+    // Toggle cmos_cpu_busy the way the real CPU does; the request must not blink.
+    repeat (6) begin
+      cmos_cpu_busy = ~cmos_cpu_busy;
+      tick(1);
+      if (!ioctl_upload_req)
+        $fatal(1, "upload request FLICKERED with cmos_cpu_busy (hps_io would miss the save)");
+    end
     cmos_cpu_busy = 1'b0;
     tick(1);
     if (!ioctl_upload_req)
-      $fatal(1, "save did not start after CMOS access drained");
+      $fatal(1, "upload request must remain asserted until hps_io accepts it");
     accept_upload();
 
     $display("PASS tb_wolf_nvram_bridge");

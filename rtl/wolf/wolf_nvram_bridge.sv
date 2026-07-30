@@ -42,14 +42,14 @@ module wolf_nvram_bridge #(
   wire nvram_download = ioctl_download && (ioctl_index == 8'd4);
   wire nvram_upload = ioctl_upload && (ioctl_index == 8'd4);
   wire nvram_addr_valid = ioctl_addr < NVRAM_BYTES;
-  wire cmos_cpu_busy_on = (cmos_cpu_busy === 1'b1);
 
   // Restore/clear must hold the game reset because they write CMOS. Upload is
   // read-only: wolf_mem stalls only a simultaneous CPU CMOS access, avoiding a
   // visible game reboot whenever MiSTer saves from the OSD.
   assign nvram_busy = nvram_download || clearing;
-  // Freeze new CMOS transactions before exposing an upload request.  This
-  // makes the saved image a coherent point-in-time snapshot.
+  // Coherency: cmos_quiesce freezes CMOS WRITES (not reads) for the whole save
+  // (save_pending through upload), so the uploaded image is a coherent,
+  // checksum-valid snapshot.
   assign cmos_quiesce = save_pending || nvram_upload || nvram_busy;
   assign nvram_ext_en = nvram_busy || nvram_upload;
   assign nvram_ext_wr = clearing ||
@@ -58,7 +58,16 @@ module wolf_nvram_bridge #(
   assign nvram_ext_wdata = clearing ? 8'h00 : ioctl_dout;
   assign ioctl_din = (ioctl_index == 8'd4 && nvram_addr_valid)
                    ? nvram_ext_rdata : 8'h00;
-  assign ioctl_upload_req = save_pending && !cmos_cpu_busy_on && !nvram_busy;
+  // STABLE upload request.  hps_io samples ioctl_upload_req on a slow HPS poll;
+  // it MUST be a steady level once a save is pending, not gated on the CPU's
+  // per-access cmos_cpu_busy (that made the request FLICKER with every CMOS
+  // touch -> the poll could catch it low and miss/abort the save, so cabinet
+  // saves "did not stick" and every boot re-hit the CMOS-invalid screen).
+  // Coherency is handled by cmos_quiesce freezing CMOS writes for the whole
+  // save window, NOT by delaying the request. Only nvram_busy (a stable level:
+  // a restore/clear is itself writing CMOS) suppresses a concurrent upload.
+  assign ioctl_upload_req = save_pending && !nvram_busy;
+  wire   _unused_cmos_cpu_busy = cmos_cpu_busy;   // now advisory only
 
   always_ff @(posedge clk) begin
     if (rst_pon) begin

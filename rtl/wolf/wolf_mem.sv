@@ -387,7 +387,10 @@ module wolf_mem
   wire         nvram_ext_write = nvram_ext_active &&
                                   (nvram_ext_wr === 1'b1) &&
                                   (nvram_ext_addr < (CMOS_WORDS * 2));
-  wire         cmos_req_now = (mem_addr[31:20] == 12'h014) && !mem_addr[19];
+  // A save only needs to freeze CMOS WRITES for a coherent snapshot; a CMOS READ
+  // never changes the image, so it must NOT be blocked (blocking reads would
+  // stall the CPU for the whole ~48 KB upload -> a visible hang/watchdog risk).
+  wire         cmos_req_now = (mem_addr[31:20] == 12'h014) && !mem_addr[19] && mem_we;
   // (cmos_cpu_busy is assigned below, after state/region are declared --
   //  ModelSim vlog rejects a module-scope assign that references variables
   //  declared later in the file; iverilog accepted the forward reference.)
