@@ -122,14 +122,12 @@ confirm that this is the game's CMOS-backed cabinet volume slider, not an FPGA
 or PCM gain. The same files subsequently retain settings, audits, character
 unlocks, and high scores through the MRA index-4 save bridge.
 
-With Autosave enabled, a complete NVRAM upload is requested after CMOS has
-been quiet for one second. This saves unlocks and high scores without requiring
-the player to open the menu. Autosave also occurs immediately on either OSD
-edge after CMOS has changed, so a volume change made while the menu is open is
-saved when the menu closes. Periodic cabinet writes that merely rewrite the
-same bytes no longer mark the image dirty, preventing the OSD from repeatedly
-cycling through `Saving` for identical data. The OSD also offers explicit Save
-NVRAM and Clear NVRAM actions.
+NVRAM saving is deliberately manual-only. `Save NVRAM` is the sole action that
+requests an upload to the SD card. Gameplay CMOS writes, volume changes,
+opening or closing the OSD, and `Clear NVRAM` never start a background save, so
+they cannot repeatedly cycle the OSD through `Saving NVRAM`. After changing
+volume, earning a high score, unlocking a character, or clearing NVRAM, select
+`Save NVRAM` once before powering off.
 
 The optional MiSTer RTC battery is not involved in this save path; it keeps
 wall-clock time only. Wolf CMOS data is persisted to the SD card in
@@ -138,12 +136,12 @@ wall-clock time only. Wolf CMOS data is persisted to the SD card in
 ## Build validation
 
 The production RBF was built successfully on 2026-07-29 from source commit
-`9585f80cb380050df3696d4f12825288dabd9c22` using placement seed 4:
+`17e212027e087a873bb5a7e5ec15f81a5f827dbb` using placement seed 4:
 
 ```
 Arcade-WolfUnit-CRT-Adjust.rbf
-size:   4,182,548 bytes
-sha256: 4b3948d5d5616f1b55c6c1f08fa8a7d31c6a191fa389e8834127a9b16ffcf767
+size:   4,164,048 bytes
+sha256: eb57936f64f55065fd39ad07b1a1c5d264bdb9c61b52b9d2ec075a4be25872ae
 ```
 
 The exact production configuration was:
@@ -163,16 +161,16 @@ reported setup, hold, recovery, removal, and minimum-pulse margin is positive:
 
 | Corner | Setup | Hold | Recovery | Removal | Min pulse |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Slow 1100 mV, 100 C | +0.126 ns | +0.242 ns | +3.388 ns | +1.006 ns | +1.122 ns |
-| Slow 1100 mV, -40 C | +0.120 ns | +0.122 ns | +3.530 ns | +0.909 ns | +1.122 ns |
-| Fast 1100 mV, 100 C | +2.820 ns | +0.130 ns | +4.768 ns | +0.558 ns | +1.122 ns |
-| Fast 1100 mV, -40 C | +3.350 ns | +0.112 ns | +5.080 ns | +0.448 ns | +1.122 ns |
+| Slow 1100 mV, 100 C | +0.265 ns | +0.243 ns | +4.569 ns | +0.976 ns | +1.122 ns |
+| Slow 1100 mV, -40 C | +0.149 ns | +0.149 ns | +4.696 ns | +0.904 ns | +1.122 ns |
+| Fast 1100 mV, 100 C | +2.863 ns | +0.131 ns | +5.441 ns | +0.488 ns | +1.122 ns |
+| Fast 1100 mV, -40 C | +3.563 ns | +0.115 ns | +5.641 ns | +0.417 ns | +1.122 ns |
 
 The corrected image reused the already-qualified seed-4 production
 configuration. Its hard timing gate found no negative slack or unmet
 requirement before allowing assembly.
 
-Fitter use is 32,507/41,910 ALMs (78%), 29,350 registers,
+Fitter use is 32,413/41,910 ALMs (77%), 29,179 registers,
 3,194,580/5,662,720 block-memory bits (56%), 417/553 M10K blocks (75%),
 52/112 DSP blocks (46%), and 3/6 PLLs (50%). The CRT Adjust 1024x24 line
 buffer is implemented in three physical M10Ks, not flip-flops.
@@ -181,8 +179,9 @@ buffer is implemented in three physical M10Ks, not flip-flops.
 copy beside the seven MRAs are byte-identical and have the SHA-256 shown above.
 
 Regression coverage includes all seven control/DIP profiles, exact game boot
-traces, PIC protocols, WWF I/O shuffle, full-image NVRAM save/restore,
-checksum-valid full-volume seeds, 203 DMA cases,
+traces, PIC protocols, WWF I/O shuffle, manual-only full-image NVRAM
+save/restore with a killed background-autosave mutation, checksum-valid
+full-volume seeds, 203 DMA cases,
 scaled timeout/cadence behavior, real-ROM silent-boot measurement,
 state-independent DCS reset with stale-SPORT1 mutation coverage, final-pin
 signed-zero startup guarding and exact full-gain bypass, two-frame SRT
